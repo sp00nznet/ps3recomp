@@ -1614,6 +1614,24 @@ static inline uint32_t spu_fn_hash(uint32_t addr)
 static int s_reg_image = 0;
 void spu_begin_image(int image_id) { s_reg_image = image_id; }
 
+/* Flat per-image exact dispatch table: (lsa >> 2) -> spu_fn.
+ * Populated in first-registered-wins order; NULL falls back to the hash table /
+ * id-0 wildcard matching in spu_lookup(). */
+#define SPU_FLAT_MAX_IMG 256
+#define SPU_FLAT_SLOTS   (SPU_LS_SIZE >> 2)
+static spu_fn* s_flat_exact[SPU_FLAT_MAX_IMG];
+
+static inline spu_fn spu_flat_get(int image_id, uint32_t addr)
+{
+    if (__builtin_expect((unsigned)image_id < SPU_FLAT_MAX_IMG &&
+                         (addr & 3u) == 0 && addr < SPU_LS_SIZE, 1)) {
+        spu_fn* tab = __atomic_load_n(&s_flat_exact[image_id], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(tab != NULL, 1))
+            return __atomic_load_n(&tab[addr >> 2], __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
 void spu_register_function(uint32_t addr, spu_fn fn)
 {
     if (s_registry_count >= SPU_FN_REGISTRY_MAX) {
@@ -1647,6 +1665,16 @@ void spu_register_function(uint32_t addr, spu_fn fn)
     s_hash_tail[h] = i + 1;
     /* Published after the entry is linked: the dispatch cache keys its entries
      * by this count, so a lookup that sees the new count also finds the entry. */
+    if (s_reg_image > 0 && s_reg_image < SPU_FLAT_MAX_IMG &&
+        (addr & 3u) == 0 && addr < SPU_LS_SIZE) {
+        spu_fn* tab = s_flat_exact[s_reg_image];
+        if (!tab) {
+            tab = (spu_fn*)calloc(SPU_FLAT_SLOTS, sizeof(spu_fn));
+            if (tab) __atomic_store_n(&s_flat_exact[s_reg_image], tab, __ATOMIC_RELEASE);
+        }
+        if (tab && !tab[addr >> 2])
+            __atomic_store_n(&tab[addr >> 2], fn, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&s_registry_count, i + 1, __ATOMIC_RELEASE);
 }
 
@@ -1719,6 +1747,10 @@ typedef struct { uint32_t addr, gen; int image; spu_fn fn; } spu_lookup_memo;
 static SPU_TLS spu_lookup_memo t_lookup_memo[SPU_LOOKUP_MEMO_SIZE];
 static spu_fn spu_lookup_memoized(uint32_t addr, int image_id)
 {
+    if (image_id > 0) {
+        spu_fn fast = spu_flat_get(image_id, addr);
+        if (__builtin_expect(fast != NULL, 1)) return fast;
+    }
     spu_lookup_memo* m = &t_lookup_memo[((addr >> 2) ^ ((uint32_t)image_id * 0x9E3779B1u)) &
                                         (SPU_LOOKUP_MEMO_SIZE - 1)];
     const uint32_t gen = s_registry_count + 1;   /* +1: zero-init never matches */
@@ -1850,6 +1882,45 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
 {
     const int mode = spu_dcache_mode();
     if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa, NULL);
+    /* O(1) flat exact table fast path when no overlay residency has been
+     * loaded into this context (dcache_residency == 0). Once an overlay is
+     * loaded, t_dcache runs first (keeping direct-mapped overlay hits and
+     * dcache semantics intact) and misses still hit spu_flat_get() in O(1)
+     * through spu_lookup_memoized(). */
+    if (__builtin_expect(mode == 1 && ctx->dcache_residency == 0, 1)) {
+        const int rc0_img = ctx->resident_code[0].image_id;
+        if (__builtin_expect(rc0_img > 0 && !ctx->resident_code[0].canon &&
+                             lsa >= ctx->resident_code[0].lsa &&
+                             lsa - ctx->resident_code[0].lsa < ctx->resident_code[0].size, 1)) {
+            const int vs0 = ctx->resident_code[0].verify_state;
+            if (__builtin_expect(vs0 == 0, 1)) {
+                spu_fn fn = spu_flat_get(rc0_img, lsa);
+                if (__builtin_expect(fn != NULL, 1)) return (spu_lifted_fn)fn;
+            }
+        } else {
+            int in_rc = 0;
+            for (unsigned slot = 0; slot < 4; ++slot) {
+                const int img = ctx->resident_code[slot].image_id;
+                if (img && lsa >= ctx->resident_code[slot].lsa &&
+                    lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+                    if (!ctx->resident_code[slot].canon &&
+                        (ctx->resident_code[slot].verify_state == 0)) {
+                        spu_fn fn = spu_flat_get(img, lsa);
+                        if (fn != NULL) return (spu_lifted_fn)fn;
+                    }
+                    in_rc = 1;
+                    break;
+                }
+            }
+            if (!in_rc && ctx->dcache_residency == 0) {
+                spu_fn fn = NULL;
+                if (ctx->resident_task > 0) fn = spu_flat_get(ctx->resident_task, lsa);
+                if (!fn && ctx->resident_ovl > 0) fn = spu_flat_get(ctx->resident_ovl, lsa);
+                if (!fn && ctx->image_id > 0) fn = spu_flat_get(ctx->image_id, lsa);
+                if (__builtin_expect(fn != NULL, 1)) return (spu_lifted_fn)fn;
+            }
+        }
+    }
     spu_context* c = (spu_context*)ctx;
     uint32_t id = c->dcache_id;
     if (!id) {
