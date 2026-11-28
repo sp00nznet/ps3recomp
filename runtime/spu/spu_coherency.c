@@ -105,9 +105,14 @@ static inline void spu_lockline_relax(void)
 }
 void spu_lockline_lock(void)
 {
-    if (!pthread_mutex_trylock(&g_lockline)) return;
+    if (__builtin_expect(!pthread_mutex_trylock(&g_lockline), 1)) return;
+    /* Brief polite spin before touching clock_gettime (most holds are <200 ns). */
+    for (unsigned backoff = 16; backoff <= 64u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+    }
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
-    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+    for (unsigned backoff = 128;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
         if (!pthread_mutex_trylock(&g_lockline)) return;
         if (spu_lockline_now_ns() >= give_up) break;
