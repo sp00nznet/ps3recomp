@@ -3605,6 +3605,8 @@ static struct {
     u32          pipeline;
     u32          vs_bytes, ps_bytes;
     u8*          ucpu;                /* the constants, in the shared UBO's layout */
+    const u8*        vs_src;
+    const u8*        ps_src;
     u32          tex[RSX_BE_MAX_TEXTURES];
     rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
     u32          tex_mask;
@@ -4036,15 +4038,10 @@ static void vk_eng2_shutdown(void* user)
  * on, so overwriting it is safe). Writing them straight into the UBO meant a
  * batched draw read them back out of it, and that memory is host-coherent,
  * i.e. write-combined and uncached on most drivers. */
-static u8* vk_eng_ucpu(void)
-{
-    if (!s_e2.ucpu && s_g.ubo.size) s_e2.ucpu = (u8*)calloc(1, (size_t)s_g.ubo.size);
-    return s_e2.ucpu;
-}
 static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; return; }
+    if (!s_g.on || !data) { s_e2.vs_src = NULL; s_e2.vs_bytes = 0; return; }
     /* The engine's block ends in the Metal translator's vp_pointsize row (one
      * float4), which this backend's shaders do not declare
      * (RSX_POINT_SIZE_BUILTIN is not defined for them): never read, so it is
@@ -4058,16 +4055,16 @@ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
-    memcpy(s_e2.ucpu, data, bytes);
+    s_e2.vs_src = (const u8*)data;
     s_e2.vs_bytes = bytes;
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.ps_bytes = 0; return; }
+    if (!s_g.on || !data) { s_e2.ps_src = NULL; s_e2.ps_bytes = 0; return; }
     const u32 cap = (u32)(s_g.ubo.size - s_g.ps_off);
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 4u)) { VK_LOG("engine: PS constants truncated\n"); s_e2.warned |= 4u; } }
-    memcpy(s_e2.ucpu + s_g.ps_off, data, bytes);
+    s_e2.ps_src = (const u8*)data;
     s_e2.ps_bytes = bytes;
 }
 static void vk_eng_bind_textures(void* user, const u32* textures,
@@ -4513,8 +4510,20 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                 if (pvkAllocateDescriptorSets(s_vk.device, &dai, &set) == VK_SUCCESS) {
                     s_eb.sets++;
                     s_eb.vb_head = vh; s_eb.ib_head = ih; s_eb.ub_head = uh;
-                    memcpy((u8*)s_eb.ub.ptr + uvs, vk_eng_ucpu(), vsb);
-                    memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);
+                    if (s_e2.vs_src && s_e2.vs_bytes) {
+                        const u32 nvs = s_e2.vs_bytes < vsb ? s_e2.vs_bytes : vsb;
+                        memcpy((u8*)s_eb.ub.ptr + uvs, s_e2.vs_src, nvs);
+                        if (nvs < vsb) memset((u8*)s_eb.ub.ptr + uvs + nvs, 0, vsb - nvs);
+                    } else {
+                        memset((u8*)s_eb.ub.ptr + uvs, 0, vsb);
+                    }
+                    if (s_e2.ps_src && s_e2.ps_bytes) {
+                        const u32 nps = s_e2.ps_bytes < psb ? s_e2.ps_bytes : psb;
+                        memcpy((u8*)s_eb.ub.ptr + ups, s_e2.ps_src, nps);
+                        if (nps < psb) memset((u8*)s_eb.ub.ptr + ups + nps, 0, psb - nps);
+                    } else {
+                        memset((u8*)s_eb.ub.ptr + ups, 0, psb);
+                    }
                     if (!vk_eng_write_descriptors_to(P, set, s_eb.ub.buf, uvs, ups)) return;
                     break;
                 }
@@ -4542,9 +4551,20 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
             memcpy(s_e2.indices.ptr, indices, (size_t)ibytes);
         }
         vbuf = s_vk.vertices.buf; ibuf = s_e2.indices.buf; voff = ioff = 0;
-        if (!vk_eng_ucpu()) return;
-        memcpy(s_g.ubo.ptr, s_e2.ucpu, vsb);
-        memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_e2.ucpu + s_g.ps_off, psb);
+        if (s_e2.vs_src && s_e2.vs_bytes) {
+            const u32 nvs = s_e2.vs_bytes < vsb ? s_e2.vs_bytes : vsb;
+            memcpy(s_g.ubo.ptr, s_e2.vs_src, nvs);
+            if (nvs < vsb) memset((u8*)s_g.ubo.ptr + nvs, 0, vsb - nvs);
+        } else {
+            memset(s_g.ubo.ptr, 0, vsb);
+        }
+        if (s_e2.ps_src && s_e2.ps_bytes) {
+            const u32 nps = s_e2.ps_bytes < psb ? s_e2.ps_bytes : psb;
+            memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_e2.ps_src, nps);
+            if (nps < psb) memset((u8*)s_g.ubo.ptr + s_g.ps_off + nps, 0, psb - nps);
+        } else {
+            memset((u8*)s_g.ubo.ptr + s_g.ps_off, 0, psb);
+        }
         set = vk_eng_write_descriptors(P);
         if (!set) return;
         if (vk_begin()) return;
