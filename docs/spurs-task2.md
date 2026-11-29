@@ -168,3 +168,12 @@ remain correct. Unrelated non-SPURS group lookups are aborting stubs. The
 and must fail at the context-owner assertion. Existing owner dispatch, 18
 routing cases and 154 ELF assertions remain in place. This verifies the
 cross-PR behavior without claiming full firmware execution.
+
+
+## Queue integration (#884)
+
+This queue branch includes #848 -> #786 -> #883, then #884. Its real mailbox
+regression uses incarnation-checked queue bindings, so the Task2 owner tests
+and the existing destroy/reuse/rebind/finalize cases run together. No stale
+queue ID is intentionally rebound to another instance, and the Task2 LV2
+flag teardown remains separate from event-queue ownership.
