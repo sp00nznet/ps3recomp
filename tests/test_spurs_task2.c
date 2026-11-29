@@ -446,6 +446,13 @@ static void lifecycle_tests(void)
     assert(spu_workload_dispatch_task(vm_base+0x11000,100,0,0x1000,0)==1);
     assert(cellSpursJoinTask2(0x1000,0,0x9300)==0);
     assert(atomic_load(&simple_entries)==legacy_before+1);
+    uint32_t legacy_ts=g_ydkj_real_taskset_ea, legacy_id=g_ydkj_real_taskid;
+    g_ydkj_real_taskset_ea=0;
+    assert(cellSpursCreateTask((CellSpursTaskset*)0x1000,(CellSpursTaskId*)0x9000,
+                             (void*)0x11000,NULL,0,0,0)==0);
+    assert(cellSpursJoinTask2(0x1000,0,0x9300)==0);
+    assert(atomic_load(&simple_entries)==legacy_before+2);
+    g_ydkj_real_taskset_ea=legacy_ts; g_ydkj_real_taskid=legacy_id;
     /* A standalone exit publication proves signal routing without timing. */
     vm_write32(0x2984,0x4003); vm_write8(0x298e,2);
     spu_taskset2_set_exit(0x1000,0,1,0x55);

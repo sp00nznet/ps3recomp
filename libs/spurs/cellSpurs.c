@@ -1509,7 +1509,8 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     }
 
-    if (!g_ydkj_real_taskset_ea) { /* real-BE init flag (native ->initialized clobbered by BE layout) */
+    if (!spu_taskset2_known(taskset_ea) && !g_ydkj_real_taskset_ea) {
+        /* Taskset2 construction deliberately does not seed legacy globals. */
         fprintf(stderr, "[cellSpurs] CreateTask REJECT no-init (taskset=0x%08X elf=0x%08X)\n",
                 taskset_ea, elf_ea);
         return CELL_SPURS_TASK_ERROR_STAT;
