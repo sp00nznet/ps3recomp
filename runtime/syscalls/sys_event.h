@@ -148,6 +148,12 @@ int64_t sys_event_port_connect_local(ppu_context* ctx);
 int64_t sys_event_port_disconnect(ppu_context* ctx);
 int64_t sys_event_port_send(ppu_context* ctx);
 
+/* Host adapters for runtime-owned Taskset2 flags. */
+int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t initial);
+int64_t sys_event_flag_destroy_host(uint32_t id);
+int64_t sys_event_flag_set_host(uint32_t id, uint64_t bits);
+int64_t sys_event_flag_clear_host(uint32_t id, uint64_t mask);
+
 /* Event Flags */
 int64_t sys_event_flag_create(ppu_context* ctx);
 int64_t sys_event_flag_destroy(ppu_context* ctx);
@@ -190,6 +196,15 @@ void sys_event_queue_cancel_by_id(uint32_t queue_id);
 
 /* Undo the above when a producer attaches again. */
 void sys_event_queue_uncancel_by_id(uint32_t queue_id);
+
+/* Persistent HLE bindings identify one queue incarnation. Zero means absent;
+ * the qualified operations never act on a replacement with the same ID.
+ * push returns CELL_OK, CELL_EBUSY (full), or CELL_ENOTCONN (gone). */
+uint64_t sys_event_queue_generation(uint32_t queue_id);
+uint32_t sys_event_queue_push_generation(uint32_t id, uint64_t generation,
+    uint64_t source, uint64_t data1, uint64_t data2, uint64_t data3);
+void sys_event_queue_cancel_generation(uint32_t id, uint64_t generation);
+void sys_event_queue_uncancel_generation(uint32_t id, uint64_t generation);
 
 #ifdef __cplusplus
 }
