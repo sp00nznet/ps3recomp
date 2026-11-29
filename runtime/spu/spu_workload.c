@@ -1503,6 +1503,28 @@ void spu_taskset_line_committed(uint32_t line)
 /* WAIT_SIGNAL from the task side (runs ON the task's host thread, called by
  * the 0xA70 taskset-syscall intercept). Consumes a pending signal or blocks
  * until one is delivered. Returns 0 (the syscall's success rc). */
+static unsigned long long spu_wait_signal_now_ms(void)
+{
+    extern unsigned long long ps3_ms_now(void);
+    return ps3_ms_now();
+}
+
+/* A timed-out pass of the WAIT_SIGNAL loop: keep the once-a-second log and the
+ * LBP_WS_DRAIN deadline on wall time now that a pass is poll_ms, not 1 s.
+ * Returns 1 when the drain deadline is reached. */
+static int spu_wait_signal_tick(unsigned long long t_start, unsigned* secs,
+                                uint32_t taskId, uint32_t taskset_ea, unsigned drain)
+{
+    const unsigned el = (unsigned)((spu_wait_signal_now_ms() - t_start) / 1000ull);
+    if (el <= *secs) return 0;
+    *secs = el;
+    static int _n = 0;
+    if (_n < 16) { _n++;
+        fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
+                "%us in WAIT_SIGNAL\n", taskId, taskset_ea, el); fflush(stderr); }
+    return drain && el >= drain;
+}
+
 int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 {
     if (!taskset_ea || taskId >= 128) return 0;
@@ -1559,6 +1581,19 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     spu_serial_release();
+    /* The signalled bit is latched in guest memory and re-checked every pass,
+     * so how often we look is only a latency bound. Some signal paths can set
+     * the bit without waking s_sig_cv (the s_parked table is a racy hint), and
+     * with the old 1 s timed wait each missed wake froze the frame for ~1 s
+     * (bunt view, 2026-11-28: whole process idle, walker parked on SPU output).
+     * PS3RECOMP_SPU_SIGNAL_POLL_MS bounds it (default 2; 1000 = old behaviour). */
+    static int poll_ms = -1;
+    if (poll_ms < 0) {
+        const char* e = getenv("PS3RECOMP_SPU_SIGNAL_POLL_MS");
+        const int v = e && *e ? atoi(e) : 2;
+        poll_ms = v < 1 ? 1 : (v > 1000 ? 1000 : v);
+    }
+    const unsigned long long t_start = spu_wait_signal_now_ms();
     spu_coh_watch watch;
     spu_lockline_lock();
     spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
@@ -1566,26 +1601,18 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
-        if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, 1000, 0)) {
-            static int _n = 0;
-            if (++secs && _n < 16) { _n++;
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
-                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
-            if (drain && secs >= drain) { drained = 1; break; }
-        }
+        if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, poll_ms, 0) &&
+            spu_wait_signal_tick(t_start, &secs, taskId, taskset_ea, drain)) { drained = 1; break; }
     }
     ReleaseSRWLockExclusive(&s_sig_lock);
 #else
     pthread_mutex_lock(&s_sig_lock);
     while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
-        if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0) {
-            static int _n = 0;
-            if (++secs && _n < 16) { _n++;
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
-                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
-            if (drain && secs >= drain) { drained = 1; break; }
-        }
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)poll_ms * 1000000L;
+        while (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+        if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0 &&
+            spu_wait_signal_tick(t_start, &secs, taskId, taskset_ea, drain)) { drained = 1; break; }
     }
     pthread_mutex_unlock(&s_sig_lock);
 #endif
