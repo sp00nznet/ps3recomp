@@ -153,7 +153,8 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
 /* Same, but runs the SPU job on its own detached host thread so the PPU caller
  * is not blocked. Required for persistent SPURS service/worker tasks that loop
  * waiting on PPU-side signals (running them inline deadlocks). */
-/* SPURS task identity is captured before handing work to a host worker. */
+/* Explicit identity; shared signature with the pending #848/#883 fixes.
+ * Task2 callers never use the legacy global handoff. */
 int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
                                uint32_t args_ea, uint32_t taskset_ea, uint32_t taskid);
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,

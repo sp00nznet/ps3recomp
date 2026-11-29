@@ -23,8 +23,18 @@ void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 void spu_coh_notify_write(uint32_t ea) {(void)ea;}
 void ps3_ww_report_inline(uint32_t ea,uint64_t value,int width) {(void)ea;(void)value;(void)width;}
-void spu_taskset2_register(uint32_t ea) {(void)ea;}
+static uint32_t registered_taskset2;
+void spu_taskset2_lock(void) {}
+void spu_taskset2_unlock(void) {}
+int spu_taskset2_known(uint32_t ea) { return registered_taskset2==ea; }
+int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+{ (void)notify; assert(!registered_taskset2); registered_taskset2=ea; return 1; }
+int spu_taskset2_release(uint32_t ea)
+{ assert(registered_taskset2==ea); registered_taskset2=0; return 1; }
 void spu_taskset_register(uint32_t ea) {(void)ea;}
+int64_t sys_event_flag_set_host(uint32_t id, uint64_t bits)
+{ (void)id; (void)bits; abort(); }
+int64_t sys_event_flag_destroy_host(uint32_t id) { (void)id; abort(); }
 int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init) {
     vm_write32(id_out, 7u); (void)init; return 0; }
 static _Alignas(128) uint8_t memory[0x10000];

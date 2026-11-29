@@ -10,6 +10,7 @@
  */
 
 #include "cellSpurs.h"
+#include "../../runtime/spu/spu_task2.h"
 #include "../../runtime/platform/win32_compat.h"
 #include "../../runtime/ps3_log.h"
 #include "spu_workload.h"   /* SPU image -> lifted-entry dispatch (runtime/spu) */
@@ -1078,11 +1079,16 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
     return spurs_create_taskset(spurs, taskset, attr_h->args, NULL, 0, size);
 }
 
-/* CellSpursTasksetAttribute2 (128 bytes, big-endian in guest memory):
+static int task2_range_valid(u64 ea, u32 bytes)
+{
+    return ea <= UINT32_MAX && spurs_guest_range_valid((u32)ea, bytes);
+}
+
+/* CellSpursTasksetAttribute2 (512 bytes, big-endian in guest memory):
  * +0x00 revision u32, +0x04 name char*, +0x08 args u64, +0x10 priority u8[8],
  * +0x18 maxContention u32, +0x1C enableClearLs s32, +0x20 taskNameBuffer. */
 enum {
-    TS2ATTR_SIZE        = 0x80,
+    TS2ATTR_SIZE        = 0x200,
     TS2ATTR_REVISION    = 0x00,
     TS2ATTR_ARGS        = 0x08,
     TS2ATTR_PRIORITY    = 0x10,
@@ -1094,7 +1100,7 @@ enum {
 s32 _cellSpursTasksetAttribute2Initialize(u64 attr_ea, u32 revision)
 {
     if (!attr_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    if (!spurs_guest_range_valid((u32)attr_ea, TS2ATTR_SIZE)) return (s32)0x8041090Du;
+    if (!task2_range_valid(attr_ea, TS2ATTR_SIZE)) return (s32)0x8041090Du;
     memset(vm_base + (u32)attr_ea, 0, TS2ATTR_SIZE);
     vm_write32((u32)attr_ea + TS2ATTR_REVISION, revision);
     memset(vm_base + (u32)attr_ea + TS2ATTR_PRIORITY, 1, 8);
@@ -1106,32 +1112,48 @@ s32 _cellSpursTasksetAttribute2Initialize(u64 attr_ea, u32 revision)
  * a null attr means the defaults above. */
 s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 attr_ea)
 {
-    u64 args = 0;
-    u32 maxContention = 8;
-    if (attr_ea) {
-        if (!spurs_guest_range_valid((u32)attr_ea, TS2ATTR_SIZE)) return (s32)0x8041090Du;
-        args = vm_read64((u32)attr_ea + TS2ATTR_ARGS);
-        maxContention = vm_read32((u32)attr_ea + TS2ATTR_MAX_CONT);
-        if (vm_read32((u32)attr_ea + TS2ATTR_NAME_BUF) & 0xFu) return CELL_SPURS_TASK_ERROR_ALIGN;
+    u64 owner = (uintptr_t)spurs, ea = (uintptr_t)taskset;
+    if (!owner || !ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if ((owner | ea) & 127u) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (owner > UINT32_MAX || !task2_range_valid(ea, SPURS_TASKSET2_SIZE) ||
+        (attr_ea && !task2_range_valid(attr_ea, TS2ATTR_SIZE)))
+        return CELL_SPURS_TASK_ERROR_FAULT;
+    if (!spurs_inst_find((u32)owner)) return CELL_SPURS_TASK_ERROR_STAT;
+    u32 names = attr_ea ? vm_read32((u32)attr_ea + TS2ATTR_NAME_BUF) : 0;
+    if (names & 15u) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (names && !task2_range_valid(names, 4096)) return CELL_SPURS_TASK_ERROR_FAULT;
+    u32 max = attr_ea ? vm_read32((u32)attr_ea + TS2ATTR_MAX_CONT) : 8;
+    if (!max || max > 8) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (attr_ea) for (unsigned i = 0; i < 8; ++i)
+        if (vm_read8((u32)attr_ea + TS2ATTR_PRIORITY + i) > 15) return CELL_SPURS_TASK_ERROR_INVAL;
+    u64 args = attr_ea ? vm_read64((u32)attr_ea + TS2ATTR_ARGS) : 0;
+    spu_taskset2_lock();
+    if (spu_taskset2_known((u32)ea)) { spu_taskset2_unlock(); return CELL_SPURS_TASK_ERROR_BUSY; }
+    extern int64_t sys_event_flag_set_host(uint32_t, uint64_t);
+    uint8_t* saved = malloc(SPURS_TASKSET2_SIZE);
+    if (!saved || !spu_taskset2_register((u32)ea, sys_event_flag_set_host)) {
+        free(saved); spu_taskset2_unlock(); return CELL_SPURS_TASK_ERROR_NOMEM;
     }
-    if (((u32)(uintptr_t)taskset) & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
-    s32 rc = spurs_create_taskset(spurs, taskset, args, NULL, maxContention, SPURS_TASKSET2_SIZE);
-    if (rc == CELL_OK) {
-        u32 ts_ea = (u32)(uintptr_t)taskset;
-        /* Only a Taskset2 has the task exit-code array (+0x1980) that the SPU
-         * side of cellSpursJoinTask2 reads; the runtime fills it on task exit
-         * for the tasksets registered here. */
-        extern void spu_taskset2_register(uint32_t ea);
-        spu_taskset2_register(ts_ea);
-        /* A Taskset2 also carries two lv2 event flags (ids at +0x1898 and
-         * +0x189C), and the SPU task library refuses to create a task in a
-         * taskset whose flags are 0 (CELL_SPURS_TASK_ERROR_PERM). God of War:
-         * Ascension's tasks start their next phase that way, from the SPU. */
-        extern int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init_pattern);
-        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID1, 0);
-        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID2, 0);
+    memcpy(saved, vm_base + (u32)ea, SPURS_TASKSET2_SIZE);
+    memset(vm_base + (u32)ea, 0, SPURS_TASKSET2_SIZE);
+    spurs_taskset_init((u32)ea, (u32)owner, args, 0, SPURS_TASKSET2_SIZE, 0, 0);
+    extern int64_t sys_event_flag_create_host(uint32_t, uint64_t);
+    extern int64_t sys_event_flag_destroy_host(uint32_t);
+    int64_t rc = sys_event_flag_create_host((u32)ea + CSTS_EVENT_FLAG_ID1, 0);
+    if (!rc) rc = sys_event_flag_create_host((u32)ea + CSTS_EVENT_FLAG_ID2, 0);
+    if (rc) {
+        u32 id = vm_read32((u32)ea + CSTS_EVENT_FLAG_ID1);
+        if (id) sys_event_flag_destroy_host(id);
+        memcpy(vm_base + (u32)ea, saved, SPURS_TASKSET2_SIZE);
+        spu_taskset2_release((u32)ea);
+    } else {
+        vm_write8((u32)ea + CSTS_ENABLE_CLEAR_LS,
+                  attr_ea && vm_read32((u32)attr_ea + 0x1c) ? 1 : 0);
+        vm_write64((u32)ea + 0x18a8, names);
+        if (names) memset(vm_base + names, 0, 4096);
     }
-    return rc;
+    free(saved); spu_taskset2_unlock();
+    return rc ? CELL_SPURS_TASK_ERROR_AGAIN : CELL_OK;
 }
 
 s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
@@ -1183,6 +1205,251 @@ s32 cellSpursTasksetAttributeSetName(CellSpursTasksetAttribute* attr,
     return CELL_OK;
 }
 
+/* Task2 ABI, lifecycle evidence and host error mapping: docs/spurs-task2.md. */
+enum {
+    TS2_EXITCODE = 0x1980,
+    TS2_EXITCODE_STRIDE = 16,
+    TS2_STRUCT_END = 0x2900,
+};
+
+
+/* Shared validated transaction for the BinInfo and Attribute2 APIs. */
+static s32 task2_create(u64 taskset_ea, u64 taskId_ea, u64 elf,
+                       u64 argument_ea, u64 context_ea, u32 size_context,
+                       u64 pattern_ea, u64 name_ea)
+{
+    if (!taskset_ea || !taskId_ea || !elf) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if ((taskset_ea & 127u) || (elf & 15u) || (context_ea & 127u)) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (context_ea && size_context < 1024) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (!task2_range_valid(taskset_ea, TS2_STRUCT_END) ||
+        !task2_range_valid(taskId_ea, 4) || !task2_range_valid(elf, 52) ||
+        (argument_ea && !task2_range_valid(argument_ea, 16)) ||
+        (pattern_ea && !task2_range_valid(pattern_ea, 16)) ||
+        (context_ea && !task2_range_valid(context_ea, size_context))) return CELL_SPURS_TASK_ERROR_FAULT;
+    u32 args[4] = {0}, pattern[4] = {0};
+    u32 blocks = context_ea ? (size_context > 0x3d400 ? 122 : (size_context-1024)/2048) : 0;
+    unsigned bits = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (argument_ea) args[i] = vm_read32((u32)argument_ea + 4*i);
+        if (context_ea && pattern_ea) pattern[i] = vm_read32((u32)pattern_ea + 4*i);
+        for (u32 word = pattern[i]; word; word &= word-1) ++bits;
+    }
+    if (bits > blocks || (pattern[0] & 0xfc000000u)) return CELL_SPURS_TASK_ERROR_INVAL;
+    extern u32 ppu_vm_size;
+    u64 available = (ppu_vm_size ? (u64)ppu_vm_size : 0x100000000ull) - elf;
+    if (available > 2u*1024*1024) available = 2u*1024*1024;
+    const uint8_t* image = vm_base + (u32)elf;
+    size_t size = spu_task2_image_size(image, (size_t)available);
+    if (!size) return CELL_SPURS_TASK_ERROR_NOEXEC;
+    spu_taskset2_lock();
+    u32 ea = (u32)taskset_ea;
+    s32 rc = CELL_OK;
+    if (!spu_taskset2_known(ea) || vm_read32(ea+CSTS_SIZE_FIELD) < TS2_STRUCT_END ||
+        (!vm_read32(ea+CSTS_EVENT_FLAG_ID1) && !vm_read32(ea+CSTS_EVENT_FLAG_ID2)))
+        rc = CELL_SPURS_TASK_ERROR_PERM;
+    else if (vm_read8(ea+0x70) & 2) rc = CELL_SPURS_TASK_ERROR_BUSY;
+    u64 names_ea = vm_read64(ea+0x18a8);
+    if (!rc && names_ea && !task2_range_valid(names_ea, 4096)) rc=CELL_SPURS_TASK_ERROR_FAULT;
+    u32 names = (u32)names_ea;
+    char name[32] = {0};
+    if (!rc && names && name_ea) {
+        for (unsigned i=0; i<31; ++i) {
+            if (!task2_range_valid(name_ea+i, 1)) { rc=CELL_SPURS_TASK_ERROR_FAULT; break; }
+            name[i]=(char)vm_read8((u32)name_ea+i); if (!name[i]) break;
+        }
+    }
+    if (rc) { spu_taskset2_unlock(); return rc; }
+    u32 slot = spurs_taskset_take_slot(ea, 128);
+    if (slot == 128) { spu_taskset2_unlock(); return CELL_SPURS_TASK_ERROR_AGAIN; }
+    u32 ti = ea + CSTS_TASKINFO + slot*TI_SIZE, rec = ea + TS2_EXITCODE + slot*16;
+    uint8_t old_info[TI_SIZE], old_exit[16], old_name[32];
+    memcpy(old_info, vm_base+ti, TI_SIZE); memcpy(old_exit, vm_base+rec, 16);
+    if (names) memcpy(old_name, vm_base+names+slot*32, 32);
+    spurs_taskset_add_task(ea, slot, elf|4u, context_ea|blocks, args, pattern);
+    spu_taskset2_set_exit(ea, slot, 0, 0);
+    spu_lockline_lock();
+    ++vm_base[ea+0x71]; spu_coh_notify_write(ea);
+    spu_lockline_unlock();
+    if (names && name_ea) memcpy(vm_base+names+slot*32, name, 32);
+    int dispatch = spu_workload_dispatch_task2(image, (u32)size, (u32)context_ea, ea, slot);
+    if (dispatch != 1) {
+        rc = dispatch == -1 ? CELL_SPURS_TASK_ERROR_NOSYS : dispatch == -2 ?
+             CELL_SPURS_TASK_ERROR_NOMEM : dispatch == -3 ? CELL_SPURS_TASK_ERROR_NOEXEC : CELL_SPURS_TASK_ERROR_AGAIN;
+        spu_lockline_lock();
+        for (unsigned off=0; off<=0x50; off+=0x10)
+            vm_base[ea+off+slot/8] &= (uint8_t)~(0x80u >> (slot&7));
+        memcpy(vm_base+ti, old_info, TI_SIZE); memcpy(vm_base+rec, old_exit, 16);
+        --vm_base[ea+0x71];
+        if (names) memcpy(vm_base+names+slot*32, old_name, 32);
+        spu_coh_notify_write(ea); spu_coh_notify_write(rec);
+        spu_lockline_unlock();
+    } else vm_write32((u32)taskId_ea, slot);
+    spu_taskset2_unlock(); return rc;
+}
+
+/* Firmware ABI: the seventh argument and BinInfo reserved word must be zero. */
+s32 cellSpursCreateTask2WithBinInfo(u64 taskset_ea, u64 taskId_ea, u64 binInfo_ea,
+                                    u64 argument_ea, u64 context_ea, u64 name_ea,
+                                    u64 reserved)
+{
+    if (!binInfo_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (reserved) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (!task2_range_valid(binInfo_ea,32)) return CELL_SPURS_TASK_ERROR_FAULT;
+    if (vm_read32((u32)binInfo_ea+12)) return CELL_SPURS_TASK_ERROR_INVAL;
+    return task2_create(taskset_ea,taskId_ea,vm_read64((u32)binInfo_ea),argument_ea,
+                        context_ea,vm_read32((u32)binInfo_ea+8),binInfo_ea+16,name_ea);
+}
+
+/* Scoped notification waiter. Lock order is Task2 lifetime -> guest lock-line
+ * -> waiter mutex. Both outer locks are dropped before waiting. A notification
+ * between checking the predicate and entering the wait is remembered. */
+typedef struct {
+#ifdef _WIN32
+    CRITICAL_SECTION lock;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t cv;
+#endif
+    int notified;
+} Task2Wait;
+
+static void task2_written(void* opaque)
+{
+    Task2Wait* wait = (Task2Wait*)opaque;
+#ifdef _WIN32
+    EnterCriticalSection(&wait->lock);
+    wait->notified = 1;
+    WakeConditionVariable(&wait->cv);
+    LeaveCriticalSection(&wait->lock);
+#else
+    pthread_mutex_lock(&wait->lock);
+    wait->notified = 1;
+    pthread_cond_signal(&wait->cv);
+    pthread_mutex_unlock(&wait->lock);
+#endif
+}
+
+s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
+{
+    if (!taskset_ea || !exitCode_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (taskset_ea & 127u) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (taskId >= 128) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (!task2_range_valid(taskset_ea, TS2_STRUCT_END) || !task2_range_valid(exitCode_ea, 4))
+        return CELL_SPURS_TASK_ERROR_FAULT;
+    Task2Wait wait; wait.notified = 0;
+#ifdef _WIN32
+    InitializeCriticalSection(&wait.lock); InitializeConditionVariable(&wait.cv);
+#else
+    if (pthread_mutex_init(&wait.lock, NULL)) return CELL_SPURS_TASK_ERROR_NOMEM;
+    if (pthread_cond_init(&wait.cv, NULL)) {
+        pthread_mutex_destroy(&wait.lock); return CELL_SPURS_TASK_ERROR_NOMEM;
+    }
+#endif
+    u32 ea=(u32)taskset_ea, rec=ea+TS2_EXITCODE+16*taskId, code=0;
+    s32 rc=CELL_OK; int claimed=0;
+    u32 event_flag=0;
+    spu_coh_watch watch;
+    spu_taskset2_lock(); spu_lockline_lock();
+    spu_coh_watch_add(&watch, rec, task2_written, &wait);
+    for (;;) {
+        uint8_t* record=vm_base+rec;
+        u32 state=record[15]&15;
+        if (!spu_taskset2_known(ea)) { rc=CELL_SPURS_TASK_ERROR_STAT; break; }
+        u64 names_ea=vm_read64(ea+0x18a8);
+        if (names_ea && !task2_range_valid(names_ea,4096)) {
+            if (claimed) { record[14]=0; memset(record,0,8); spu_coh_notify_write(rec); }
+            rc=CELL_SPURS_TASK_ERROR_FAULT; break;
+        }
+        if (!claimed) {
+            if (record[14] || (state!=2 && state!=3 && record[15]!=0x11)) {
+                rc=CELL_SPURS_TASK_ERROR_STAT; break;
+            }
+            if (state==1 && (vm_read64(rec)!=0)) { rc=CELL_SPURS_TASK_ERROR_BUSY; break; }
+            event_flag=vm_read32(ea+CSTS_EVENT_FLAG_ID1+(taskId/64)*4);
+            record[0]=event_flag>>24; record[1]=event_flag>>16;
+            record[2]=event_flag>>8; record[3]=event_flag;
+            record[4]=record[5]=record[6]=0xff; record[7]=(uint8_t)taskId;
+            record[14]=1; claimed=1; /* one consuming Join per task instance */
+            spu_coh_notify_write(rec);
+        }
+        if ((state==2 || state==3) && !spu_taskset2_busy(ea, taskId)) {
+            code=((u32)record[8]<<24)|((u32)record[9]<<16)|((u32)record[10]<<8)|record[11];
+            rc = state==3 ? CELL_SPURS_TASK_ERROR_ABORT : CELL_OK;
+            memset(record,0,16);
+            for (unsigned off=0; off<=0x50; off+=0x10)
+                vm_base[ea+off+taskId/8] &= (uint8_t)~(0x80u>>(taskId&7));
+            if (vm_base[ea+0x71]) --vm_base[ea+0x71];
+            u32 names=(u32)vm_read64(ea+0x18a8);
+            if (names) vm_base[names+32*taskId]=0;
+            spu_coh_notify_write(ea); spu_coh_notify_write(rec);
+            break;
+        }
+        spu_lockline_unlock(); spu_taskset2_unlock();
+#ifdef _WIN32
+        EnterCriticalSection(&wait.lock);
+        while (!wait.notified) if (!SleepConditionVariableCS(&wait.cv,&wait.lock,INFINITE)) abort();
+        wait.notified=0; LeaveCriticalSection(&wait.lock);
+#else
+        pthread_mutex_lock(&wait.lock);
+        while (!wait.notified) if (pthread_cond_wait(&wait.cv,&wait.lock)) abort();
+        wait.notified=0; pthread_mutex_unlock(&wait.lock);
+#endif
+        spu_taskset2_lock(); spu_lockline_lock();
+    }
+    spu_coh_watch_remove(&watch);
+    spu_lockline_unlock();
+    /* Publish while lifetime is still held: Destroy cannot complete before
+     * this caller's last access, even if output aliases the taskset. */
+    if (claimed && event_flag && (rc==CELL_OK || (u32)rc==CELL_SPURS_TASK_ERROR_ABORT)) {
+        extern int64_t sys_event_flag_clear_host(uint32_t, uint64_t);
+        sys_event_flag_clear_host(event_flag, ~(1ull << (taskId&63)));
+    }
+    if (rc==CELL_OK) vm_write32((u32)exitCode_ea,code);
+    spu_taskset2_unlock();
+#ifdef _WIN32
+    DeleteCriticalSection(&wait.lock);
+#else
+    pthread_cond_destroy(&wait.cv); pthread_mutex_destroy(&wait.lock);
+#endif
+    return rc;
+}
+
+s32 cellSpursDestroyTaskset2(u64 taskset_ea)
+{
+    if (!taskset_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (taskset_ea&127u) return CELL_SPURS_TASK_ERROR_ALIGN;
+    if (!task2_range_valid(taskset_ea,TS2_STRUCT_END)) return CELL_SPURS_TASK_ERROR_FAULT;
+    u32 ea=(u32)taskset_ea;
+    spu_taskset2_lock();
+    s32 rc=CELL_OK;
+    if (vm_read32(ea+CSTS_WID)>31) rc=CELL_SPURS_TASK_ERROR_INVAL;
+    else if (!spu_taskset2_known(ea)) rc=CELL_SPURS_TASK_ERROR_STAT;
+    else if (spu_taskset2_busy(ea,128)) rc=CELL_SPURS_TASK_ERROR_BUSY;
+    spu_lockline_lock();
+    if (!rc) {
+        if (vm_base[ea+0x70]&2) rc=CELL_SPURS_TASK_ERROR_INVAL;
+        else if (vm_base[ea+0x71]) rc=CELL_SPURS_TASK_ERROR_BUSY;
+        for (unsigned i=0; i<16 && !rc; ++i)
+            if (vm_base[ea+CSTS_ENABLED+i]) rc=CELL_SPURS_TASK_ERROR_BUSY;
+        for (unsigned i=0; i<128 && !rc; ++i)
+            if (vm_base[ea+TS2_EXITCODE+16*i+14]) rc=CELL_SPURS_TASK_ERROR_BUSY;
+        if (!rc) { vm_base[ea+0x70]|=2; spu_coh_notify_write(ea); }
+    }
+    spu_lockline_unlock();
+    if (!rc) {
+        extern int64_t sys_event_flag_destroy_host(uint32_t);
+        for (unsigned off=CSTS_EVENT_FLAG_ID1; off<=CSTS_EVENT_FLAG_ID2; off+=4) {
+            u32 id=vm_read32(ea+off);
+            if (id) sys_event_flag_destroy_host(id);
+            vm_write32(ea+off,0);
+        }
+        spu_taskset2_release(ea);
+        vm_write32(ea+CSTS_WID,32);
+    }
+    spu_taskset2_unlock(); return rc;
+}
+
 /* =========================================================================
  * Task
  * =====================================================================*/
@@ -1225,7 +1492,8 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     }
 
-    if (!g_ydkj_real_taskset_ea) { /* real-BE init flag (native ->initialized clobbered by BE layout) */
+    if (!spu_taskset2_known(taskset_ea) && !g_ydkj_real_taskset_ea) {
+        /* Taskset2 construction deliberately does not seed legacy globals. */
         fprintf(stderr, "[cellSpurs] CreateTask REJECT no-init (taskset=0x%08X elf=0x%08X)\n",
                 taskset_ea, elf_ea);
         return CELL_SPURS_TASK_ERROR_STAT;
@@ -1358,7 +1626,7 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
                     /* Async: SPURS tasks are persistent workers — running them
                      * inline would block this PPU thread forever (deadlock). */
                     spu_workload_dispatch_task(host_elf, (uint32_t)sz,
-                                                (uint32_t)(uintptr_t)context, taskset_ea, i);
+                                               (uint32_t)(uintptr_t)context, taskset_ea, i);
             }
             return CELL_OK;
         }
@@ -1544,18 +1812,18 @@ s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
                          u64 argument_ea, u64 attr_ea)
 {
     if (!taskset || !id_ea || !elf_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    u32 context_ea = 0, size_context = 0, ls_pattern_ea = 0;
+    u64 context_ea=0, name_ea=0, pattern_ea=0;
+    u32 size_context=0;
     if (attr_ea) {
-        if (!spurs_guest_range_valid((u32)attr_ea, 0x24)) return (s32)0x8041090Du;
-        size_context  = vm_read32((u32)attr_ea + TASK2ATTR_SIZE_CTX);
-        context_ea    = (u32)vm_read64((u32)attr_ea + TASK2ATTR_EA_CTX);
-        ls_pattern_ea = (u32)attr_ea + TASK2ATTR_LS_PAT;
+        if (!task2_range_valid(attr_ea,0x24)) return CELL_SPURS_TASK_ERROR_FAULT;
+        if (vm_read32((u32)attr_ea+TASK2ATTR_REVISION)) return CELL_SPURS_TASK_ERROR_INVAL;
+        size_context=vm_read32((u32)attr_ea+TASK2ATTR_SIZE_CTX);
+        context_ea=vm_read64((u32)attr_ea+TASK2ATTR_EA_CTX);
+        pattern_ea=attr_ea+TASK2ATTR_LS_PAT;
+        name_ea=vm_read32((u32)attr_ea+TASK2ATTR_NAME);
     }
-    s32 rc = cellSpursCreateTask(taskset, (CellSpursTaskId*)(uintptr_t)(u32)id_ea,
-                                 (void*)(uintptr_t)(u32)elf_ea,
-                                 (void*)(uintptr_t)context_ea, size_context,
-                                 ls_pattern_ea, (u32)argument_ea);
-    return rc;
+    return task2_create((uintptr_t)taskset,id_ea,elf_ea,argument_ea,
+                        context_ea,size_context,pattern_ea,name_ea);
 }
 
 /* The SDK's versioned taskset-attribute initializer. Only argTaskset and the

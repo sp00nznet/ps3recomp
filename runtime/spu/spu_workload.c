@@ -6,6 +6,8 @@
  * spu_workload_dispatch(); the registry is populated by the title's lifted set.
  */
 #include "spu_workload.h"
+#include "spu_task2.h"
+#include "spu_coherency.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../ps3_log.h"      /* ps3_log_verbose */
 #include <stdio.h>
@@ -257,6 +259,36 @@ size_t spu_elf_image_size(const uint8_t* image, size_t max_avail)
     return (size_t)end;
 }
 
+/* Task2 accepts an ELF only after every table/segment it will read has
+ * backing. The legacy size estimator intentionally clamps truncated images;
+ * that behavior is not a validation boundary for a public HLE entry point. */
+size_t spu_task2_image_size(const uint8_t* image, size_t available)
+{
+    if (!image || available < 52 || memcmp(image, "\177ELF\1\2\1\0", 8) ||
+        rd_be16(image+18) != 23 || rd_be32(image+24) < 0x3000 ||
+        rd_be32(image+24) >= SPU_LS_SIZE) return 0;
+    uint32_t ph=rd_be32(image+28), sh=rd_be32(image+32);
+    unsigned pn=rd_be16(image+44), ps=rd_be16(image+42);
+    unsigned sn=rd_be16(image+48), ss=rd_be16(image+46);
+    if (!pn || ps<32 || (uint64_t)ph+(uint64_t)pn*ps>available ||
+        (sn && (ss<40 || (uint64_t)sh+(uint64_t)sn*ss>available))) return 0;
+    int loads=0;
+    for (unsigned i=0;i<pn;++i) {
+        const uint8_t* p=image+ph+(size_t)i*ps;
+        if (rd_be32(p)!=1) continue;
+        ++loads;
+        uint32_t va=rd_be32(p+8), files=rd_be32(p+16), mem=rd_be32(p+20);
+        if (va<0x3000 || files>mem || (uint64_t)va+mem>SPU_LS_SIZE ||
+            (uint64_t)rd_be32(p+4)+files>available) return 0;
+    }
+    for (unsigned i=0;i<sn;++i) {
+        const uint8_t* p=image+sh+(size_t)i*ss;
+        if (rd_be32(p+4)!=8 && (uint64_t)rd_be32(p+16)+rd_be32(p+20)>available) return 0;
+    }
+    size_t size=spu_elf_image_size(image,available);
+    return loads && size >= (uint64_t)ph+(uint64_t)pn*ps ? size : 0;
+}
+
 /* ---- dispatch ---------------------------------------------------------- */
 
 /* Dispatch fingerprints the whole image on the calling PPU thread, one byte at
@@ -401,6 +433,9 @@ typedef struct {
     uint32_t            r3[4];        /* captured race-free at dispatch time */
     int                 have_r3;
     uint32_t            spurs_ea;     /* captured owner, never inferred in a worker */
+    uint8_t*            prepared_ls; /* Task2: validated and owned before submission */
+    spu_coh_watch      exit_watch;
+    int                guest_completed, guest_reused; /* lock-line protected */
     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
     uint32_t            taskid;
 #ifndef _WIN32
@@ -538,7 +573,7 @@ static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
 
 static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
 {
-    if (!taskset_ea || t >= 128 || s_ts_held) return;   /* held: caller set it */
+    if (!taskset_ea || t >= 128 || s_ts_held || spu_taskset2_known(taskset_ea)) return;   /* held: caller set it */
     ts_lock();
     uint8_t* r = ts_running(taskset_ea);
     uint8_t m = (uint8_t)(0x80u >> (t & 7));
@@ -548,52 +583,228 @@ static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)
 
 /* For cellSpursCreateTask: mark the slot running BEFORE its ready/enabled
  * bits go into the taskset, or a task exiting in between starts it too. */
+static int task2_reserve(uint32_t ea, uint32_t task);
 void spu_taskset_mark_running(uint32_t taskset_ea, uint32_t t)
 {
+    if (task2_reserve(taskset_ea, t)) return;
     spu_taskset_mark(taskset_ea, t, 1);
 }
 
-/* CellSpursTaskset2 keeps a 16-byte task_exit_code[128] at +0x1980 that the
-     * SPU-side join reads: byte 14 must be 0 (non-zero reads as ESRCH), byte 15 low nibble =
-     * state (2 = exited, 4 = joined), exit code at +8. The SPURS kernel writes
-     * it when a task exits; nothing here did, so a task that joins its workers
-     * (Havok's master SPU task does) retried forever and the PPU waited on it.
-     * Only Taskset2s have the array -- a v1 taskset ends at 0x1900. */
-static uint32_t s_ts2[16]; static int s_n_ts2;
-void spu_taskset2_register(uint32_t ea)
+/* A Taskset2 stays registered until every worker and unjoined task retires.
+ * The guest exit record is authoritative for PPU and SPU-created tasks; host
+ * run bits only prevent duplicate execution and premature storage reuse. */
+typedef struct task2_set {
+    struct task2_set* next;
+    uint32_t ea;
+    uint8_t running[128];
+    spu_task2_flag_notify notify_flag;
+} task2_set;
+static task2_set* s_task2_sets;
+static _Thread_local unsigned s_task2_depth;
+#ifdef _WIN32
+static SRWLOCK s_task2_lock = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_task2_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+void spu_taskset2_lock(void)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return;
-    if (s_n_ts2 < 16) s_ts2[s_n_ts2++] = ea;
+    if (s_task2_depth++) return;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_task2_lock);
+#else
+    pthread_mutex_lock(&s_task2_lock);
+#endif
 }
-static int spu_taskset_is_v2(uint32_t ea)
+void spu_taskset2_unlock(void)
 {
-    for (int i = 0; i < s_n_ts2; i++) if (s_ts2[i] == ea) return 1;
-    return 0;
+    if (--s_task2_depth) return;
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_task2_lock);
+#else
+    pthread_mutex_unlock(&s_task2_lock);
+#endif
 }
-void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+static task2_set* task2_find(uint32_t ea)
+{
+    for (task2_set* s = s_task2_sets; s; s = s->next) if (s->ea == ea) return s;
+    return NULL;
+}
+static int task2_reserve(uint32_t ea, uint32_t task)
+{
+    spu_taskset2_lock();
+    task2_set* s = task2_find(ea);
+    if (s && task < 128 && !s->running[task]) s->running[task] = 2;
+    spu_taskset2_unlock();
+    return s != NULL;
+}
+int spu_taskset2_known(uint32_t ea)
+{
+    spu_taskset2_lock(); int found = task2_find(ea) != NULL;
+    spu_taskset2_unlock(); return found;
+}
+int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+{
+    spu_taskset2_lock();
+    int ok = task2_find(ea) == NULL;
+    task2_set* s = ok ? calloc(1, sizeof(*s)) : NULL;
+    if (s) { s->ea = ea; s->notify_flag = notify; s->next = s_task2_sets; s_task2_sets = s; }
+    spu_taskset2_unlock(); return s != NULL;
+}
+int spu_taskset2_busy(uint32_t ea, uint32_t task)
+{
+    spu_taskset2_lock(); task2_set* s = task2_find(ea); int busy = 0;
+    if (s) {
+        if (task < 128) busy = s->running[task];
+        else for (unsigned i = 0; i < 128; ++i) busy |= s->running[i];
+    }
+    spu_taskset2_unlock(); return busy;
+}
+int spu_taskset2_release(uint32_t ea)
+{
+    spu_taskset2_lock();
+    task2_set** link = &s_task2_sets;
+    while (*link && (*link)->ea != ea) link = &(*link)->next;
+    int ok = *link && !spu_taskset2_busy(ea, 128);
+    if (ok) {
+        extern int spu_taskset_consume_wake(uint32_t);
+        spu_taskset_consume_wake(ea);
+        task2_set* s = *link; *link = s->next; free(s);
+    }
+    spu_taskset2_unlock(); return ok;
+}
+static void task2_notify_waiter(uint32_t ea, uint32_t kind,
+                            uint32_t waiter, uint32_t target)
+{
+    if (kind == 1) {
+        spu_task2_flag_notify notify = task2_find(ea)->notify_flag;
+        if (waiter && notify) notify(waiter, 1ull << (target & 63));
+    } else if (kind == 2) {
+        extern void spu_taskset_signal_task(uint32_t, uint32_t);
+        uint32_t ts = target & ~127u;
+        extern uint32_t ppu_vm_size;
+        uint64_t limit = ppu_vm_size ? ppu_vm_size : 0x100000000ull;
+        if (ts && (uint64_t)ts + 0x80 <= limit)
+            spu_taskset_signal_task(ts, target & 127u);
+    }
+}
+void spu_taskset2_set_exit(uint32_t ea, uint32_t task, int exited, uint32_t code)
 {
     extern uint8_t* vm_base;
-    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
-    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
-    extern void spu_coh_notify_write(uint32_t);
-    const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
-    uint8_t* e = vm_base + ea;
-    spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
-    memset(e, 0, 16);
-    if (exited) {
-        e[8] = (uint8_t)(code >> 24); e[9] = (uint8_t)(code >> 16); e[10] = (uint8_t)(code >> 8); e[11] = (uint8_t)code;
-        e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
+    spu_taskset2_lock();
+    if (task < 128 && task2_find(ea)) {
+        uint32_t rec = ea + 0x1980 + task * 16;
+        uint8_t* e = vm_base + rec;
+        uint32_t waiter = 0, target = 0, kind = 0;
+        spu_lockline_lock();
+        if (!exited) { memset(e, 0, 16); e[15] = 0x11; }
+        else {
+            e[8] = code >> 24; e[9] = code >> 16; e[10] = code >> 8; e[11] = code;
+            kind = e[14]; waiter = rd_be32(e); target = rd_be32(e+4);
+            e[15] = exited > 0 ? 2 : 3; /* preserve the waiting joiner's claim */
+        }
+        spu_coh_notify_write(rec);
+        spu_lockline_unlock();
+        task2_notify_waiter(ea, kind, waiter, target);
     }
-    spu_coh_notify_write(ea);
+    spu_taskset2_unlock();
+}
+/* The guest can consume and recycle a completed record before its old host
+ * worker returns. Observe coherent state transitions without acquiring the
+ * lifetime mutex (callbacks already hold the lock-line lock). */
+static void task2_record_written(void* opaque)
+{
+    extern uint8_t* vm_base;
+    spu_async_job* j = opaque;
+    unsigned state = vm_base[j->taskset_ea+0x1980+16*j->taskid+15] & 15;
+    if (state == 2 || state == 3) j->guest_completed = 1;
+    else if (j->guest_completed) j->guest_reused = 1;
+}
+static void task2_schedule(uint32_t ea);
+static void task2_finished(spu_async_job* j, uint32_t code)
+{
+    extern uint8_t* vm_base;
+    uint32_t ea = j->taskset_ea, task = j->taskid;
+    spu_taskset2_lock();
+    task2_set* s = task2_find(ea);
+    extern void spu_taskset_round_drop(uint32_t, uint32_t);
+    spu_taskset_round_drop(ea, task);
+    spu_lockline_lock();
+    spu_coh_watch_remove(&j->exit_watch);
+    int completed = j->guest_completed, reused = j->guest_reused;
+    uint32_t kind = 0, waiter = 0, target = 0;
+    free(j); /* All job storage retires before completion becomes consumable. */
+    if (s && task < 128) {
+        uint8_t mask = (uint8_t)(0x80u >> (task & 7));
+        if (!reused) {
+            for (unsigned off = 0; off <= 0x20; off += 0x10)
+                vm_base[ea + off + task / 8] &= (uint8_t)~mask;
+            /* Task2 IDs survive exit until Join; Task1 remains recyclable. */
+            if (!(rd_be32(vm_base+ea+0x80+48*task+0x14) & 4))
+                vm_base[ea+0x30+task/8] &= (uint8_t)~mask;
+        }
+        if (!completed && !reused) {
+            uint8_t* e = vm_base+ea+0x1980+16*task;
+            e[8]=code>>24; e[9]=code>>16; e[10]=code>>8; e[11]=code;
+            kind=e[14]; waiter=rd_be32(e); target=rd_be32(e+4);
+            e[15]=2;
+        }
+        s->running[task] = 0;
+        spu_coh_notify_write(ea);
+        /* An early guest exit is authoritative, including its code/ABORT.
+         * Wake a PPU Join again now that the host has actually retired. */
+        spu_coh_notify_write(ea+0x1980+16*task);
+    }
     spu_lockline_unlock();
+    if (s && task < 128) {
+        task2_notify_waiter(ea, kind, waiter, target);
+        task2_schedule(ea);
+    }
+    spu_taskset2_unlock();
+}
+static void task2_schedule(uint32_t ea)
+{
+    extern uint8_t* vm_base;
+    extern uint32_t ppu_vm_size;
+    spu_taskset2_lock();
+    task2_set* s = task2_find(ea);
+    if (!s) { spu_taskset2_unlock(); return; }
+    for (unsigned t = 0; t < 128; ++t) {
+        uint32_t elf = 0, context = 0;
+        uint8_t mask = (uint8_t)(0x80u >> (t & 7));
+        spu_lockline_lock();
+        uint8_t* ts = vm_base + ea;
+        if (!s->running[t] && (ts[0x30+t/8] & mask) &&
+            ((ts[0x10+t/8] | ts[0x20+t/8]) & mask)) {
+            uint8_t* ti = ts + 0x80 + 48*t;
+            elf = rd_be32(ti+0x14) & ~15u;
+            context = rd_be32(ti+0x1c) & ~127u;
+        }
+        spu_lockline_unlock();
+        if (!elf) continue;
+        uint64_t limit = ppu_vm_size ? ppu_vm_size : 0x100000000ull;
+        size_t available = elf < limit ? (size_t)(limit - elf) : 0;
+        if (available > 2u*1024*1024) available = 2u*1024*1024;
+        size_t size = spu_task2_image_size(vm_base+elf, available);
+        int rc = size ? spu_workload_dispatch_task2(vm_base+elf, (uint32_t)size, context, ea, t) : -3;
+        if (rc != 1) {
+            /* An SPU-created task cannot return a host submission error to its
+             * creator. Publish ABORT, so its joiner does not sleep forever. */
+            spu_lockline_lock();
+            ts[0x10+t/8] &= (uint8_t)~mask; ts[0x20+t/8] &= (uint8_t)~mask;
+            spu_coh_notify_write(ea);
+            spu_lockline_unlock();
+            spu_taskset2_set_exit(ea, t, -1, 0);
+        }
+    }
+    spu_taskset2_unlock();
 }
 
 static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
 {
     extern uint8_t* vm_base;
-    extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
+    if (spu_taskset2_known(taskset_ea)) { task2_schedule(taskset_ea); return; }
     ts_lock(); s_ts_held = 1;
     uint8_t* ts = vm_base + taskset_ea;
     uint8_t* run = ts_running(taskset_ea);
@@ -645,7 +856,6 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     for (int i = 0; i < n_start; i++) {
         fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
                         "(after task %u exited)\n", start_t[i], taskset_ea, start_elf[i], done_task);
-        g_ydkj_real_taskset_ea = taskset_ea; g_ydkj_real_taskid = start_t[i];
         spu_workload_dispatch_task(vm_base + start_elf[i], (uint32_t)start_sz[i],
                                    start_ctx[i], taskset_ea, start_t[i]);
     }
@@ -664,12 +874,13 @@ static void spu_async_run(spu_async_job* j)
 {
     spu_run_opts task_opts = {0};
     task_opts.spurs_ea = j->spurs_ea;
-    spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+    if (!j->prepared_ls) spu_taskset_mark(j->taskset_ea, j->taskid, 1);
+    uint32_t task2_code = 0;
     /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
      * back to a fresh per-dispatch LS when disabled / no taskset. */
     spu_ts_ls_slot* ts_slot = NULL;
     int did_load = 0;           /* whether THIS dispatch (re)loaded the image */
-    if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
+    if (!j->prepared_ls && spu_persist_ls_enabled() && j->taskset_ea && j->image_id != 22)
         ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
     uint8_t* ls;
     if (ts_slot) {
@@ -685,13 +896,13 @@ static void spu_async_run(spu_async_job* j)
                     j->taskset_ea, j->taskid, j->image_id,
                     ts_slot->loaded ? "REUSE (state retained)" : "first load"); fflush(stderr); }
     } else {
-        ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+        ls = j->prepared_ls ? j->prepared_ls : (uint8_t*)calloc(1, SPU_LS_SIZE);
     }
     if (ls) {
         uint32_t entry = 0;
         /* Load the image only on a taskset's FIRST task (or every dispatch when
          * not persisting) -- reusing preserves the prior task's LS state. */
-        int loaded = (ts_slot && ts_slot->loaded)
+        int loaded = j->prepared_ls ? 1 : (ts_slot && ts_slot->loaded)
                    ? 1
                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
         if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
@@ -706,7 +917,7 @@ static void spu_async_run(spu_async_job* j)
              * the policy module (libsre @0x30021480 -> LS 0xA00) and write the
              * task descriptor {0xFFFFFFFF, 0x400, 0x2700, 0x3000} at 0x2FB0, then
              * run the cri task, to see how much further it gets. Diagnostic only. */
-            if (j->image_id == 22 && ps3_env_once("YDKJ_CRI_TASKSET")) {
+            if (!j->prepared_ls && j->image_id == 22 && ps3_env_once("YDKJ_CRI_TASKSET")) {
                 /* cri build: load the TASKSET POLICY module (libsre 0x23680 ->
                  * LS 0xA00) alongside the cri task (already at 0x3000), then RUN
                  * THE POLICY ENTRY (tsp_spu_func_00000A00) under image 23. The
@@ -1001,7 +1212,8 @@ static void spu_async_run(spu_async_job* j)
             fprintf(stderr, "[spu_workload] async image=%d RETURNED rc=%d "
                     "(job ran to completion, did not loop)\n", j->image_id, rc);
             spu_serial_release();
-            if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
+            if (j->prepared_ls) task2_code = rd_be32(ls + 0x2FD0);
+            else if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
         }
         /* Persistent LS is retained in its taskset slot for the next task; a
          * per-dispatch LS is freed. */
@@ -1014,7 +1226,9 @@ static void spu_async_run(spu_async_job* j)
         pthread_mutex_unlock(&ts_slot->lock);
 #endif
     }
-    free(j);
+    if (j->prepared_ls) {
+        task2_finished(j, task2_code);
+    } else free(j);
 }
 
 #ifdef _WIN32
@@ -1477,6 +1691,7 @@ void spu_taskset_register(uint32_t ea)
 
 void spu_taskset_line_committed(uint32_t line)
 {
+    if (spu_taskset2_known(line)) task2_schedule(line);
     /* A commit to a taskset's first line (its bitsets) may have created a
      * task: start whatever is enabled, ready or pending, and not running. */
     {
@@ -1609,6 +1824,63 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     return 0;
 }
 
+/* Capture the Taskset owner at publication, for both legacy and prepared Task2 jobs. */
+static uint32_t spu_taskset_owner(uint32_t ea)
+{
+    extern uint32_t ppu_vm_size;
+    if (!vm_base || !ea || (uint64_t)ea + 0x68 > 0x100000000ull ||
+        (ppu_vm_size && (uint64_t)ea + 0x68 > ppu_vm_size)) return 0;
+    return rd_be32(vm_base + ea + 0x64);
+}
+
+static int spu_async_submit(spu_async_job* j);
+
+int spu_workload_dispatch_task2(const uint8_t* image, uint32_t size,
+                               uint32_t context, uint32_t ea, uint32_t task)
+{
+    spu_taskset2_lock();
+    task2_set* s = task2_find(ea);
+    if (!s || task >= 128 || s->running[task] == 1) { spu_taskset2_unlock(); return -4; }
+    /* State 2 reserves a legacy Task1's publication in this Taskset2. */
+    s->running[task] = 0;
+    if (!spu_task2_image_size(image, size)) { spu_taskset2_unlock(); return -3; }
+    uint64_t fp = spu_workload_fingerprint(image, size);
+    spu_lifted_entry_fn fn = NULL;
+    int image_id = 0;
+    for (unsigned i = 0; i < s_registry_count; ++i)
+        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    /* A port may declare a data-only parameter region in an otherwise fixed
+     * image. Keep loading the caller's bytes; only entry lookup is masked. */
+    if (!fn) fn = spu_workload_find_img_masked(image, size, &fp, &image_id);
+    if (!fn) { spu_taskset2_unlock(); return -1; }
+    spu_async_job* j = calloc(1, sizeof(*j));
+    uint8_t* ls = j ? calloc(1, SPU_LS_SIZE) : NULL;
+    int rc = -2;
+    if (ls) {
+        uint32_t entry;
+        if (!spu_elf_load_to_ls(image, size, ls, &entry)) rc = -3;
+        else {
+            j->image = image; j->image_size = size; j->args_ea = context;
+            j->fn = fn; j->image_id = image_id; j->taskset_ea = ea; j->taskid = task;
+            j->spurs_ea = spu_taskset_owner(ea);
+            j->prepared_ls = ls;
+            spu_lockline_lock();
+            spu_coh_watch_add(&j->exit_watch, ea+0x1980+16*task,
+                              task2_record_written, j);
+            s->running[task] = 1;
+            spu_lockline_unlock();
+            if (spu_async_submit(j)) { spu_taskset2_unlock(); return 1; }
+            spu_lockline_lock();
+            spu_coh_watch_remove(&j->exit_watch);
+            s->running[task] = 0;
+            spu_lockline_unlock();
+            rc = -4;
+        }
+    }
+    free(ls); free(j); spu_taskset2_unlock(); return rc;
+}
+
+/* Retained for existing non-Task2 callers. */
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea)
 {
@@ -1619,6 +1891,9 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
                                uint32_t args_ea, uint32_t taskset_ea, uint32_t taskid)
 {
     if (!image || image_size == 0) return 0;
+    if (spu_taskset2_known(taskset_ea))
+        return spu_workload_dispatch_task2(image, image_size, args_ea, taskset_ea, taskid) == 1;
+
 
     uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
     spu_lifted_entry_fn fn = NULL;
@@ -1655,18 +1930,11 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
 
     spu_async_job* j = (spu_async_job*)malloc(sizeof(*j));
     if (!j) return 0;
+    j->prepared_ls = NULL;
     j->image = image; j->image_size = image_size; j->args_ea = args_ea;
     j->fn = fn; j->image_id = image_id;
-    j->taskset_ea = taskset_ea; j->taskid = taskid; j->spurs_ea = 0;
-    /* CellSpursTaskset stores its owning instance as BE u64 at +0x60.
-     * Capture it now, not from mutable global task/instance scratch fields. */
-    extern uint32_t ppu_vm_size;
-    if (vm_base && taskset_ea && (uint64_t)taskset_ea + 0x68 <= 0x100000000ull &&
-        (!ppu_vm_size || (uint64_t)taskset_ea + 0x68 <= ppu_vm_size)) {
-        const uint8_t* p = vm_base + taskset_ea + 0x64;
-        j->spurs_ea = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-                      (uint32_t)p[2] << 8 | p[3];
-    }
+    j->taskset_ea = taskset_ea; j->taskid = taskid;
+    j->spurs_ea = spu_taskset_owner(taskset_ea);
     /* Mark the task running NOW, not when its thread starts: in that gap another
      * task's exit saw it ready-but-not-running and started it a second time
      * (Twisted Metal's level-load inflate tasks each ran twice, concurrently). */
@@ -1714,6 +1982,12 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
                 fprintf(stderr, "\n");
             } } }
 
+    if (!spu_async_submit(j)) { free(j); return 0; }
+    return 1;
+}
+
+static int spu_async_submit(spu_async_job* j)
+{
 #ifdef _WIN32
     /* 256MB RESERVE (not commit): the Bink SPU decoder's per-macroblock brsl
      * chains are deep host call chains with fat lifted frames -- a 1MB stack
@@ -1721,7 +1995,7 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
      * process death) the moment the real decode path first executed. */
     HANDLE th = CreateThread(NULL, 256u << 20, spu_async_thread, j,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!th) { free(j); return 0; }
+    if (!th) { return 0; }
     CloseHandle(th);   /* detached */
 #else
     /* Same 256 MB reservation, for the same reason: pthread stacks are
@@ -1730,7 +2004,6 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
      * the guard page above. */
     if (spu_task_pool_enabled()) {
         if (!spu_task_pool_submit(&s_spu_task_pool, &j->pool_item, spu_async_pool_run, j)) {
-            free(j);
             return 0;
         }
         const unsigned long long n = __atomic_add_fetch(&s_spu_task_pool_tasks, 1, __ATOMIC_RELAXED);
@@ -1745,7 +2018,7 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
     }
     pthread_t th;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
+    if (pthread_attr_init(&attr)) return 0;
     int prc = EINVAL;
     if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
         prc = pthread_create(&th, &attr, spu_async_thread, j);
@@ -1755,7 +2028,7 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
      * beats never dispatching at all. */
     if (prc != 0)
         prc = pthread_create(&th, NULL, spu_async_thread, j);
-    if (prc != 0) { free(j); return 0; }
+    if (prc != 0) { return 0; }
     pthread_detach(th);
 #endif
     return 1;

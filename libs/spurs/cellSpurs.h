@@ -38,6 +38,8 @@ extern "C" {
 #define CELL_SPURS_TASK_ERROR_NOSYS             (CELL_ERROR_BASE_SPURS_TASK | 0x03)
 #define CELL_SPURS_TASK_ERROR_NOMEM             (CELL_ERROR_BASE_SPURS_TASK | 0x04)
 #define CELL_SPURS_TASK_ERROR_SRCH              (CELL_ERROR_BASE_SPURS_TASK | 0x05)
+#define CELL_SPURS_TASK_ERROR_NOEXEC            (CELL_ERROR_BASE_SPURS_TASK | 0x07)
+#define CELL_SPURS_TASK_ERROR_ABORT             (CELL_ERROR_BASE_SPURS_TASK | 0x20)
 #define CELL_SPURS_TASK_ERROR_NOENT             (CELL_ERROR_BASE_SPURS_TASK | 0x06)
 #define CELL_SPURS_TASK_ERROR_BUSY              (CELL_ERROR_BASE_SPURS_TASK | 0x0A)
 #define CELL_SPURS_TASK_ERROR_STAT              (CELL_ERROR_BASE_SPURS_TASK | 0x0F)
@@ -238,6 +240,10 @@ s32 cellSpursCreateTaskset(CellSpurs* spurs, CellSpursTaskset* taskset,
 s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
                                         CellSpursTaskset* taskset,
                                         const CellSpursTasksetAttribute* attr);
+s32 cellSpursCreateTask2WithBinInfo(u64 taskset, u64 taskId, u64 binInfo,
+                                  u64 argument, u64 context, u64 name, u64 reserved);
+s32 cellSpursJoinTask2(u64 taskset, u32 taskId, u64 exitCode);
+s32 cellSpursDestroyTaskset2(u64 taskset);
 s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 attr_ea);
 s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
                          u64 argument_ea, u64 attr_ea);
