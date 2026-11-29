@@ -2299,6 +2299,18 @@ static void vk_present_wait_gpu(void)
 
 /* present_mu held: finish a read-back present -- wait for its copy, keep the
  * centre pixel and the dump, then show it in the window. */
+/* Nonzero when the pending present copied the full image into s_vk.readback
+ * (only on dump frames); normal frames copy only a 1x1 centre pixel (4 bytes
+ * instead of 3.7-8.3 MB/frame). */
+static int s_present_rb_full;
+
+static int vk_present_need_full_rb(void)
+{
+    if (s_vk.dump_path && s_vk.dump_every && ((s_vk.presented + 1u) % s_vk.dump_every) == 0)
+        return 1;
+    return 0;
+}
+
 static void vk_present_complete_locked(void)
 {
     if (!s_vk.present_inflight) return;
@@ -2308,11 +2320,16 @@ static void vk_present_complete_locked(void)
 
     vk_invalidate(&s_vk.readback);
     const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
-    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
-    s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    if (s_present_rb_full) {
+        size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+        s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    } else {
+        s_vk.last_center = ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
+    }
     s_vk.presented++;
     s_vk.present_readback_count++;
-    if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+    if (s_present_rb_full && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0)
+        vk_dump_ppm(px);
     if (s_vk.fps_on) metal_frame_rate_guest(&s_vk.fps);
     vk_present_window();
     if (s_vk.fps_on) vk_fps_report(0);
@@ -2412,17 +2429,25 @@ static void vk_present_record_end(VkCommandBuffer cb)
     if (vk_present_direct_wanted()) { vk_present_direct_end(cb); return; }
     const u32 slot = s_vk.present_slot;
     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { s_vk.width, s_vk.height, 1 },
-    };
+    const int full = vk_present_need_full_rb();
+    s_present_rb_full = full;
+    VkBufferImageCopy region = full
+        ? (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { s_vk.width, s_vk.height, 1 },
+          }
+        : (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { (int32_t)(s_vk.width / 2), (int32_t)(s_vk.height / 2), 0 },
+            .imageExtent = { 1, 1, 1 },
+          };
     pvkCmdCopyImageToBuffer(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
                             s_vk.readback.buf, 1, &region);
     VkBufferMemoryBarrier host = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
+        .buffer = s_vk.readback.buf, .offset = 0, .size = full ? VK_WHOLE_SIZE : 256u,
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           0, 0, NULL, 1, &host, 0, NULL);
