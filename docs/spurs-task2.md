@@ -139,3 +139,13 @@ Taskset2 uses the existing HLE owner/workload representation rather than running
 a firmware workload. No #673 work, old experimental bundle or framerate
 optimization is included. CI proves the tested host implementations, not full
 firmware or game compatibility.
+
+## Integration order
+
+This branch incorporates the unchanged #848 head
+`98f536f355ee2a430861cffd4659c8f503d3c281`. Its explicit-identity legacy
+CreateTask call is retained; the shared dispatch declaration and implementation
+are defined once, with the Task2 checked-dispatch path preserved. Integrate
+#848 before #786. The separate #883 owner-routing and #884 queue-incarnation
+proposals build on this lifecycle work and require their own combined tests;
+they are not included in this branch.
