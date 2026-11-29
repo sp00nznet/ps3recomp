@@ -148,6 +148,12 @@ int64_t sys_event_port_connect_local(ppu_context* ctx);
 int64_t sys_event_port_disconnect(ppu_context* ctx);
 int64_t sys_event_port_send(ppu_context* ctx);
 
+/* Host adapters for runtime-owned Taskset2 flags. */
+int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t initial);
+int64_t sys_event_flag_destroy_host(uint32_t id);
+int64_t sys_event_flag_set_host(uint32_t id, uint64_t bits);
+int64_t sys_event_flag_clear_host(uint32_t id, uint64_t mask);
+
 /* Event Flags */
 int64_t sys_event_flag_create(ppu_context* ctx);
 int64_t sys_event_flag_destroy(ppu_context* ctx);

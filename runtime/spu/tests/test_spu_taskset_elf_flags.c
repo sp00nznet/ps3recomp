@@ -14,17 +14,20 @@ uint8_t* vm_base;
 uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
 static unsigned dispatches;
 static const uint8_t* dispatched_image;
-static uint32_t dispatched_size, dispatched_context, dispatched_taskset, dispatched_task;
+static uint32_t dispatched_size, dispatched_context;
+static uint32_t dispatched_taskset, dispatched_task;
 /* The scheduler updates the taskset's bitset line under the lock-line lock;
  * single-threaded here, so the lock and the coherency note are no-ops. */
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 void spu_coh_notify_write(uint32_t ea) { (void)ea; }
-static int spu_workload_dispatch_task(const uint8_t* image, uint32_t size, uint32_t context, uint32_t taskset, uint32_t task)
+static int spu_workload_dispatch_task(const uint8_t* image, uint32_t size, uint32_t context,
+                                      uint32_t taskset, uint32_t task)
 {
     dispatched_taskset = taskset; dispatched_task = task;
     dispatches++; dispatched_image = image; dispatched_size = size;
-    dispatched_context = context; return 1;
+    dispatched_context = context; dispatched_taskset = taskset; dispatched_task = task;
+    return 1;
 }
 /* Taskset2 exit-code slot: these tasksets are not registered as Taskset2,
  * where production returns without touching memory. */
@@ -33,6 +36,8 @@ static void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited
 /* A task that exits leaves the set of tasks that work in signal rounds. */
 void spu_taskset_round_drop(uint32_t taskset_ea, uint32_t task)
 { (void)taskset_ea; (void)task; }
+static int spu_taskset2_known(uint32_t ea) { (void)ea; return 0; }
+static void task2_schedule(uint32_t ea) { (void)ea; abort(); }
 /* PRODUCTION_FUNCTIONS */
 static unsigned passed, failed;
 #define CHECK(test, message) do { if (test) passed++; else { failed++; fprintf(stderr, "FAIL: %s\n", message); } } while (0)
@@ -45,7 +50,8 @@ static void setup(uint32_t flags, int pending)
     memset(vm_base, 0, 0x400000); memset(s_ts_run, 0, sizeof(s_ts_run));
     s_ts_lock = 0; dispatches = 0; dispatched_image = NULL;
     dispatched_size = dispatched_context = 0;
-    g_ydkj_real_taskset_ea = g_ydkj_real_taskid = 0;
+    dispatched_taskset = dispatched_task = 0;
+    g_ydkj_real_taskset_ea = 0xDEAD; g_ydkj_real_taskid = 77;
     uint8_t* image = vm_base + ELF;
     memcpy(image, "\177ELF", 4); image[4] = 1; image[5] = 2; image[6] = 1;
     be16(image + 0x10, 2); be16(image + 0x12, 23); be32(image + 0x14, 1);
@@ -74,6 +80,8 @@ int main(void)
         CHECK(dispatched_context == CONTEXT, "context argument is preserved");
         CHECK(dispatched_taskset == TASKSET && dispatched_task == 0,
               "requeued task keeps its taskset and slot identity");
+        CHECK(g_ydkj_real_taskset_ea == 0xDEAD && g_ydkj_real_taskid == 77,
+              "requeue does not use or modify legacy identity globals");
         CHECK(memcmp(before, vm_base + TASKSET + 0x80, sizeof(before)) == 0,
               "TaskInfo flags and all other metadata remain unchanged");
         CHECK((s_ts_run[0].running[0] & 0x80) != 0, "submitted task is marked in host run table");
