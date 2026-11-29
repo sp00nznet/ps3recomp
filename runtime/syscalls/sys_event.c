@@ -1433,6 +1433,26 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     return CELL_OK;
 }
 
+int64_t sys_event_flag_destroy_host(uint32_t id)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id;
+    return sys_event_flag_destroy(&ctx);
+}
+
+int64_t sys_event_flag_set_host(uint32_t id, uint64_t bits)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id; ctx.gpr[4] = bits;
+    return sys_event_flag_set(&ctx);
+}
+int64_t sys_event_flag_clear_host(uint32_t id, uint64_t mask)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id; ctx.gpr[4] = mask;
+    return sys_event_flag_clear(&ctx);
+}
+
 /* Check if wait condition is met */
 static int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
 {

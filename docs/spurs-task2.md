@@ -1,94 +1,134 @@
-# Initial Task2 HLE: evidence and review scope
+# Task2 HLE lifecycle and evidence
 
-This implements the three entry points from #786 for the existing direct-task
-runtime. It does not implement the complete firmware Task2 lifecycle. The review
-revision adds actual HLE/worker tests, explicit dispatch identity and a notified
-Join. It retains the initial cached-rejoin policy and the Destroy compatibility
-stub; neither is claimed to be firmware-correct.
+This revision implements the three #786 entry points for the existing direct
+SPU-task backend: CreateTask2WithBinInfo, JoinTask2 and DestroyTaskset2. It also
+repairs their Taskset2 construction/Attribute2 dependencies. The prior limited
+candidate remains on `fix/pr786-review-20261129`; this revision does not preserve
+its cached-rejoin policy or success-only Destroy stub.
 
-## Layout provenance
+## Sources and independent checks
 
-The structural reference is RPCS3 commit
-[`9b8974d32e73c897a5fcd6bdf69413ca7e436b01`](https://github.com/RPCS3/rpcs3/blob/9b8974d32e73c897a5fcd6bdf69413ca7e436b01/rpcs3/Emu/Cell/Modules/cellSpurs.h#L1119),
-not a moving branch or an SDK specification. No RPCS3 implementation is copied.
+The public layout reference is RPCS3 commit
+[`9b8974d32e73c897a5fcd6bdf69413ca7e436b01`](https://github.com/RPCS3/rpcs3/blob/9b8974d32e73c897a5fcd6bdf69413ca7e436b01/rpcs3/Emu/Cell/Modules/cellSpurs.h#L1119).
+Its Task2 PPU functions are unimplemented, so their success returns are not a
+behavior oracle. No RPCS3 function implementation is copied.
 
-| Representation used here | Evidence | Limit |
-| --- | --- | --- |
-| Taskset2 size `0x2900`, 128 exit records at `0x1980`, 16-byte stride | `CellSpursTaskset2`, header lines 1119–1157 | Structure declaration only |
-| TaskInfo at `0x80`, 48-byte stride; args/ELF/context/LS pattern at `0/0x10/0x18/0x20` | Same declaration, and the existing `spurs_taskset.h` builder | Not a task-ID lifetime rule |
-| BinInfo BE ELF EA at `0`, sizeContext at `8`, reserved word at `12`, **16-byte** LS pattern at `16` | [`CellSpursTaskBinInfo`, lines 1178–1184](https://github.com/RPCS3/rpcs3/blob/9b8974d32e73c897a5fcd6bdf69413ca7e436b01/rpcs3/Emu/Cell/Modules/cellSpurs.h#L1178) | The original #786 comment incorrectly described the pattern as u64; the actual four-word read was already 16 bytes |
-| Exit code at record `+8`; invalid marker `+14`; state low nibble at `+15` (`2` exited, `4` joined) | Existing ps3recomp `spu_taskset2_set_exit` and original spurs_test observations | **Not established by the RPCS3 header or an independent firmware trace**; retained as current runtime compatibility policy |
+Behavior was checked against a locally supplied PS3 4.93 `libsre.sprx`, the
+module that exports cellSpurs. Encrypted input SHA256:
+`71bd866d0bb6fec74800cfb16bd6c7da55661c49a2aabdfd40b05f0e61d46bb0`.
+Decrypted ELF64 BE/PPC64 PRX SHA256:
+`9e7ee6edc99b1d372686cf927b883b18f19ed4d32d1faf35e214cca4ae0737b6`.
+The module was relocated locally with the project's lift_prx tool and inspected
+with GNU PowerPC64 binutils under WSL. This is independent implementation work
+from the observed ABI/state transitions, not a translated firmware function.
+No firmware, relocated image, generated metadata, disassembly or lifted C is
+included in the source tree or published patch.
 
-A local static cross-check of the original `spurs_test_ppu.elf` (SHA256
-`b671f2d83ce49d5f2530ff2cdec735be1c687e1a58f6636dd5f8181d13667f8a`)
-finds the BinInfo-shaped object at guest `0x281a0` / file `0x181a0`:
-ELF EA `0x23580`, context size `0x8c00`, reserved `0`, LS pattern words
-`00ff8000 00000000 00000000 000000ff`. The referenced address maps to an ELF
-header at file `0x13580`. This corroborates the caller data representation;
-it does not establish Join, ID reuse or Destroy behavior. No guest binary,
-firmware binary, or lifted guest implementation is part of this change.
+A separate local QEMU PPC64 harness executed the original firmware's completed
+and invalid-call paths. Only the imported memset operation was supplied by the
+harness. It observed: null Join output -> NULL_POINTER; ID 128 -> INVAL; empty,
+already consumed and claimed records -> STAT; completed Join -> original signed
+32-bit code, cleared record/allocated bit/count; Destroy with an unjoined task
+-> BUSY; destroyed WID -> INVAL; Attribute2 clears exactly 512 bytes, default
+priorities 1/maxContention 8; nonzero seventh BinInfo argument -> INVAL.
+This is a bounded user-mode firmware experiment, not a PS3 kernel, scheduler,
+full LLE integration, game or hardware conformance run. Blocking and host
+failure paths are validated by the native behavior tests below.
 
-RPCS3's [Task2 PPU entries in that revision](https://github.com/RPCS3/rpcs3/blob/9b8974d32e73c897a5fcd6bdf69413ca7e436b01/rpcs3/Emu/Cell/Modules/cellSpurs.cpp#L4510)
-are unimplemented. A successful RPCS3 HLE call therefore cannot certify these
-semantics. In particular, the old claim that RPCS3 TTY success proves cached
-rejoin has been removed. The known Attribute2 `0x80` versus reference `0x200`
-size difference is unchanged and outside this revision.
+## ABI and state
 
-## Identity and synchronization
+| Item | Representation / contract |
+| --- | --- |
+| Taskset2 | 128-byte aligned, size 0x2900; TaskInfo at 0x80 with 48-byte stride |
+| TasksetAttribute2 | 0x200-byte object; revision/args/priorities/maxContention/name-buffer fields at 0/8/0x10/0x18/0x20 |
+| BinInfo | BE ELF EA at 0, context size at 8, zero reserved word at 12, 16-byte LS pattern at 16 |
+| CreateTask2WithBinInfo | Seven arguments: taskset, taskId output, BinInfo, argument, context, optional name, zero reserved argument |
+| Context | 128-byte aligned for the current SDK path; at least 1024 bytes when present; saved-block capacity is min(122, (size-1024)/2048) |
+| LS pattern | Population must fit the saved-block capacity; the first six reserved blocks cannot be requested; absent context stores a zero pattern |
+| TaskInfo tags | ELF carries Task2 bit 4; context carries the allocated-block count in its low bits |
+| Exit record | 16 bytes at 0x1980 + 16*ID; code at +8, waiter kind at +14, state/ready flag at +15 |
+| Lifetime | IDs remain allocated after Task2 exit; consuming Join clears the record and task bits and decrements the unjoined count |
+| Destroy | Rejects running/unjoined tasks, closes the object, releases its two LV2 flags and host registration, invalidates WID to 32 |
 
-`spu_workload_dispatch_task(image, size, context, taskset, taskid)` captures the
-identity directly in the async job. Task2 checks its own object's size and
-registered SPURS owner, not `g_ydkj_real_taskset_ea`. The generic context builder,
-image-22 context path, and exit-triggered pending-task dispatch use that job's
-identity. The signature matches pending #848/#883. The legacy async wrapper
-retains its existing behavior for callers outside this change; this is not a
-replacement for #883's broader event-owner routing or #884's queue lifetimes.
+Join requires a nonnull exit-code output. It accepts completed/aborted records,
+or claims one joinable running record. Concurrent or repeated consumers do not
+receive a cached result. ABORT leaves the output untouched and still reclaims
+the task. A caller using an ID again after its successful Join addresses the
+new task if that numeric ID has since been reallocated; it is not a generation
+handle. One consumer owns a pending Join, so a blocked older consumer cannot
+accidentally attach to a reused ID.
 
-Join registers a scoped coherence watch and checks the record under the same
-lock-line lock used by host exit publication and coherent guest stores. Code,
-state, and the JOINED transition are one protected observation; the transition
-also invalidates reservations. The callback latches a notification under a
-per-call mutex. A publication between the predicate check and entering the
-condition wait is remembered. The condition wait has no timeout or Sleep poll.
-Unrelated writes/spurious wakes recheck the predicate. Lock order is guest
-lock-line then waiter mutex; no thread holds the waiter mutex while acquiring
-the guest lock. Watch removal under the guest lock finishes before destroying
-the waiter. Guest output is written after releasing that lock.
+The 32-bit guest backing checks, strict complete ELF table/segment validation
+and host failure errors are emulator safety requirements. A missing registered
+lift returns NOSYS, host allocation failure NOMEM, invalid ELF NOEXEC, and host
+worker submission failure AGAIN. These host-specific mappings are explicit;
+firmware has no native-thread-creation or missing-lift equivalent.
 
-This solves synchronization of the existing record, **not** which task instance
-an ID denotes after reuse. Destroy still does not reclaim host resources, and a
-taskset must remain alive while its tasks or Join calls use it.
+## Transaction and synchronization
 
-## Tests and remaining boundaries
+Taskset2 construction owns its resources transactionally. Failure to allocate
+either event flag releases any earlier flag, unregisters the object and
+restores its original guest bytes. No fixed-size Taskset2 registration table
+silently drops later objects. Re-creating an active address returns BUSY.
 
-`python tools/test_spurs_task2.py` compiles and executes on native Windows and
-POSIX. It uses the real Task2 HLE, taskset initializer/layout builder, async
-dispatcher, ELF loader, SPURS context builder, exit publication and coherence.
-The leaf is manufactured test code. Unrelated policy entry points, LV2 flag
-allocation, instruction-wait wake and scheduler initialization are fixtures;
-this is not a complete guest firmware or game run.
+Task creation validates inputs before publication. The explicit dispatch job
+holds taskset/ID, a loaded private LS and a resolved lifted entry before thread
+submission succeeds. Missing lift, allocation, ELF-load and submission failures
+restore the reserved slot, TaskInfo, exit record, task count and name bytes;
+the caller's ID output remains untouched. The prepared Task2 path does not use
+the legacy global handoff or persistent-LS cache. The existing opt-in thread
+pool may submit these same owned jobs; its policy is unchanged.
 
-The test checks two concurrent creates with misleading globals, BE arguments
-and original guest LS pattern, actual leaves and exit-to-Join completion;
-exit before Join, publication in the check-to-wait gap, a separate joining
-thread woken by a coherent store, code/state snapshot, reservation invalidation,
-cached rejoin, optional output and invalid-record output preservation. Destroy
-is tested only as its current stub. No test asserts a new ID reuse contract.
+A host lifetime mutex serializes object creation, task publication, Join
+consumption and destruction. Lock order is lifetime -> guest lock-line -> Join
+waiter mutex. No wait holds either outer lock. Join registers a scoped coherence
+watch and latches notifications under its waiter mutex, including publications
+between the predicate check and the condition wait. There is no timeout, Sleep
+poll or busy-spin Join. Removal finishes before the waiter is destroyed.
 
-`--negative-control wake` removes the notification latch in a disposable
-compilation unit: the deterministic check-to-wait test must stall.
-`--negative-control identity` restores the global handoff there: the dispatch
-identity assertion must fail. Neither option edits the source tree or runs in
-the default CI invocation. Each full non-Vulkan workflow already runs all
-`tools/test_*.py`, so the new fixture runs on Windows as well as Linux/macOS.
+Worker storage is released before final completion publication. A PPU Join
+also checks actual host retirement before freeing an ID, so an early coherent
+guest completion store cannot let Destroy or a new task overtake the old host
+worker. Exit publication preserves the waiter claim, invalidates reservations,
+and routes the PPU event-flag or SPU task-signal notification encoded in the
+record. Guest-created pending tasks use the same checked dispatch; an
+unexecutable submission publishes ABORT instead of leaving Join stuck.
+An execution-scoped coherence watch remembers guest completion and subsequent
+record consumption/reuse. Retirement preserves an already published code or
+ABORT, and cannot clear a replacement task's ready bits or exit record. The
+replacement is dispatched after the old host execution retires. Legacy Task1
+publication in a Taskset2 reserves host execution before exposing ready bits.
 
-Creation now checks backing before accessing Task2 inputs, bounds the ELF size
-probe to available backing, and rejects invalid ELF before publishing a slot.
-The context backing check covers the existing dispatch diagnostics' `0x170`
-read footprint; it is a host safety bound, not a firmware sizeContext rule.
-These checks do **not** complete the creation transaction: a missing lift,
-allocation failure or worker-start failure can still leave published task
-state and return success, as disclosed by the initial PR. Exact failure error
-mapping, rollback ownership, duplicate/concurrent Join and ID reuse, complete
-Destroy and Attribute2 ABI remain open. Passing this fixture or full fork CI
-does not resolve those contracts.
+## Validation and scope
+
+`python tools/test_spurs_task2.py` uses real HLE, BE layout/PM context, async
+workers, ELF loading, coherence and LV2 event-flag implementations. Synthetic
+lifted leaves and unrelated policy/scheduler setup are fixtures. Fault injection
+changes allocation/submission boundaries only in disposable compiled source.
+
+Coverage includes concurrent explicit identities and arguments; nonzero exit
+codes; exit before Join and in the check-to-wait gap; competing Join consumers;
+coherent-store/spurious wakes; output snapshots and reservation invalidation;
+all 128 live IDs, exhaustion and recycling; every creation rollback boundary;
+512-byte Attribute2 and name/context packing; guest-created tasks, SPU waiter
+routing and aborted dispatch; 40 full object lifecycles and 40 simultaneously
+registered tasksets with real LV2 flags. The legacy ELF scheduling fixture keeps
+all its assertions (154 checks).
+Deterministic early-completion tests cover a blocked PPU Join, preserved guest
+exit code, SPU-side ID reuse before host retirement and Task1 publication.
+
+`--negative-control wake` must stall when the wake latch is removed;
+`--negative-control identity` must fail when dispatch uses the old global
+identity. POSIX `--sanitize` enables ASan/UBSan.
+`--negative-control retirement` must fail when guest completion tracking is
+removed. The test also runs with the
+existing `PS3RECOMP_SPU_TASK_POOL=1` mode; this is a correctness check, not a
+performance change. Every non-Vulkan fork workflow runs the behavior fixture.
+
+This completes the #786 direct-backend lifecycle work; it does not implement
+the entire SPURS workload-policy scheduler, all other Task2 APIs, firmware LLE,
+legacy pre-2.8 SDK alignment behavior or every title's guest task library.
+Taskset2 uses the existing HLE owner/workload representation rather than running
+a firmware workload. No #673 work, old experimental bundle or framerate
+optimization is included. CI proves the tested host implementations, not full
+firmware or game compatibility.
