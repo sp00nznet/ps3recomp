@@ -38,12 +38,35 @@ typedef struct rsx_vertex_remap_slot {
     u32 generation;
 } rsx_vertex_remap_slot;
 
+/* PS3RECOMP_REMAP_FAST: a small, per-draw memo of the references seen most
+ * recently. An indexed mesh repeats vertices within a few triangles, so most
+ * duplicates can be answered without probing the (larger, cache-cold) open
+ * addressing table. Direct-mapped; a collision only costs a big-table probe,
+ * so the answer is identical with the memo on or off. */
+#define RSX_VERTEX_REMAP_MICRO_BITS 10
+#define RSX_VERTEX_REMAP_MICRO (1u << RSX_VERTEX_REMAP_MICRO_BITS)
+typedef struct rsx_vertex_remap_micro_slot {
+    u64 key;
+    u32 value;
+    u32 generation;
+} rsx_vertex_remap_micro_slot;
+
+typedef struct rsx_vertex_remap_flat_slot {
+    u32 generation;
+    u32 value;
+} rsx_vertex_remap_flat_slot;
+
 typedef struct rsx_vertex_remap {
     u32* occurrence_to_unique;
     u32 occurrence_capacity;
     rsx_vertex_remap_slot* slots;
     u32 slot_capacity;
     u32 generation;
+    rsx_vertex_remap_micro_slot micro[RSX_VERTEX_REMAP_MICRO];
+    u32 micro_generation;
+    rsx_vertex_remap_flat_slot* flat; /* PS3RECOMP_REMAP_FLAT: id - min -> unique */
+    u32 flat_capacity;
+    u32 flat_generation;
 } rsx_vertex_remap;
 
 typedef struct rsx_vertex_fetch_attr {
@@ -123,11 +146,38 @@ int rsx_vertex_fetch_one(
 
 /* rsx_vertex_fetch_one for refs[0..count) into consecutive compact vertices
  * at out (layout.stride apart), with the same values and the same failure:
- * 0 when some vertex's enabled ATTR0 cannot be fetched. Walks attribute by
- * attribute so each vertex type decodes in a loop of its own. */
+ * 0 when some vertex's enabled ATTR0 cannot be fetched. Goes through the
+ * vertices in small blocks, each attribute of a block in a loop of its own
+ * for its format. */
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
     u8* out);
+
+/* rsx_vertex_fetch_many into memory the CPU only writes and something else
+ * reads -- a GPU's mapped vertex ring, possibly uncached and write-combined.
+ * Each block is assembled in cache and written out whole and in order with
+ * non-temporal stores, so no line of out is read, or written twice. The same
+ * bytes and the same failure; out 16-byte aligned (otherwise, or without
+ * SSE4.1, it is rsx_vertex_fetch_many). */
+int rsx_vertex_fetch_many_stream(
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+    u8* out);
+
+/* 1 when rsx_vertex_fetch_many over the references the plan was prepared
+ * with (or a prefix of them) may return 0: ATTR0 is read and its array has
+ * no stable span, comes from an INLINE_ARRAY stream, or has a type no decoder
+ * knows. 0 means it cannot fail, so a caller may put the conversion off until
+ * it has somewhere to write it. */
+int rsx_vertex_fetch_plan_can_fail(const rsx_vertex_fetch_plan* plan);
+
+/* FNV-1a identity of a reference list, exactly as the draw engine's memo
+ * keys use it: one native 64-bit word per 8-byte reference, then the count
+ * byte-wise. rsx_vertex_refs_hash_fold() produces the same value while the
+ * list is being built (one reference at a time), so a renderer can avoid a
+ * second pass over a 100k-reference list. */
+u64 rsx_vertex_refs_hash(const rsx_vertex_ref* refs, u32 n);
+u64 rsx_vertex_refs_hash_fold(u64 h, u32 vertex_id, u32 base_index);
+#define RSX_VERTEX_REFS_HASH_BASIS 1469598103934665603ull
 
 /* Collapse repeated (vertex_id, base_index) references in first-use order.
  * refs is rewritten in place with the unique prefix.  The occurrence map
@@ -140,6 +190,10 @@ u32 rsx_vertex_remap_index(
     const rsx_vertex_remap* remap, u32 occurrence);
 
 void rsx_vertex_remap_destroy(rsx_vertex_remap* remap);
+
+/* Forget the cached PS3RECOMP_REMAP_FAST/REMAP_DIRECT/REMAP_FLAT environment
+ * answers (for unit tests toggling env vars within one process). */
+void rsx_vertex_remap_reload_env(void);
 
 /* Select the live renderer's triangle topology path.  A remapped triangle
  * list must use an index buffer to reconstruct duplicate occurrences, just
