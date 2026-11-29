@@ -266,6 +266,11 @@ static void simple_leaf(spu_context* ctx)
 }
 static s32 create_simple(void)
 { return cellSpursCreateTask2WithBinInfo(0x1000,0x9000,0x9100,0,0,0,0); }
+static void parameter_leaf(spu_context* ctx)
+{
+    assert(spu_ls_read32(ctx,0x300C)==0x24681357u);
+    spu_ls_write32(ctx,0x2FD0,0x13572468u);
+}
 static void lifecycle_tests(void)
 {
     dispatch_gate=0;
@@ -287,6 +292,35 @@ static void lifecycle_tests(void)
         assert(!spu_taskset2_busy(0x1000,128));
     }
     task2_fault_stage=0;
+    /* The Attribute2 entry must share the same explicit-identity transaction,
+     * including rollback, instead of entering legacy CreateTask globals. */
+    assert(cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x11000,0,0)==0);
+    assert(cellSpursJoinTask2(0x1000,0,0x9300)==0 && vm_read32(0x9300)==0xABC00000u);
+    memset(vm_base+0xA400,0,0x100);
+    vm_write32(0xA404,0x5000); vm_write64(0xA408,0x18000);
+    vm_write32(0xA410,0x00010000);
+    assert(cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x11000,0,0xA400)==0);
+    assert(cellSpursJoinTask2(0x1000,0,0x9300)==0);
+    memcpy(before,vm_base+0x1000,sizeof before);
+    task2_fault_stage=3;
+    vm_write32(0x9000,0xDEAD1234);
+    assert((u32)cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x11000,0,0xA400)==CELL_SPURS_TASK_ERROR_AGAIN);
+    assert(!memcmp(before,vm_base+0x1000,sizeof before) && vm_read32(0x9000)==0xDEAD1234);
+    task2_fault_stage=0;
+    vm_write32(0xA400,1);
+    assert((u32)cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x11000,0,0xA400)==CELL_SPURS_TASK_ERROR_INVAL);
+    memcpy(vm_base+0x16000,vm_base+0x11000,100);
+    vm_write32(0x16054,0x64646464); vm_write32(0x16060,0);
+    spu_workload_register_img_masked(spu_workload_fingerprint(vm_base+0x16000,100),
+                                    parameter_leaf,96,"Task2 parameter data",100,96,4);
+    vm_write32(0x16060,0x24681357);
+    assert(cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x16000,0,0)==0);
+    assert(cellSpursJoinTask2(0x1000,0,0x9300)==0 && vm_read32(0x9300)==0x13572468u);
+    vm_write32(0x16054,0x64646465);
+    assert((u32)cellSpursCreateTask2((CellSpursTaskset*)0x1000,0x9000,0x16000,0,0)==CELL_SPURS_TASK_ERROR_NOSYS);
+    memcpy(before,vm_base+0x1000,sizeof before);
+    atomic_store(&simple_entries,0);
+    puts("PASS: Task2 Attribute2 entry shares rollback and masked lookup preserves parameter data while rejecting other changes");
     /* Valid outer ELF sizing, invalid segment for the real loader. */
     vm_write32(0x11000+72,8);
     spu_workload_register_img(spu_workload_fingerprint(vm_base+0x11000,100),simple_leaf,98,"Task2 bad segment");

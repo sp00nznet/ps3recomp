@@ -1837,6 +1837,9 @@ int spu_workload_dispatch_task2(const uint8_t* image, uint32_t size,
     int image_id = 0;
     for (unsigned i = 0; i < s_registry_count; ++i)
         if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+    /* A port may declare a data-only parameter region in an otherwise fixed
+     * image. Keep loading the caller's bytes; only entry lookup is masked. */
+    if (!fn) fn = spu_workload_find_img_masked(image, size, &fp, &image_id);
     if (!fn) { spu_taskset2_unlock(); return -1; }
     spu_async_job* j = calloc(1, sizeof(*j));
     uint8_t* ls = j ? calloc(1, SPU_LS_SIZE) : NULL;

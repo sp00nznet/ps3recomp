@@ -2,7 +2,7 @@
 
 This revision implements the three #786 entry points for the existing direct
 SPU-task backend: CreateTask2WithBinInfo, JoinTask2 and DestroyTaskset2. It also
-repairs their Taskset2 construction/Attribute2 dependencies. The prior limited
+repairs their CreateTask2 and Taskset2 construction/Attribute2 dependencies. The prior limited
 candidate remains on `fix/pr786-review-20261129`; this revision does not preserve
 its cached-rejoin policy or success-only Destroy stub.
 
@@ -63,6 +63,11 @@ and host failure errors are emulator safety requirements. A missing registered
 lift returns NOSYS, host allocation failure NOMEM, invalid ELF NOEXEC, and host
 worker submission failure AGAIN. These host-specific mappings are explicit;
 firmware has no native-thread-creation or missing-lift equivalent.
+CreateTask2 decodes its optional TaskAttribute2 and shares the same validated
+transaction as CreateTask2WithBinInfo; it never falls through legacy Task1
+global initialization. Registered images may declare a variable data area
+using the existing masked-image registry. Lookup honors that declaration and
+loads the caller's actual bytes; changes outside the declared area still miss.
 
 ## Transaction and synchronization
 
@@ -116,6 +121,8 @@ registered tasksets with real LV2 flags. The legacy ELF scheduling fixture keeps
 all its assertions (154 checks).
 Deterministic early-completion tests cover a blocked PPU Join, preserved guest
 exit code, SPU-side ID reuse before host retirement and Task1 publication.
+Both Task2 creation APIs exercise rollback, and a masked-image leaf verifies
+that its parameter reaches LS unchanged while an undeclared change is rejected.
 
 `--negative-control wake` must stall when the wake latch is removed;
 `--negative-control identity` must fail when dispatch uses the old global

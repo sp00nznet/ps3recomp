@@ -1230,31 +1230,25 @@ enum {
 };
 
 
-/* Firmware-derived ABI: taskset, id, binInfo, argument, context, name,
- * reserved. Error mapping for host-only failures is documented in spurs-task2. */
-s32 cellSpursCreateTask2WithBinInfo(u64 taskset_ea, u64 taskId_ea, u64 binInfo_ea,
-                                    u64 argument_ea, u64 context_ea, u64 name_ea,
-                                    u64 reserved)
+/* Shared validated transaction for the BinInfo and Attribute2 APIs. */
+static s32 task2_create(u64 taskset_ea, u64 taskId_ea, u64 elf,
+                       u64 argument_ea, u64 context_ea, u32 size_context,
+                       u64 pattern_ea, u64 name_ea)
 {
-    if (!binInfo_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    if (reserved) return CELL_SPURS_TASK_ERROR_INVAL;
-    if (!task2_range_valid(binInfo_ea, 32)) return CELL_SPURS_TASK_ERROR_FAULT;
-    if (vm_read32((u32)binInfo_ea + 12)) return CELL_SPURS_TASK_ERROR_INVAL;
-    u64 elf = vm_read64((u32)binInfo_ea);
     if (!taskset_ea || !taskId_ea || !elf) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if ((taskset_ea & 127u) || (elf & 15u) || (context_ea & 127u)) return CELL_SPURS_TASK_ERROR_ALIGN;
-    u32 size_context = vm_read32((u32)binInfo_ea + 8);
     if (context_ea && size_context < 1024) return CELL_SPURS_TASK_ERROR_INVAL;
     if (!task2_range_valid(taskset_ea, TS2_STRUCT_END) ||
         !task2_range_valid(taskId_ea, 4) || !task2_range_valid(elf, 52) ||
         (argument_ea && !task2_range_valid(argument_ea, 16)) ||
+        (pattern_ea && !task2_range_valid(pattern_ea, 16)) ||
         (context_ea && !task2_range_valid(context_ea, size_context))) return CELL_SPURS_TASK_ERROR_FAULT;
     u32 args[4] = {0}, pattern[4] = {0};
     u32 blocks = context_ea ? (size_context > 0x3d400 ? 122 : (size_context-1024)/2048) : 0;
     unsigned bits = 0;
     for (unsigned i = 0; i < 4; ++i) {
         if (argument_ea) args[i] = vm_read32((u32)argument_ea + 4*i);
-        if (context_ea) pattern[i] = vm_read32((u32)binInfo_ea + 16 + 4*i);
+        if (context_ea && pattern_ea) pattern[i] = vm_read32((u32)pattern_ea + 4*i);
         for (u32 word = pattern[i]; word; word &= word-1) ++bits;
     }
     if (bits > blocks || (pattern[0] & 0xfc000000u)) return CELL_SPURS_TASK_ERROR_INVAL;
@@ -1308,6 +1302,19 @@ s32 cellSpursCreateTask2WithBinInfo(u64 taskset_ea, u64 taskId_ea, u64 binInfo_e
         spu_lockline_unlock();
     } else vm_write32((u32)taskId_ea, slot);
     spu_taskset2_unlock(); return rc;
+}
+
+/* Firmware ABI: the seventh argument and BinInfo reserved word must be zero. */
+s32 cellSpursCreateTask2WithBinInfo(u64 taskset_ea, u64 taskId_ea, u64 binInfo_ea,
+                                    u64 argument_ea, u64 context_ea, u64 name_ea,
+                                    u64 reserved)
+{
+    if (!binInfo_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (reserved) return CELL_SPURS_TASK_ERROR_INVAL;
+    if (!task2_range_valid(binInfo_ea,32)) return CELL_SPURS_TASK_ERROR_FAULT;
+    if (vm_read32((u32)binInfo_ea+12)) return CELL_SPURS_TASK_ERROR_INVAL;
+    return task2_create(taskset_ea,taskId_ea,vm_read64((u32)binInfo_ea),argument_ea,
+                        context_ea,vm_read32((u32)binInfo_ea+8),binInfo_ea+16,name_ea);
 }
 
 /* Scoped notification waiter. Lock order is Task2 lifetime -> guest lock-line
@@ -1821,18 +1828,18 @@ s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
                          u64 argument_ea, u64 attr_ea)
 {
     if (!taskset || !id_ea || !elf_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    u32 context_ea = 0, size_context = 0, ls_pattern_ea = 0;
+    u64 context_ea=0, name_ea=0, pattern_ea=0;
+    u32 size_context=0;
     if (attr_ea) {
-        if (!spurs_guest_range_valid((u32)attr_ea, 0x24)) return (s32)0x8041090Du;
-        size_context  = vm_read32((u32)attr_ea + TASK2ATTR_SIZE_CTX);
-        context_ea    = (u32)vm_read64((u32)attr_ea + TASK2ATTR_EA_CTX);
-        ls_pattern_ea = (u32)attr_ea + TASK2ATTR_LS_PAT;
+        if (!task2_range_valid(attr_ea,0x24)) return CELL_SPURS_TASK_ERROR_FAULT;
+        if (vm_read32((u32)attr_ea+TASK2ATTR_REVISION)) return CELL_SPURS_TASK_ERROR_INVAL;
+        size_context=vm_read32((u32)attr_ea+TASK2ATTR_SIZE_CTX);
+        context_ea=vm_read64((u32)attr_ea+TASK2ATTR_EA_CTX);
+        pattern_ea=attr_ea+TASK2ATTR_LS_PAT;
+        name_ea=vm_read32((u32)attr_ea+TASK2ATTR_NAME);
     }
-    s32 rc = cellSpursCreateTask(taskset, (CellSpursTaskId*)(uintptr_t)(u32)id_ea,
-                                 (void*)(uintptr_t)(u32)elf_ea,
-                                 (void*)(uintptr_t)context_ea, size_context,
-                                 ls_pattern_ea, (u32)argument_ea);
-    return rc;
+    return task2_create((uintptr_t)taskset,id_ea,elf_ea,argument_ea,
+                        context_ea,size_context,pattern_ea,name_ea);
 }
 
 /* The SDK's versioned taskset-attribute initializer. Only argTaskset and the
