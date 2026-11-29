@@ -148,4 +148,23 @@ CreateTask call is retained; the shared dispatch declaration and implementation
 are defined once, with the Task2 checked-dispatch path preserved. Integrate
 #848 before #786. The separate #883 owner-routing and #884 queue-incarnation
 proposals build on this lifecycle work and require their own combined tests;
-they are not included in this branch.
+they are not part of the #786-only patch.
+
+
+## Owner integration (#883)
+
+This owner branch includes #848 and #786, followed by #883 owner routing.
+Prepared Task2 jobs capture the Taskset owner before submission, using the
+same bounded read as legacy jobs. Each worker passes that captured owner
+through `spu_run_opts` into its SPU context. Resolving the textual conflicts
+alone left the new Task2 job owner zero; the combined regression reproduces
+that failure before the fix.
+
+The Task2 fixture now runs two real concurrent HLE-created tasks with distinct
+owners sharing one static port number. Production mailbox delivery and actual
+LV2 queues verify that each event reaches its own queue and both Join results
+remain correct. Unrelated non-SPURS group lookups are aborting stubs. The
+`--negative-control owner` run removes only the prepared-job owner capture
+and must fail at the context-owner assertion. Existing owner dispatch, 18
+routing cases and 154 ELF assertions remain in place. This verifies the
+cross-PR behavior without claiming full firmware execution.
