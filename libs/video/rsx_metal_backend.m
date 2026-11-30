@@ -63,6 +63,7 @@
 
 #include <pthread.h>
 #include "metal_frame_rate.h"
+#include "rsx_hud.h"
 #include <stdatomic.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -154,14 +155,21 @@ static MetalFrameRateSession *fps_session(void)
     return session;
 }
 
+static void mtl_hud_note_presented(double presented_s);
+
 static void fps_track_drawable(id<CAMetalDrawable> drawable)
 {
     MetalFrameRateSession *session=fps_session();
-    if (!session || !drawable) return;
+    if (!drawable) return;
+    if (!session && !rsx_hud_env_enabled()) return;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        pthread_mutex_lock(&session->lock);
-        metal_frame_rate_presented(&session->stats,shown.presentedTime);
-        pthread_mutex_unlock(&session->lock);
+        const double t = shown.presentedTime;
+        if (session) {
+            pthread_mutex_lock(&session->lock);
+            metal_frame_rate_presented(&session->stats,t);
+            pthread_mutex_unlock(&session->lock);
+        }
+        if (t > 0.0) mtl_hud_note_presented(t);
     }];
 }
 
@@ -4691,6 +4699,96 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
  * in-flight semaphore instead, the same bound the vtable path uses, because
  * waiting on every frame is the one pattern where a driver cannot hide its
  * encoding work. */
+static rsx_hud_state s_mtl_hud;
+static id<MTLTexture> s_mtl_hud_tex;
+static u32 s_mtl_hud_buf[RSX_HUD_W * RSX_HUD_H];
+static u64 s_mtl_hud_fps_win_us;
+static u32 s_mtl_hud_fps_frames;
+
+static u64 mtl_hud_now_us(void)
+{
+    return (u64)(CACurrentMediaTime() * 1000000.0);
+}
+
+static void mtl_hud_note_presented(double presented_s)
+{
+    if (!s_mtl_hud.initialized || !s_mtl_hud.enabled || presented_s <= 0.0) return;
+    const u64 ts_us = (u64)(presented_s * 1000000.0);
+    rsx_hud_record_present(&s_mtl_hud, ts_us);
+    s_mtl_hud_fps_frames++;
+    if (s_mtl_hud_fps_win_us == 0) {
+        s_mtl_hud_fps_win_us = ts_us;
+    } else if (ts_us >= s_mtl_hud_fps_win_us + 1000000ull) {
+        const double dt = (double)(ts_us - s_mtl_hud_fps_win_us) / 1000000.0;
+        const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
+        rsx_hud_set_fps(&s_mtl_hud, fps);
+        s_mtl_hud_fps_win_us = ts_us;
+        s_mtl_hud_fps_frames = 0;
+    }
+}
+
+static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int has_drawable)
+{
+    if (!rsx_hud_env_enabled() || !cb || !dst) return;
+    if ([dst width] < RSX_HUD_W + RSX_HUD_MARGIN_X ||
+        [dst height] < RSX_HUD_H + RSX_HUD_MARGIN_Y) return;
+    const u64 now_us = mtl_hud_now_us();
+    if (!s_mtl_hud.initialized) {
+        const char* title = getenv("PS3_TITLE");
+        const char* gpu = s_dev ? [[s_dev name] UTF8String] : "Apple GPU";
+        rsx_hud_init(&s_mtl_hud, title, gpu, now_us);
+        s_mtl_hud_fps_win_us = now_us;
+        s_mtl_hud_fps_frames = 0;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:[dst pixelFormat]
+                                         width:RSX_HUD_W
+                                        height:RSX_HUD_H
+                                     mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        s_mtl_hud_tex = [s_dev newTextureWithDescriptor:td];
+    }
+    if (!s_mtl_hud_tex) return;
+    if (!has_drawable) {
+        rsx_hud_record_present(&s_mtl_hud, now_us);
+        s_mtl_hud_fps_frames++;
+        if (now_us >= s_mtl_hud_fps_win_us + 1000000ull) {
+            const double dt = (double)(now_us - s_mtl_hud_fps_win_us) / 1000000.0;
+            const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
+            rsx_hud_set_fps(&s_mtl_hud, fps);
+            s_mtl_hud_fps_win_us = now_us;
+            s_mtl_hud_fps_frames = 0;
+        }
+    }
+    if (rsx_hud_render_if_due(&s_mtl_hud, now_us, s_mtl_hud_buf)) {
+        if ([dst pixelFormat] == MTLPixelFormatBGRA8Unorm ||
+            [dst pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB) {
+            for (u32 i = 0; i < RSX_HUD_W * RSX_HUD_H; i++) {
+                const u32 p = s_mtl_hud_buf[i];
+                s_mtl_hud_buf[i] = (p & 0xFF00FF00u) |
+                                   ((p & 0x00FF0000u) >> 16) |
+                                   ((p & 0x000000FFu) << 16);
+            }
+        }
+        [s_mtl_hud_tex replaceRegion:MTLRegionMake2D(0, 0, RSX_HUD_W, RSX_HUD_H)
+                         mipmapLevel:0
+                           withBytes:s_mtl_hud_buf
+                         bytesPerRow:RSX_HUD_W * 4];
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return;
+    [blit copyFromTexture:s_mtl_hud_tex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(RSX_HUD_W, RSX_HUD_H, 1)
+                toTexture:dst
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(RSX_HUD_MARGIN_X, RSX_HUD_MARGIN_Y, 0)];
+    [blit endEncoding];
+}
+
 static void eng_encode_and_commit(id<MTLTexture> present_dst)
 {
     s_eng_checked_completed = 0;
@@ -4743,7 +4841,10 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         const uint64_t ft_e0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const u32 ft_nrec = s_eng_rec_count;
         eng_encode_records(cb, stage);
-        if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+        if (present_dst && dst) {
+            eng_blit_to_display(cb, present_dst, dst);
+            eng_blit_hud(cb, dst, drawable != nil);
+        }
         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
         if (windowed_present) {
