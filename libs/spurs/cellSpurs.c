@@ -4194,3 +4194,133 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
     if (PS3_LOG_FIRST(_n, 8)) printf("[cellSpurs] LFQueueAttachLv2EventQueue(q=0x%08X)\n", (u32)queue_ea);
     return CELL_OK;
 }
+
+/* Big-endian guest reads/writes for use strictly under spu_lockline_lock().
+ * Do NOT call vm_read/vm_write helpers while holding spu_lockline_lock() since
+ * the lock is non-recursive and vm_write takes it on reserved lines. */
+static inline u16 lfq_r16(uint32_t ea)
+{
+    const uint8_t* p = vm_base + ea;
+    return (u16)(((u16)p[0] << 8) | (u16)p[1]);
+}
+
+static inline u32 lfq_r32(uint32_t ea)
+{
+    const uint8_t* p = vm_base + ea;
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static inline u64 lfq_r64(uint32_t ea)
+{
+    return ((u64)lfq_r32(ea) << 32) | (u64)lfq_r32(ea + 4u);
+}
+
+static inline void lfq_w16(uint32_t ea, u16 v)
+{
+    uint8_t* p = vm_base + ea;
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+/* SDK ABI: _cellSpursLFQueuePushBody(CellSpursLFQueue* queue, const void* buffer,
+ *                                    unsigned int isBlocking)
+ * Takes raw 32-bit guest EAs (queue_ea, buffer_ea) per project ABI. */
+s32 _cellSpursLFQueuePushBody(u32 queue_ea, u32 buffer_ea, u32 isBlocking)
+{
+    if (!queue_ea || !buffer_ea || !vm_base)
+        return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if (queue_ea & 0x7Fu)
+        return CELL_SPURS_TASK_ERROR_ALIGN;
+
+    u32 sz = 0, dep = 0, buf = 0;
+    u64 ea_sig = 0;
+    int32_t mod = 0, cur = 0, nxt = 0;
+    uint32_t slot = 0, waiters = 0;
+    int woke = -1;
+
+    for (int spins = 0;; ++spins) {
+        spu_lockline_lock();
+
+        sz     = lfq_r32(queue_ea + 0x10);
+        dep    = lfq_r32(queue_ea + 0x14);
+        buf    = (u32)lfq_r64(queue_ea + 0x18);
+        ea_sig = lfq_r64(queue_ea + 0x70);
+
+        if (sz == 0 || dep == 0 || buf == 0) {
+            spu_lockline_unlock();
+            return CELL_SPURS_TASK_ERROR_INVAL;
+        }
+
+        mod = (int32_t)lfq_r32(queue_ea + 0x0C);
+        if (mod <= 0) mod = (int32_t)dep;
+
+        int32_t pop   = (int32_t)(int16_t)lfq_r16(queue_ea + 0x06); /* W1 low16: consumer pop */
+        int32_t tail  = (int32_t)(int16_t)lfq_r16(queue_ea + 0x08); /* W2: producer push */
+        int32_t nsync = (pop < 0) ? ~pop : pop;
+        cur = (tail < 0) ? ~tail : tail;
+        uint32_t occ = (uint32_t)((cur >= nsync) ? (cur - nsync) : (cur + 2 * mod - nsync));
+
+        if (occ < dep) {
+            slot = (uint32_t)(cur % mod);
+            nxt  = (cur + 1) % (2 * mod);
+
+            /* Copy payload from guest buffer EA into ring slot before publishing index. */
+            memcpy(vm_base + buf + (size_t)slot * sz, vm_base + buffer_ea, sz);
+
+            /* Publish producer index to the 128-byte lock line under spu_lockline_lock()
+             * and invalidate any SPU GETLLAR reservation on this line atomically. */
+            lfq_w16(queue_ea + 0x08, (u16)nxt);
+            lfq_w16(queue_ea + 0x0A, (u16)nxt);
+
+            /* +0x70 encodes (spurs | 1) when bit 0 is set, or a taskset EA otherwise. */
+            u32 taskset_ea = (ea_sig && !(ea_sig & 1ull)) ? (u32)ea_sig : 0u;
+            if (taskset_ea) {
+                uint8_t* qp = vm_base + queue_ea;
+                waiters = qp[0x20];
+                if (waiters > 0 && waiters <= 3) {
+                    woke = qp[0x21];
+                    qp[0x21] = qp[0x22];
+                    qp[0x22] = qp[0x23];
+                    qp[0x23] = 0;
+                    qp[0x20] = (uint8_t)(waiters - 1);
+                }
+            }
+
+            if (spu_coh_is_reserved(queue_ea & ~127u))
+                spu_coh_notify_write(queue_ea & ~127u);
+            spu_lockline_unlock();
+
+            /* Wake outside lockline lock: only signal targeted taskset waiters when
+             * +0x70 is a taskset EA (never blindly signal tasks 0 and 1 or spurs|1). */
+            if (taskset_ea) {
+                extern int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj);
+                if (woke >= 0)
+                    spu_taskset_signal_task(taskset_ea, (uint32_t)woke);
+                else
+                    spu_taskset_signal_parked_obj(taskset_ea, queue_ea);
+            }
+            break;
+        }
+
+        spu_lockline_unlock();
+        if (!isBlocking)
+            return CELL_SPURS_TASK_ERROR_BUSY;
+        if (spins >= 200) {
+#ifdef _WIN32
+            Sleep(1);
+#else
+            usleep(1000);
+#endif
+            spins = 0;
+        }
+    }
+
+    static int _n = 0;
+    if (PS3_LOG_FIRST(_n, 20)) {
+        printf("[cellSpurs] _cellSpursLFQueuePushBody#%d q=0x%08X slot=%u (cur=%d->%d) "
+               "buf=0x%08X size=%u depth=%u waiters=%u woke=%d sig=0x%08X\n",
+               _n, queue_ea, slot, cur, nxt, buf + slot * sz, sz, dep,
+               waiters, woke, (u32)ea_sig);
+    }
+    return CELL_OK;
+}
