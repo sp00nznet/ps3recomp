@@ -38,9 +38,45 @@ static void finalize(u32 ea)
     assert(!"finalize failed");
 }
 
-int main(void)
+static void check_lane_count(u32 requested, u32 expected)
+{
+    const u32 ea = 0x1000, info = 0xA000;
+    CellSpursAttribute* attr = (CellSpursAttribute*)0xB000;
+    assert((u32)cellSpursInitialize((CellSpurs*)(uintptr_t)ea, 0, 0, 0, 0) ==
+           CELL_SPURS_CORE_ERROR_INVAL);
+    assert((u32)cellSpursInitialize((CellSpurs*)(uintptr_t)ea, 7, 0, 0, 0) ==
+           CELL_SPURS_CORE_ERROR_INVAL);
+    for (unsigned api = 0; api < 3; ++api) {
+        if (api == 0) {
+            assert(cellSpursInitialize((CellSpurs*)(uintptr_t)ea,
+                                      (s32)requested, 0, 0, 0) == 0);
+        } else {
+            assert(cellSpursAttributeInitialize(attr, (s32)requested, 0, 0, 0) == 0);
+            assert((api == 1
+                ? cellSpursInitializeWithAttribute((CellSpurs*)(uintptr_t)ea, attr)
+                : cellSpursInitializeWithAttribute2((CellSpurs*)(uintptr_t)ea, attr)) == 0);
+        }
+        assert(vm_read8(ea + SPURS_NSPUS) == expected);
+        memset(vm_base + info, 0xEE, 0x60);
+        assert(cellSpursGetInfo(ea, info) == 0);
+        assert(vm_read32(info) == expected);
+        for (u32 lane = 0; lane < CELL_SPURS_MAX_SPU; ++lane)
+            assert((vm_read32(info + 0x28 + lane * 4) != 0) == (lane < expected));
+        assert(vm_read32(info + 0x48) == 0xEEEEEEEEu);
+        finalize(ea);
+    }
+    puts("SPURS lane count reaches guest state and GetInfo PASS");
+}
+
+int main(int argc, char** argv)
 {
     vm_base=calloc(1,ppu_vm_size);assert(vm_base);
+    if (argc == 3) {
+        check_lane_count((u32)strtoul(argv[1], NULL, 10),
+                         (u32)strtoul(argv[2], NULL, 10));
+        free(vm_base);
+        return 0;
+    }
     memset(vm_base+0x9000,0x11,16);
     spu_workload_register_img(spu_workload_fingerprint(vm_base+0x9000,16),hold_policy,77,"api limits fixture");
     assert(cellSpursInitialize((CellSpurs*)0x1000,2,0,0,0)==0);
