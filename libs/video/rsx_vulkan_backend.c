@@ -3582,7 +3582,8 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
  * level drew nothing but its clears. */
 #define VK_ENG_MAX_PIPE   8192
 #define VK_ENG_TOPOLOGIES 5
-#define VK_ENG_FB_CACHE   64
+#define VK_ENG_FB_CACHE   1024
+#define VK_ENG_FB_HASH    2048u
 
 typedef struct vk_eng_pipe {
     int                 used;
@@ -3599,6 +3600,7 @@ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
 static struct {
     VkRenderPass rp[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1]; /* by format, colour count */
     struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
+    u16          fb_hash[VK_ENG_FB_HASH]; /* 0 = empty, slot + 1 otherwise */
     u32          fb_count;
     vk_image     scratch_depth;                          /* when no zeta is bound */
     u32          scratch_w, scratch_h;
@@ -3638,6 +3640,7 @@ static void vk_eng_drop_framebuffers(void)
     for (u32 i = 0; i < s_e2.fb_count; i++)
         if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
     s_e2.fb_count = 0;
+    memset(s_e2.fb_hash, 0, sizeof s_e2.fb_hash);
 }
 
 /* The render pass for `n` colour attachments of format `cf` plus depth,
@@ -4131,15 +4134,33 @@ static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 dept
     s_e2.depth_bias[1] = slope;
 }
 
+static inline u32 vk_eng_fb_hash(const u32 key[RSX_BE_MAX_COLOR_TARGETS + 1])
+{
+    u32 h = key[0] * 0x9E3779B1u ^ key[1] * 0x85EBCA77u ^
+            key[2] * 0xC2B2AE3Du ^ key[3] * 0x27D4EB2Fu ^
+            key[RSX_BE_MAX_COLOR_TARGETS] * 0x165667B1u;
+    h ^= h >> 16;
+    return h & (VK_ENG_FB_HASH - 1u);
+}
+
 static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
                                         u32 dkey, u32 w, u32 h)
 {
     u32 key[RSX_BE_MAX_COLOR_TARGETS + 1] = { 0 };
     for (u32 i = 0; i < n; i++) key[i] = rt[i];
     key[RSX_BE_MAX_COLOR_TARGETS] = dkey;
-    for (u32 i = 0; i < s_e2.fb_count; i++)
+    u32 p = vk_eng_fb_hash(key);
+    for (u32 step = 0; step < VK_ENG_FB_HASH; step++) {
+        const u16 v = s_e2.fb_hash[p];
+        if (!v) break;
+        const u32 i = (u32)v - 1u;
         if (!memcmp(s_e2.fb[i].key, key, sizeof key)) return s_e2.fb[i].fb;
-    if (s_e2.fb_count >= VK_ENG_FB_CACHE) vk_eng_drop_framebuffers();
+        p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    }
+    if (s_e2.fb_count >= VK_ENG_FB_CACHE) {
+        vk_eng_drop_framebuffers();
+        p = vk_eng_fb_hash(key);
+    }
     VkImageView views[RSX_BE_MAX_COLOR_TARGETS + 1];
     for (u32 i = 0; i < n; i++) views[i] = s_eobj[rt[i]].im.view;
     views[n] = dview;
@@ -4148,8 +4169,11 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
                                     .width = w, .height = h, .layers = 1 };
     VkFramebuffer fb = VK_NULL_HANDLE;
     if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
-    memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
-    s_e2.fb[s_e2.fb_count++].fb = fb;
+    const u32 slot = s_e2.fb_count++;
+    memcpy(s_e2.fb[slot].key, key, sizeof key);
+    s_e2.fb[slot].fb = fb;
+    while (s_e2.fb_hash[p]) p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    s_e2.fb_hash[p] = (u16)(slot + 1u);
     return fb;
 }
 
