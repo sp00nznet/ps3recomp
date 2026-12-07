@@ -162,6 +162,12 @@ jobs:
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
 
+      # #716's SSE4.1 spu_shufb against the byte-loop reference: every selector pair per lane.
+      - name: Run the SPU shufb test (SSE4.1)
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}             -std=gnu17 -O2 -msse4.1 -UNDEBUG -I include -I runtime/spu             -o /tmp/test_spu_shufb runtime/spu/tests/test_spu_shufb.c -lm
+          /tmp/test_spu_shufb
+
       # runtime/spu/tests/test_spu_int_x86.c checks #512's SSE4.1 and AVX2 integer
       # and quadword-shift forms against their scalar spu_X_ref references. #512
       # added the file and wired it into nothing -- no workflow step, no CMake

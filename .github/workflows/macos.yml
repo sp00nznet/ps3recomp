@@ -113,6 +113,11 @@ jobs:
                 -o /tmp/test_spu_float_neon runtime/spu/tests/test_spu_float_neon.c -lm
           /tmp/test_spu_float_neon
 
+      - name: Run the SPU shufb test (NEON)
+        run: |
+          clang -std=gnu17 -O2 -I include -I runtime/spu                 -o /tmp/test_spu_shufb runtime/spu/tests/test_spu_shufb.c -lm
+          /tmp/test_spu_shufb
+
       # libnet over host sockets (PS3_NET_ONLINE), end to end on loopback: every
       # handler is called through the NID it registered under.
       - name: Run the sys_net loopback test
