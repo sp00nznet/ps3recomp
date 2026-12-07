@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # 2026 while the project shipped 0.6.x through 0.8.0, so every build printed
 # "ps3recomp runtime v0.3.0" and was believed. v0.9.0 is the first TAGGED one.
 project(ps3recomp_runtime
-    VERSION 0.20.0
+    VERSION 0.21.0
     LANGUAGES C CXX
     DESCRIPTION "ps3recomp - Static recompilation runtime for PS3 games"
 )
@@ -267,6 +267,17 @@ if(NOT WIN32 AND NOT APPLE)
         message(STATUS "  OSK:          headless native host")
     endif()
 endif()
+if(APPLE)
+    # An AppKit sheet on the Metal backend's game window (libs/misc/osk_macos.m).
+    option(PS3RECOMP_NATIVE_OSK_MACOS "Build the macOS AppKit native OSK host" OFF)
+    if(PS3RECOMP_NATIVE_OSK_MACOS)
+        target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/misc/osk_macos.m")
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/libs/misc/osk_macos.m"
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_NATIVE_OSK_MACOS=1)
+        message(STATUS "  OSK:          macOS AppKit native host")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Guest shaders on Metal: HLSL -> SPIR-V -> MSL
@@ -520,10 +531,38 @@ if(PS3RECOMP_BUILD_TESTS)
     endif()
     add_test(NAME vm_preserve COMMAND test_vm_preserve)
     set_tests_properties(vm_preserve PROPERTIES TIMEOUT 60)
+    # PS3RECOMP_TRACE (include/ps3emu/ps3_trace.h): synthetic threads through
+    # the API; the Python driver loads the JSON and checks that spans nest.
+    add_executable(test_frame_trace tests/test_frame_trace.c)
+    target_include_directories(test_frame_trace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(TARGET Threads::Threads)
+        target_link_libraries(test_frame_trace PRIVATE Threads::Threads)
+    endif()
+    find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME frame_trace
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frame_trace.py"
+                $<TARGET_FILE:test_frame_trace>)
+        set_tests_properties(frame_trace PROPERTIES TIMEOUT 120)
+    endif()
     # PS3_LOG_FIRST, the saturating counter behind the "first n times" log lines.
     add_executable(test_log_first tests/test_log_first.c)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
+
+    # ps3_fma / ps3_fmaf (runtime/ppu/ps3_fma.h) against the CPU's FMA instruction, bit for bit. The test calls the
+    # integer functions directly (-mno-fma keeps the platform path off hardware FMA too); skips itself on a CPU without FMA.
+    if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        add_executable(test_ps3_fma tests/test_ps3_fma.c)
+        target_include_directories(test_ps3_fma PRIVATE runtime/ppu)
+        target_compile_options(test_ps3_fma PRIVATE -UNDEBUG -mno-fma -ffp-contract=off)
+        if(NOT WIN32)
+            target_link_libraries(test_ps3_fma PRIVATE m)
+        endif()
+        add_test(NAME ps3_fma COMMAND test_ps3_fma)
+        set_tests_properties(ps3_fma PROPERTIES TIMEOUT 120)
+    endif()
 
     if(NOT WIN32)
         # The vector single-precision ops against the exact per-lane references.
@@ -638,6 +677,17 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_gcm_report_clock PRIVATE m)
     endif()
     add_test(NAME gcm_report_clock COMMAND test_gcm_report_clock)
+    # The converted-vertex cache's bookkeeping, without a GPU.
+    add_executable(test_vertex_cache
+        libs/video/tests/test_vertex_cache.c
+        libs/video/rsx_vertex_compact.c
+        libs/video/rsx_dispatch.c)
+    target_include_directories(test_vertex_cache PRIVATE include libs/video)
+    add_test(NAME vertex_cache COMMAND test_vertex_cache)
+    # The present thread's clock, which the backends use on every platform.
+    add_executable(test_present_thread_now libs/video/tests/test_present_thread_now.c)
+    target_include_directories(test_present_thread_now PRIVATE include libs/video)
+    add_test(NAME present_thread_now COMMAND test_present_thread_now)
 
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
@@ -645,6 +695,9 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME ppu_hle_toc
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_toc.py")
+        add_test(NAME ppu_hle_prx_stack_args
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_hle_prx_stack_args.py")
         add_test(NAME ppu_function_splice
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_function_splice.py")
@@ -678,6 +731,9 @@ if(PS3RECOMP_BUILD_TESTS)
         add_test(NAME spu_lifter_cfl_scale
             COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spu_lifter_cfl_scale.py")
+        add_test(NAME ppu_fp_estimates
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_fp_estimates.py")
     endif()
     if(NOT WIN32)
         find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
@@ -697,6 +753,9 @@ if(PS3RECOMP_BUILD_TESTS)
             add_test(NAME ppu_ctr64
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_ctr64.py")
+            add_test(NAME ppu_float_823
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ppu_float_823.py")
             add_test(NAME spu_fnms_zero_extended
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spu_fnms_zero_extended.py")
@@ -934,6 +993,37 @@ if(UNIX)
                     glslang::glslang-default-resource-limits)
             endif()
             set_target_properties(test_vulkan_direct_present PROPERTIES LINKER_LANGUAGE CXX)
+            add_executable(test_vulkan_point_sprite
+                libs/video/tests/test_vulkan_point_sprite.c
+                libs/video/rsx_shader_spirv.cpp
+                libs/video/rsx_dispatch.c
+                libs/video/rsx_vertex_compact.c
+                libs/video/rsx_vertex_fetch.c
+                libs/video/rsx_texture_layout.c
+                libs/video/rsx_vp_decompiler.c
+                libs/video/rsx_fp_decompiler.c
+                libs/video/rsx_tiling.c
+            )
+            set_source_files_properties(
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_point_sprite.c"
+                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
+            target_include_directories(test_vulkan_point_sprite PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            )
+            if(TARGET SDL2::SDL2)
+                target_link_libraries(test_vulkan_point_sprite PRIVATE SDL2::SDL2)
+            else()
+                target_include_directories(test_vulkan_point_sprite PRIVATE ${SDL2_INCLUDE_DIRS})
+                target_link_libraries(test_vulkan_point_sprite PRIVATE ${SDL2_LIBRARIES})
+            endif()
+            target_link_libraries(test_vulkan_point_sprite PRIVATE
+                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+            if(TARGET glslang::glslang-default-resource-limits)
+                target_link_libraries(test_vulkan_point_sprite PRIVATE
+                    glslang::glslang-default-resource-limits)
+            endif()
+            set_target_properties(test_vulkan_point_sprite PROPERTIES LINKER_LANGUAGE CXX)
         endif()
     endif()
 endif()

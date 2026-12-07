@@ -378,6 +378,18 @@ Ports other people are running on ps3recomp, whose fixes come back upstream:
   Souls* ([@canersaka](https://github.com/canersaka)), *God of War II HD* and
   *Ben 10 Omniverse* ([@andrebrumdev](https://github.com/andrebrumdev)), and
   *DBZ Budokai HD* ([@gnome41](https://github.com/gnome41/ps3recomp-dbz-budokai-hd)).
+- **Eight native macOS/arm64 Metal ports** ([@erikomis](https://github.com/erikomis)).
+  [*Resistance: Fall of Man*](https://github.com/erikomis/resistance-recomp) loads
+  all 30 levels and has been played from York to Cheshire.
+  [*Resistance 2*](https://github.com/erikomis/resistance2-recomp) is playable into the
+  Bay Area, and [*Resistance 3*](https://github.com/erikomis/resistance3-recomp) at
+  the start of the campaign. [*inFAMOUS*](https://github.com/erikomis/infamous1-recomp)
+  reaches its first tutorial, and New Marais is playable in
+  [*inFAMOUS 2*](https://github.com/erikomis/infamous2-recomp).
+  [*Afro Samurai*](https://github.com/erikomis/afro-samurai-recomp)'s first level is
+  playable. [*Asura's Wrath*](https://github.com/erikomis/asuras-wrath-recomp)
+  is in early alpha, and [*PES 2013*](https://github.com/erikomis/pes2013-recomp)
+  plays full matches at 60 fps. Status is as each port's README reports it.
 
 Ask in the [Discord](https://discord.gg/CRpzGWZFcu) to get yours listed.
 
@@ -434,6 +446,104 @@ licence requires.
 
 
 ## Changelog
+
+### v0.21.0 — *"Forty-Four"* (December 2026)
+
+*44 pull requests from thirteen contributors. Three of them are here for the
+first time, and one more is credited for an issue report. Most of the
+batch is opt-in or corrects HLE layouts and codes against the SDK. The
+changes that are on by default are marked below.*
+
+**Default-behaviour changes**
+- **HLE error codes on the firmware's own bases**
+  (*[@dysasm](https://github.com/dysasm)*, new, #855). About 40 modules
+  (sysutil, NP, codecs, SPURS, input and network) now return the codes the
+  console's modules do.
+- **HLE structures in the console's layout and byte order** (*@dysasm*):
+  cellSync2, cellDaisy and cellUserInfo (#860); cellGifDec and cellJpgDec
+  (#856); cellKb and cellMouse (#865);
+  and `cellRtc`, the export callbacks and `cellSheap` on guest addresses (#864).
+  `cellMsgDialogProgressBar*` checks the open dialog's bars (#866).
+- **cellSaveData** runs the callbacks of `cellSaveDataListAutoSave`
+  (*[@petralithic](https://github.com/petralithic)*, new, #873), which had
+  answered OK and done nothing. `ListSave2`/`ListLoad2` finish on OK_LAST and
+  pass the userdata on, and `AutoSave2` no longer translates its argument twice
+  (*@dysasm*, #867).
+- **PPU float results that match the console** (#823). `fres` and `frsqrte`
+  return the Cell's table estimates, measured on a PS3
+  (*[@Simon3Sarkis](https://github.com/Simon3Sarkis)*, new, #852). Negative
+  sqrt gives the default QNaN, `fmadds` and its family round once, and `stfs`
+  stores the ISA's bit selection
+  (*[@MatRanc](https://github.com/MatRanc)*, #844). `mfspr 268/269` read the
+  time base (*[@erikomis](https://github.com/erikomis)*, #854). These are
+  lifter changes, so a port picks them up when it re-lifts.
+- **SPURS and lv2**: a PRX export sees its stack arguments past the eighth
+  (*@MatRanc*, #845), and a policy module sees its own EA in `wklCurrentAddr`
+  (#846). A SPU group join answers EFAULT for NULL
+  outputs and reaps finished host threads (*@petralithic*, #871). Job-guard
+  notifies no longer lose credits
+  (*[@pedrowallybandeira](https://github.com/pedrowallybandeira)*, #712).
+- **Points**: D3D12 draws non-indexed guest points as quads, which it had
+  dropped, and Vulkan honours the guest point size and sprite coordinates
+  (*[@xuxinsss](https://github.com/xuxinsss)*, #886, #885). D3D12 decodes
+  fragment programs past 4 KiB (#879).
+- **Metal**: a window nobody can see no longer paces the title
+  (*[@tekulvw](https://github.com/tekulvw)*, #808; tune it or turn it off with
+  `PS3RECOMP_METAL_DRAWABLE_BOUND_MS`). Repeated draws reuse a converted-vertex
+  cache (*[@n0madic](https://github.com/n0madic)*, #718;
+  `PS3RECOMP_ENG_VCACHE=0` turns it off).
+
+**Opt-in**
+- **Tracing**: `PS3RECOMP_TRACE=<file.json>` writes a per-thread frame
+  timeline for Chrome or Perfetto (*@MatRanc*, #650).
+  `PS3_CALLTRACE=<file>` writes a differential firmware-call trace, with
+  `tools/hle_diff.py` to compare two runs (*@dysasm*, #863).
+- **Sync and SPURS**: `PS3_LWCOND_REAL=1`, a real `sys_lwcond` (*@MatRanc*,
+  #706). `SPURS_JC_PARALLEL=1` runs a job chain's jobs in parallel up to
+  `maxContention` (*@pedrowallybandeira*, #712). `SPURS_LANES=1..6`
+  (*[@robbe1912](https://github.com/robbe1912)*, #901), and
+  `PS3RECOMP_SPU_JOB_KERNEL_OVERLAY=1` for non-Ver13 job binaries
+  (*[@DriifterSelf](https://github.com/DriifterSelf)*, #779).
+- **Native OSK on macOS**, a sheet on the Metal window
+  (`PS3RECOMP_NATIVE_OSK_MACOS=ON`, *@tekulvw*, #749).
+- **Metal**: a persistent `MTLBinaryArchive` pipeline cache under
+  `PS3RECOMP_MSL_CACHE`, and `PS3RECOMP_METAL_VSYNC=0` (*@MatRanc*, #895).
+- **Lifting**: `SPU_LS_PROBES=0` compiles the local-store diagnostics out of
+  lifted SPU code (*[@MaChInEgUn3](https://github.com/MaChInEgUn3)*, #841), and
+  `build_spu_workloads.py --code-end-at-word` handles SPU ELFs with trailing
+  data (*@DriifterSelf*, #781).
+
+**Speed**
+- `spu_shufb` in nine SSE4.1 operations with no byte swaps, proven
+  equal to the reference over every selector pair (*@MaChInEgUn3*, #716).
+- `spu_drain_call` returns early on a plain return (*@MatRanc*, #888).
+  Vulkan's framebuffer cache holds 1024 entries with O(1) lookup (#892), and
+  its readback present copies one pixel unless a dump is due (#893).
+- On Apple silicon, the clock is read without a hardware divide and
+  reservation loss is polled with NEON (*@petralithic*, #877). The lv2 sync
+  diagnostic switches are read once (#872).
+
+**Fixes and tools**
+- The window-title FPS counts presented frames (*@robbe1912*, #900). The
+  Windows Vulkan build links (*@n0madic*, #850), and the project template
+  honours the Vulkan option there (*@xuxinsss*, #880). The PM-hop benchmark no
+  longer loses a count (#882).
+- The cellL10n converters work on big-endian guest memory (*@dysasm*, #861).
+  MinGW gets a correctly rounded `fma` (*[@undecuple](https://github.com/undecuple)*,
+  #687). The SPU image tools run under `python -I` (*@petralithic*, #874).
+  `PS3_SAMPLE` keeps its thread handles and adds `PS3_SAMPLE_RANKS` (*@MaChInEgUn3*,
+  #842), and noisy SPURS logs are capped (*@DriifterSelf*, #899).
+- Issue reports that led to fixes:
+  *[@dean-k-pearce](https://github.com/dean-k-pearce)* (#823, PPU floats) and
+  *@erikomis* (#664, libspurs_jq).
+
+**Held for the next round** (each PR carries the reason): rebases or small
+fixes on #750, #751, #766, #769, #773, #853, #859, #862, #878, #881, #898;
+opt-in or a gate A/B on #757, #772, #786, #809, #812, #868, #869, #883, #887,
+#889, #894, #896; drafts #848, #870, #890, #891. #833, #857 and #858 were
+pulled after the gate A/B: #833 hangs Tokyo Jungle in `cellSpursJoinJobChain`,
+#857 leaves VF5 spinning in `cellSyncBarrierTryWait`, and #858 changes VF5's
+boot path (`cellVideoOutGetState` is never called).
 
 ### v0.20.0 — *"One Hundred Eleven"* (November 2026)
 
