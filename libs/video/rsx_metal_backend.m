@@ -914,6 +914,12 @@ static int create_window_impl(const char* title)
     s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
     s_layer.framebufferOnly = YES;
     s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+    {
+        const char* vs = getenv("PS3RECOMP_METAL_VSYNC");
+        if (vs && strcmp(vs, "0") == 0) {
+            s_layer.displaySyncEnabled = NO;
+        }
+    }
 
     NSView* view = [s_window contentView];
     [view setWantsLayer:YES];
@@ -3160,6 +3166,11 @@ static int eng_record_room(void)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* Persistent Apple GPU pipeline binary archive (PS3RECOMP_MSL_CACHE/pipelines.metallib). */
+static id<MTLBinaryArchive> s_eng_bin_archive API_AVAILABLE(macos(11.0), ios(14.0));
+static NSString*            s_eng_bin_archive_path;
+static u32                  s_eng_bin_archive_dirty;
+
 static int eng_init(void* user, u32 width, u32 height)
 {
     (void)user; (void)width; (void)height;
@@ -3181,6 +3192,32 @@ static int eng_init(void* user, u32 width, u32 height)
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     s_eng_linear_sampler = [s_dev newSamplerStateWithDescriptor:sd];
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        const char* cdir = getenv("PS3RECOMP_MSL_CACHE");
+        if (cdir && *cdir) {
+            NSString* path = [[NSString stringWithUTF8String:cdir]
+                stringByAppendingPathComponent:@"pipelines.metallib"];
+            s_eng_bin_archive_path = path;
+            MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                bad.url = [NSURL fileURLWithPath:path];
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+                if (s_eng_bin_archive) {
+                    fprintf(stderr, "[rsx engine/metal] loaded pipeline binary archive %s\n",
+                            [path UTF8String]);
+                } else {
+                    bad.url = nil;
+                    berr = nil;
+                    s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+                }
+            } else {
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+            }
+            s_eng_bin_archive_dirty = 0;
+        }
+    }
     return s_eng_point_sampler && s_eng_linear_sampler ? 0 : -1;
 }
 
@@ -3223,6 +3260,16 @@ static void eng_shutdown(void* user)
     s_eng_linear_sampler = nil;
     s_eng_fxaa_pso = nil;
     s_eng_fxaa_tex = nil;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive && s_eng_bin_archive_path && s_eng_bin_archive_dirty) {
+            NSError* serr = nil;
+            [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
+                                        error:&serr];
+        }
+        s_eng_bin_archive = nil;
+        s_eng_bin_archive_path = nil;
+        s_eng_bin_archive_dirty = 0;
+    }
     s_eng_smaa_lib = nil;
     s_eng_smaa_edge_pso = s_eng_smaa_weight_pso = s_eng_smaa_blend_pso = nil;
     s_eng_smaa_area = s_eng_smaa_search = nil;
@@ -3632,12 +3679,38 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
 
     NSError* err = nil;
-    id<MTLRenderPipelineState> pso =
-        [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    id<MTLRenderPipelineState> pso = nil;
+    int bin_hit = 0;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive) {
+            pd.binaryArchives = @[s_eng_bin_archive];
+            NSError* merr = nil;
+            pso = [s_dev newRenderPipelineStateWithDescriptor:pd
+                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                   reflection:nil
+                                                        error:&merr];
+            if (pso) bin_hit = 1;
+        }
+    }
+    if (!pso) {
+        pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
     if (!pso) {
         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
                 [[err localizedDescription] UTF8String]);
         return 0;
+    }
+    if (!bin_hit) {
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            if (s_eng_bin_archive && s_eng_bin_archive_path) {
+                @autoreleasepool {
+                    NSError* aerr = nil;
+                    if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr]) {
+                        s_eng_bin_archive_dirty++;
+                    }
+                }
+            }
+        }
     }
 
     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
