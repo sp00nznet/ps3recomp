@@ -6057,7 +6057,7 @@ skip_dump_consider: ;
     {
         static ULONGLONG s_tt0 = 0;
         static u64 s_tframes = 0;
-        s_tframes++;
+        if (s_present_this_frame) s_tframes++;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
