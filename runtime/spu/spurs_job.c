@@ -294,12 +294,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * job's own instruction words and it indexed per-SPU tables with an opcode
      * and halted. The lifted code never reads those bytes as data, so overlay
      * the kernel's view: SPU 0, our DMA tag, tracing off. */
-    if (jm_iface) {
+    static int s_force_kernel_overlay = -1;
+    if (s_force_kernel_overlay < 0)
+        /* PS3RECOMP_SPU_JOB_KERNEL_OVERLAY=1: overlay SPURS kernel LS context (0x170/0x1C0) for jobs without a JOBCRT Ver13 header */
+        s_force_kernel_overlay = getenv("PS3RECOMP_SPU_JOB_KERNEL_OVERLAY") ? 1 : 0;
+    if (jm_iface || s_force_kernel_overlay) {
         memset(ls + 0x170, 0, 0x10);
         memset(ls + 0x1C0, 0, 0x10);
         ls32(ls, 0x1C8, g_spurs_job_spu_num);
         ls32(ls, 0x1CC, JOB_DMA_TAG);
-        memset(ls + 0x210, 0, 0x10);
+        if (jm_iface)
+            memset(ls + 0x210, 0, 0x10);
     }
     ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
          ((dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28) | jm_iface);
