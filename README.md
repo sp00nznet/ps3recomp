@@ -447,9 +447,9 @@ licence requires.
 
 ## Changelog
 
-### v0.21.0 — *"Forty-Seven"* (December 2026)
+### v0.21.0 — *"Forty-Four"* (December 2026)
 
-*47 pull requests from thirteen contributors. Three of them are here for the
+*44 pull requests from thirteen contributors. Three of them are here for the
 first time, and one more is credited for an issue report. Most of the
 batch is opt-in or corrects HLE layouts and codes against the SDK. The
 changes that are on by default are marked below.*
@@ -460,11 +460,8 @@ changes that are on by default are marked below.*
   (sysutil, NP, codecs, SPURS, input and network) now return the codes the
   console's modules do.
 - **HLE structures in the console's layout and byte order** (*@dysasm*):
-  cellSync `Barrier`, `Rwm` and `LFQueue` (#857). As the SDK says, a barrier's
-  `TryWait` straight after init now answers BUSY. Also cellSync2, cellDaisy and
-  cellUserInfo (#860); cellGifDec and cellJpgDec (#856);
-  `cellVideoOutGetDeviceInfo` with its `colorInfo` block, plus cellAudioOut's
-  device info, state and configuration (#858); cellKb and cellMouse (#865);
+  cellSync2, cellDaisy and cellUserInfo (#860); cellGifDec and cellJpgDec
+  (#856); cellKb and cellMouse (#865);
   and `cellRtc`, the export callbacks and `cellSheap` on guest addresses (#864).
   `cellMsgDialogProgressBar*` checks the open dialog's bars (#866).
 - **cellSaveData** runs the callbacks of `cellSaveDataListAutoSave`
@@ -482,8 +479,7 @@ changes that are on by default are marked below.*
   lifter changes, so a port picks them up when it re-lifts.
 - **SPURS and lv2**: a PRX export sees its stack arguments past the eighth
   (*@MatRanc*, #845), and a policy module sees its own EA in `wklCurrentAddr`
-  (#846). `cellSpursShutdownJobChain` lets the job in flight finish, so Join
-  no longer returns mid-job (#833). A SPU group join answers EFAULT for NULL
+  (#846). A SPU group join answers EFAULT for NULL
   outputs and reaps finished host threads (*@petralithic*, #871). Job-guard
   notifies no longer lose credits
   (*[@pedrowallybandeira](https://github.com/pedrowallybandeira)*, #712).
@@ -544,7 +540,10 @@ changes that are on by default are marked below.*
 **Held for the next round** (each PR carries the reason): rebases or small
 fixes on #750, #751, #766, #769, #773, #853, #859, #862, #878, #881, #898;
 opt-in or a gate A/B on #757, #772, #786, #809, #812, #868, #869, #883, #887,
-#889, #894, #896; drafts #848, #870, #890, #891.
+#889, #894, #896; drafts #848, #870, #890, #891. #833, #857 and #858 were
+pulled after the gate A/B: #833 hangs Tokyo Jungle in `cellSpursJoinJobChain`,
+#857 leaves VF5 spinning in `cellSyncBarrierTryWait`, and #858 changes VF5's
+boot path (`cellVideoOutGetState` is never called).
 
 ### v0.20.0 — *"One Hundred Eleven"* (November 2026)
 

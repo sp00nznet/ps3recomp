@@ -1002,14 +1002,12 @@ First release here, 9 PRs in **v0.19.0**.
     `PS3RECOMP_SPU_RETURN_ENTRIES` exposes `--return-entries` in CMake (#831),
     the SPU `run_tests.sh` passes 11/11 (#709), and `test_ps3_tprof`'s
     capture window is wide enough for macOS CI (#837).
-- **v0.21.0, 10 PRs.** `PS3RECOMP_TRACE=<file.json>` writes a per-thread frame
+- **v0.21.0, 9 PRs.** `PS3RECOMP_TRACE=<file.json>` writes a per-thread frame
   timeline in Chrome trace JSON: SPU runs and channel waits, RSX waits,
   contended PPU sync waits and flips (#650). `PS3_LWCOND_REAL=1` gives a real
   `sys_lwcond` with timeouts and real EBUSY-checking
   `sys_lwcond_destroy`/`sys_lwmutex_destroy` (#706).
-  `cellSpursShutdownJobChain` lets the job in flight finish and then stops the
-  walk, so Join no longer returns mid-job; *Deus Ex: Human Revolution* had run
-  out of memory at boot (#833). PPU float results match the console for three
+  PPU float results match the console for three
   of #823's four groups: the default QNaN for negative sqrt, one rounding for
   `fmadds` and its family, and `stfs` storing the ISA's bit selection (#844).
   From #664: a PRX export sees its stack arguments past the eighth (#845), and
@@ -1100,18 +1098,15 @@ First release here, 1 PR in **v0.20.0**.
   is unchanged.
 
 ### Dysasm — [@dysasm](https://github.com/dysasm)
-First release here, 11 PRs in **v0.21.0**: a sweep of the HLE modules against
+First release here, 9 PRs in **v0.21.0**: a sweep of the HLE modules against
 the console's own layouts and codes, each with a test.
 - **Module error codes on the firmware's bases** across about 40 module
   headers: sysutil, NP, codecs, SPURS, input and network (#855).
 - **A differential firmware-call trace**: `PS3_CALLTRACE=<file>` writes every
   HLE call and syscall as JSONL, with capture tools and `tools/hle_diff.py` to
   diff two runs (#863).
-- Guest layouts and byte order: cellSync `Barrier`, `Rwm` and `LFQueue`
-  (#857); cellSync2, cellDaisy and cellUserInfo (#860); cellGifDec and
-  cellJpgDec (#856); `cellVideoOutGetDeviceInfo` with its `colorInfo` block,
-  and cellAudioOut's device info, state and configuration (#858); the cellL10n
-  converters (#861); cellKb and cellMouse, with the SDK device maximum and
+- Guest layouts and byte order: cellSync2, cellDaisy and cellUserInfo
+  (#860); cellGifDec and cellJpgDec (#856); the cellL10n converters (#861); cellKb and cellMouse, with the SDK device maximum and
   6-byte mouse data (#865).
 - `cellRtcTickAddYears`/`AddMonths`, the export and import callbacks, and
   `cellSheapAllocate` on guest addresses (#864). `cellMsgDialogProgressBar*`
