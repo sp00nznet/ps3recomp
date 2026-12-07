@@ -1137,9 +1137,10 @@ First release here, 1 PR in **v0.21.0**.
   before.
 
 ### dean-k-pearce — [@dean-k-pearce](https://github.com/dean-k-pearce)
-- **Issue #823**: four PPU float results that differ from a real PS3 (sqrt NaN
-  sign, `fmadds` rounding, `fres`/`frsqrte`, `stfs`), each with the console's
-  bits. #844 and #852 fixed three of the four in **v0.21.0**.
+- **Issue #823**: four groups of PPU float results that differ from a real PS3
+  (sqrt NaN sign, `fmadds` rounding, `fres`/`frsqrte`, `stfs`), checked
+  against 100,100 expected results. With #844 and #852 in **v0.21.0** none
+  differ, and they re-ran the check on the combined tree to show it.
 
 ---
 
