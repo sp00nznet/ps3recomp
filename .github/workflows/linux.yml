@@ -259,6 +259,13 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_commerce2 libs/network/tests/test_np_commerce2.c
           /tmp/test_np_commerce2
 
+      # cellHttp request headers: SetHeader/GetAllHeaders/InitCookie, no duplicate Host or Content-Length, and
+      # headers that outgrow the request buffer are dropped instead of written past it.
+      - name: Run the cellHttp request headers test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_http_request_headers libs/network/tests/test_http_request_headers.c
+          /tmp/test_http_request_headers
+
       # cellPadSetActDirect: the small motor is on/off at full strength, and
       # a rumble lasts until the title changes it (renewed from the pad poll).
       - name: Run the pad rumble test

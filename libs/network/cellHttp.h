@@ -122,6 +122,11 @@ s32 cellHttpSetRequestContentLength(CellHttpTransId transId, u64 length);
 s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
                              const char* value);
 s32 cellHttpAbortTransaction(CellHttpTransId transId);
+/* cookie init (accepted, no jar), request header set/replace and list (CellHttpHeader in guest memory) */
+s32 cellHttpInitCookie(void* pool, u32 poolSize);
+s32 cellHttpRequestSetHeader(CellHttpTransId transId, const void* header);
+s32 cellHttpRequestGetAllHeaders(CellHttpTransId transId, void* headers, u32* items, void* pool, u32 poolSize,
+                                 u32* required);
 
 #ifdef __cplusplus
 }
