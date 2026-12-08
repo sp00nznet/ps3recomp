@@ -184,6 +184,15 @@ jobs:
           .\test_np_nat.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # The NAT peer table: every room member is punched, and a full table
+      # gives the longest-idle peer's entry to a newcomer.
+      - name: Run the NAT peer table test
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_np_peer_table.exe libs/network/tests/test_np_peer_table.c ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_np_peer_table.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # cellSysutilAvc2: the synchronous Load is exported under the NID titles
       # import and its callback gets LOAD_SUCCEEDED and JOIN_SUCCEEDED.
       - name: Run the Avc2 Load test
