@@ -16,6 +16,9 @@
  * Also: frequency 1 under a modulo operation bit reads element 0 for every
  * vertex (vertex % 1), while frequency 1 under division stays per vertex.
  *
+ * Also: an INLINE_ARRAY vertex n reads element n of the stream, whatever
+ * frequency divider, operation bit or base index an earlier array draw left.
+ *
  * Build (from the repo root):
  *   clang -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video \
  *     -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c \
@@ -230,10 +233,67 @@ static void test_modulo_frequency_one(void)
     }
 }
 
+/* An INLINE_ARRAY stream of six float3 vertices (10,11,12), (20,21,22), ...
+ * drawn while attribute 0's format word still holds a divider and the base
+ * index register is not 0, as an earlier instanced or indexed array draw
+ * leaves them: vertex i must read element i, through the one-vertex fetch and
+ * the batched one. */
+static void test_inline_ignores_divider(void)
+{
+    enum { VERTS = 6 };
+    static u8 inl[VERTS * 12];
+    for (u32 e = 0; e < VERTS; e++)
+        for (u32 c = 0; c < 3; c++)
+            put_be_f32(&inl[e * 12 + c * 4], (float)(10 * (e + 1) + c));
+    static const u32 freqs[] = { 0, 1, 2, 3 };
+    for (u32 fi = 0; fi < sizeof freqs / sizeof freqs[0]; fi++)
+    for (u32 modulo = 0; modulo < 2; modulo++)
+    for (u32 base_index = 0; base_index < 8; base_index += 7) {
+        rsx_vertex_ref refs[VERTS];
+        for (u32 i = 0; i < VERTS; i++) { refs[i].vertex_id = i; refs[i].base_index = base_index; }
+        rsx_vertex_fetch_plan plan;
+        memset(&plan, 0, sizeof plan);
+        rsx_vertex_layout_plan_init(&plan.layout, 1u);
+        plan.divider_mask = modulo;
+        plan.guest_ptr = guest_ptr;
+        rsx_vertex_fetch_attr* f = &plan.attr[0];
+        f->desc.type = RSX_VTX_TYPE_FLOAT;
+        f->desc.size = 3;
+        f->desc.stride = 12;
+        f->desc.frequency = freqs[fi];
+        f->desc.offset = 4096;    /* a stale array offset: an inline draw ignores it */
+        f->elem_size = 12;
+        f->stride = 12;
+        plan.inline_data = inl;
+        plan.inline_bytes = sizeof inl;
+        plan.inline_stride = 12;
+        plan.inline_off[0] = 0;
+        rsx_vertex_fetch_plan_prepare(&plan, refs, VERTS);
+
+        float many[VERTS][4];
+        memset(many, 0xCD, sizeof many);
+        const int ok_many = rsx_vertex_fetch_many(&plan, refs, VERTS, (u8*)many);
+        for (u32 i = 0; i < VERTS; i++) {
+            const float want = (float)(10 * (i + 1));
+            float one[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+            const int ok_one = rsx_vertex_fetch_one(&plan, &refs[i], (u8*)one);
+            CHECK(ok_one && one[0] == want && one[2] == want + 2.0f,
+                  "inline, frequency %u, %s, base index %u, vertex %u: fetch_one %d (%g,%g,%g), want x %g",
+                  freqs[fi], modulo ? "modulo" : "divide", base_index, i, ok_one,
+                  one[0], one[1], one[2], want);
+            CHECK(ok_many && many[i][0] == want && many[i][2] == want + 2.0f,
+                  "inline, frequency %u, %s, base index %u, vertex %u: fetch_many %d (%g,%g,%g), want x %g",
+                  freqs[fi], modulo ? "modulo" : "divide", base_index, i, ok_many,
+                  many[i][0], many[i][1], many[i][2], want);
+        }
+    }
+}
+
 int main(void)
 {
     test_offset_wraps_at_28_bits();
     test_modulo_frequency_one();
+    test_inline_ignores_divider();
 
     enum { PLANS = 6000, MAXV = 200 };
     static rsx_vertex_ref refs[MAXV];

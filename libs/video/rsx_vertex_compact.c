@@ -281,9 +281,14 @@ static int rsx_vertex_fetch_attr_value(
         return 1;
     }
 
-    const u32 element = rsx_vertex_element_index(
-        ref->vertex_id, ref->base_index, fetch->desc.frequency,
-        (plan->divider_mask >> attr) & 1u);
+    /* INLINE_ARRAY vertex n is element n of the stream: the frequency
+     * divider, its operation bit and the base index apply to vertex arrays
+     * only, and a divider left in the format word by an earlier array draw
+     * must not reach an inline draw. */
+    const u32 element = plan->inline_data ? ref->vertex_id
+        : rsx_vertex_element_index(
+            ref->vertex_id, ref->base_index, fetch->desc.frequency,
+            (plan->divider_mask >> attr) & 1u);
     const u8* source = NULL;
     if (fetch->stable_base &&
         element >= fetch->stable_first && element <= fetch->stable_last) {
@@ -333,7 +338,8 @@ int rsx_vertex_fetch_one(
 #define RSX_FETCH_LOOP(decode)                                                  \
     for (u32 i = 0; i < count; i++) {                                           \
         float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
-        const u32 element = plain                                               \
+        const u32 element = inl ? refs[i].vertex_id                             \
+            : plain                                                             \
             ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)          \
             : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index,   \
                                        fetch->desc.frequency, modulo);          \
@@ -353,6 +359,7 @@ int rsx_vertex_fetch_many(
     if (!plan || (!refs && count) || (!out && plan->layout.stride && count))
         return 0;
     const u32 stride = plan->layout.stride;
+    const int inl = plan->inline_data != NULL;   /* element = vertex id */
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
         const u32 attr = plan->layout.attrs[slot];
         const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
