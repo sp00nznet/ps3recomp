@@ -56,6 +56,17 @@ int main(void)
     CHECK(clock_step_cap_apply(frame0 + 5 * MS, 0, ns_identity) == frame0 + 5 * MS,
           "off: the clock is the host time");
 
+    /* Off: the value is master's own formula, not a ns detour. On the POSIX
+     * path master's timebase is exactly this split multiply of the host
+     * monotonic ns; with no lag the apply must return it bit for bit. (The
+     * Windows QPC route cannot be checked without a title.) */
+    for (uint64_t ns = 0; ns < 3000000000000ull; ns += 123456789ull) {
+        const uint64_t master = (ns / 1000000000ull) * 79800000ull +
+                                (ns % 1000000000ull) * 79800000ull / 1000000000ull;
+        CHECK(clock_step_cap_apply(ns, 0, tb_from_ns) == master,
+              "off: the timebase is master's formula at ns=%llu", (unsigned long long)ns);
+    }
+
     /* Inside the cap: nothing held back, the guest gets the host's time. */
     CHECK(lag_at(frame0, cap, frame0) == 0, "a flip itself holds nothing back");
     CHECK(lag_at(frame0, cap, frame0 + cap) == 0, "at exactly the cap the lag is still 0");
