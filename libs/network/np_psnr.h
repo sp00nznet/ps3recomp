@@ -81,7 +81,8 @@ void np_psnr_set_p2p_sender(np_psnr_p2p_send_fn fn);
 /* A datagram that arrived on the P2P socket from from_ip:from_port. 1: it was
  * psnr's own (a probe reply, a peer's punch) -- drop it. 0: it's the title's.
  * A datagram a peer sent through the relay is unwrapped in place: len, and
- * the sender, become the peer's payload and address. */
+ * the sender, become the peer's payload and address. Relay datagrams count
+ * only from the server's address; others are dropped (PS3_NET_TRACE logs them). */
 int  np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* from_port);
 
 /* A peer's P2P endpoint became known (Matching2 member entries): punch toward

@@ -198,6 +198,7 @@ static np_psnr_p2p_send_fn s_p2p_send;
 static np_psnr_stream_sink_fn s_stream_sink;
 static int      s_probed;
 static uint64_t s_next_probe;
+static uint32_t s_relay_forged;   /* relay datagrams not from the server, dropped */
 
 /* Everyone Matching2 told us about. relay_stream comes from psnr's ROUTE
  * pushes; relay_udp is ours to decide: punched, never heard from directly. */
@@ -267,8 +268,21 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
     }
     if (psnr_relay_unwrap(buf, *len, &from, &payload, &plen)) {
         /* The peer's datagram, through the relay: the title gets it as if
-         * it came from the peer's usual address. */
+         * it came from the peer's usual address. Only the server relays, so
+         * one from any other address is a forged sender: drop it. */
+        uint8_t sip[4];
+        uint16_t sport = 0;
         LOCK();
+        if (s_client) psnr_server_addr(s_client, sip, &sport);
+        if (!sport || *from_port != sport || memcmp(from_ip, sip, 4) != 0) {
+            uint32_t forged = ++s_relay_forged;
+            UNLOCK();
+            if (getenv("PS3_NET_TRACE"))
+                printf("[psnr] dropped a relay datagram from %u.%u.%u.%u:%u, not the server "
+                       "(claims user %u, %u bytes; %u so far)\n", from_ip[0], from_ip[1],
+                       from_ip[2], from_ip[3], *from_port, from, (unsigned)plen, forged);
+            return 1;
+        }
         struct peer* p = peer_by_user(from);
         if (p) {
             memmove(buf, payload, plen);
