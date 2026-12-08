@@ -67,14 +67,19 @@ int lv2_deadline_passed(int64_t deadline)
  * and 250 ms into the frame they run at the host rate again. clock_step_cap.h
  * has the rule; this is the state, the switch and the lock.
  *
- * Every guest clock goes through clock_ns, which takes ONE host reading
- * and derives both the clock and the lag from it: a thread delayed between
- * two readings, or a flip mark landing between them, could otherwise return
- * an old clock minus a newer lag and go backwards.
+ * Every guest clock goes through clock_ns when the cap is on, which takes ONE
+ * host reading and derives both the clock and the lag from it: a thread
+ * delayed between two readings, or a flip mark landing between them, could
+ * otherwise return an old clock minus a newer lag and go backwards. (The one
+ * exception is sys_time_get_current_time: the guest gets the wall clock, and
+ * the lag is measured on the monotonic clock -- two readings by necessity,
+ * documented where it happens.)
  *
- * With the variable unset the read is one predictable branch on s_cap_on (a
- * file-scope flag, set by the first read through ps3_env_once) and then the
- * host clock, as before: no lock, no second reading, no getenv.
+ * With the variable unset each clock runs master's own code: one branch on
+ * s_cap_on (a file-scope flag, set by the first read through ps3_env_once)
+ * and then exactly the expression it had before -- the QPC-to-timebase and
+ * QPC-to-us split multiplies, not a route through ns. No lock, no second
+ * reading, no getenv.
  * -----------------------------------------------------------------------*/
 static int      s_cap_on;      /* PS3_CLOCK_STEP_CAP is set and valid */
 static int      s_cap_init;
@@ -130,6 +135,15 @@ static void clock_cap_init(void)
         } else fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP wants <ms 5-1000>[,<from s>]\n");
     }
     s_cap_init = 1;
+}
+
+/* Is the cap on? One predictable branch on the file-scope flag once the
+ * switch has been read; the init check is a second one, in the first reads
+ * only (clock_cap_init runs once). */
+static int clock_cap_enabled(void)
+{
+    if (!s_cap_init) clock_cap_init();
+    return s_cap_on;
 }
 
 /* The lag at host time 'now', in ns: 0 with the cap off (one branch), else
@@ -208,7 +222,22 @@ static uint64_t us_from_ns(uint64_t ns) { return ns / 1000ull; }
  * -----------------------------------------------------------------------*/
 uint64_t ppu_timebase_now(void)
 {
-    /* ONE host reading feeds both the clock and the cap's lag (clock_ns
+    if (!clock_cap_enabled()) {
+        /* Master's code, unchanged, when the cap is off. */
+#ifdef _WIN32
+        ensure_qpc_init();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        uint64_t d = (uint64_t)now.QuadPart;
+        uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
+        return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
+#else
+        const uint64_t ns = host_monotonic_ns();
+        return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
+               (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
+#endif
+    }
+    /* Cap on: ONE host reading feeds both the clock and the lag (clock_ns
      * above): two readings could return an old clock minus a newer lag. */
     return tb_from_ns(clock_ns());
 }
@@ -226,7 +255,20 @@ static uint64_t system_time_us_at(uint64_t now)
  * difference meaningless and every such limiter sleep its whole period). */
 uint64_t ps3_system_time_us(void)
 {
-    /* One host reading for the stamp and the lag, as in ppu_timebase_now. */
+    if (!clock_cap_enabled()) {
+        /* Master's code, unchanged, when the cap is off. */
+#ifdef _WIN32
+        ensure_qpc_init();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        uint64_t d = (uint64_t)now.QuadPart;
+        uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
+        return (d / q) * 1000000ull + (d % q) * 1000000ull / q;
+#else
+        return host_monotonic_ns() / 1000ull;
+#endif
+    }
+    /* Cap on: one host reading for the stamp and the lag. */
     return system_time_us_at(clock_host_ns());
 }
 
@@ -555,17 +597,38 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     uint32_t sec_addr  = LV2_ARG_PTR(ctx, 0);
     uint32_t nsec_addr = LV2_ARG_PTR(ctx, 1);
 
-    /* One host reading of the wall clock for both fields and for the cap's
-     * lag (PS3_CLOCK_STEP_CAP), as in ppu_timebase_now. */
-    const uint64_t host_ns = clock_host_ns();
-    uint64_t sec  = host_ns / 1000000000ull;
-    uint64_t nsec = host_ns % 1000000000ull;
-    {   const uint64_t lag = clock_lag_at(host_ns);
+    uint64_t sec, nsec;
+
+#ifdef _WIN32
+    ensure_qpc_init();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    /* Convert QPC to seconds + nanoseconds */
+    sec  = (uint64_t)(now.QuadPart / s_qpc_freq.QuadPart);
+    uint64_t remainder = (uint64_t)(now.QuadPart % s_qpc_freq.QuadPart);
+    nsec = (remainder * 1000000000ULL) / (uint64_t)s_qpc_freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    sec  = (uint64_t)ts.tv_sec;
+    nsec = (uint64_t)ts.tv_nsec;
+#endif
+
+    /* PS3_CLOCK_STEP_CAP. This is the one guest clock with two readings by
+     * necessity: the wall clock above (CLOCK_REALTIME, or QPC on Windows) is
+     * what the guest gets, and the cap's lag is measured on the monotonic
+     * clock. The lag comes from ONE monotonic reading, taken here, and is
+     * subtracted from the wall-clock value read in this same call. With the
+     * cap off nothing extra is read and the value is master's. */
+    if (clock_cap_enabled()) {
+        const uint64_t lag = clock_lag_at(clock_host_ns());
         if (lag) {
             uint64_t total = sec * 1000000000ULL + nsec;
             total = total > lag ? total - lag : 0;
             sec = total / 1000000000ULL; nsec = total % 1000000000ULL;
-        } }
+        }
+    }
 
     if (sec_addr != 0) {
         write_be64(sec_addr, sec);
