@@ -47,11 +47,56 @@ static volatile long g_lockline = 0;
  * above the holder's priority could keep it off the CPU for tens of milliseconds.
  * A normal wait is far under a microsecond and never gets here.
  * SPU_LOCKLINE_SLEEP=0 keeps the plain spin. */
+/* SPU_LOCKLINE_STATS=1: process-wide acquisitions, and who holds the line (host
+ * tid and the return address into the code that took it) so a long wait names
+ * its holder. Off by default, and read once: off, the lock does no more than
+ * one load of the cached switch and a predictable branch per acquisition. */
+/* MSVC's cl has neither __builtin_expect nor __builtin_return_address;
+ * clang-cl and the POSIX compilers have both. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define SPU_LL_UNLIKELY(x)  __builtin_expect(!!(x), 0)
+#  define SPU_LL_RA           __builtin_return_address(0)
+#else
+#  define SPU_LL_UNLIKELY(x)  (x)
+#  define SPU_LL_RA           _ReturnAddress()
+#endif
+static int s_ll_stats = -1;
+static volatile LONG64 s_ll_acq;
+/* The holder, as two separate stores: a reader can see a mixed pair. */
+static volatile DWORD s_ll_holder;
+static void* volatile s_ll_holder_ra;
+static int spu_lockline_stats_on(void)
+{
+    int on = s_ll_stats;
+    if (SPU_LL_UNLIKELY(on < 0)) {
+        on = getenv("SPU_LOCKLINE_STATS") ? 1 : 0;
+        s_ll_stats = on;
+    }
+    return on;
+}
+static __declspec(noinline) void spu_lockline_note_holder(void* ra)
+{
+    InterlockedIncrement64(&s_ll_acq);
+    s_ll_holder = GetCurrentThreadId();
+    s_ll_holder_ra = ra;
+}
 void spu_lockline_lock(void)
 {
     static int s_sleep = -1;
     unsigned spins = 0, rounds = 0;
-    while (_InterlockedExchange(&g_lockline, 1)) {
+    if (!_InterlockedExchange(&g_lockline, 1)) {
+        if (SPU_LL_UNLIKELY(s_ll_stats != 0)) spu_lockline_note_holder(SPU_LL_RA);
+        return;
+    }
+    /* The wait is timed, and the holder snapshotted, only with the switch on:
+     * off, the loop below is exactly the plain spin. */
+    const int timed = spu_lockline_stats_on();
+    LARGE_INTEGER t0, t1; DWORD holder0 = 0; void* holder_ra0 = NULL;
+    if (timed) {
+        holder0 = s_ll_holder; holder_ra0 = s_ll_holder_ra;
+        QueryPerformanceCounter(&t0);
+    }
+    do {
         if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = !(e && e[0] == '0'); }
         do {
             _mm_pause();
@@ -60,7 +105,36 @@ void spu_lockline_lock(void)
                 if (rounds++ < 6 || !s_sleep) SwitchToThread(); else Sleep(1);
             }
         } while (g_lockline);
-    }
+    } while (_InterlockedExchange(&g_lockline, 1));
+    if (!timed) return;
+    QueryPerformanceCounter(&t1);
+    /* SPU_LOCKLINE_STATS=1: every 2^16 contended acquisitions, [lockline] with the
+     * process-wide acquisitions since the last line, and the total and longest wait. */
+    spu_lockline_note_holder(SPU_LL_RA);
+    { static volatile LONG64 s_n, s_w, s_mx;
+      const LONG64 w = t1.QuadPart - t0.QuadPart;
+      InterlockedAdd64(&s_w, w);
+      LONG64 m = s_mx; while (w > m && InterlockedCompareExchange64(&s_mx, w, m) != m) m = s_mx;
+      static LARGE_INTEGER f;
+      if (!f.QuadPart) QueryPerformanceFrequency(&f);
+      if (w * 200 > f.QuadPart) {   /* > 5 ms: name the waiter and the holder seen when the wait began */
+          static volatile LONG s_long;
+          if (InterlockedIncrement(&s_long) <= 200)
+          {   /* return addresses as RVAs of the executable: resolve against its .map */
+              const char* base = (const char*)GetModuleHandleW(NULL);
+              fprintf(stderr, "[lockline-long] %.3f waited %.2f ms: waiter tid %lu rva 0x%llX, holder tid %lu rva 0x%llX\n",
+                      (double)t1.QuadPart / f.QuadPart, w * 1000.0 / f.QuadPart, (unsigned long)GetCurrentThreadId(),
+                      (unsigned long long)((const char*)SPU_LL_RA - base), (unsigned long)holder0,
+                      holder_ra0 ? (unsigned long long)((const char*)holder_ra0 - base) : 0ull);
+          }
+      }
+      if ((InterlockedIncrement64(&s_n) & 0xFFFF) == 0) {
+          const LONG64 tw = InterlockedExchange64(&s_w, 0), mx = InterlockedExchange64(&s_mx, 0);
+          const LONG64 acq = InterlockedExchange64(&s_ll_acq, 0);
+          fprintf(stderr, "[lockline] %.3f 65536 contended of %lld acquisitions, %.1f ms waited, longest %.3f ms\n",
+                  (double)t1.QuadPart / f.QuadPart, (long long)acq, tw * 1000.0 / f.QuadPart,
+                  mx * 1000.0 / f.QuadPart);
+      } }
 }
 void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
 #elif defined(_WIN32)
