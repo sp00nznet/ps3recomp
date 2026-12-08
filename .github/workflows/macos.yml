@@ -232,6 +232,13 @@ jobs:
           clang -std=gnu17 -I include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c
           /tmp/test_np_nat
 
+      # The NAT peer table: every room member is punched, and a full table
+      # gives the longest-idle peer's entry to a newcomer.
+      - name: Run the NAT peer table test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_np_peer_table libs/network/tests/test_np_peer_table.c
+          /tmp/test_np_peer_table
+
       # cellSysutilAvc2: the synchronous Load is exported under the NID titles
       # import and its callback gets LOAD_SUCCEEDED and JOIN_SUCCEEDED.
       - name: Run the Avc2 Load test
