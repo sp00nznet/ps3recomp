@@ -39,10 +39,8 @@ uint64_t ps3_system_time_us(void);
 
 /* PS3_CLOCK_STEP_CAP=<ms>[,<from s>] (opt-in, default off): the guest clocks
  * advance at most <ms> per guest frame, measured flip request to flip request.
- * The video library calls ps3_clock_frame_mark at every flip request;
- * ps3_clock_lag_ns is how far the clocks are held back now (0 when off). */
-void     ps3_clock_frame_mark(void);
-uint64_t ps3_clock_lag_ns(void);
+ * The video library calls ps3_clock_frame_mark at every flip request. */
+void ps3_clock_frame_mark(void);
 
 #ifndef _WIN32
 /* Nanoseconds on the host monotonic clock that every guest clock derives from

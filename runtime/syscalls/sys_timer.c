@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_env_once.h"   /* PS3_CLOCK_STEP_CAP, looked up once */
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
@@ -60,17 +61,31 @@ int lv2_deadline_passed(int64_t deadline)
 /* ---------------------------------------------------------------------------
  * PS3_CLOCK_STEP_CAP=<ms>[,<from s>] -- the guest clocks' advance per frame.
  *
- * Opt-in, default off. The guest-visible clocks (the timebase above,
+ * Opt-in, default off. The guest-visible clocks (the timebase below,
  * sys_time_get_system_time, sys_time_get_current_time) advance at most <ms>
  * from one flip request to the next; past that they creep at 2% of host time
  * and 250 ms into the frame they run at the host rate again. clock_step_cap.h
- * has the arithmetic and why; this is the state, the switch and the lock.
- * <from s> counts from the first guest clock read. Sleeps, timeouts, the
- * vblank and the audio stay on host time.
+ * has the rule; this is the state, the switch and the lock.
  *
- * With the variable unset nothing here runs: clock_cap_lag returns 0 and every
- * clock read is exactly what it was.
+ * Every guest clock goes through clock_ns, which takes ONE host reading
+ * and derives both the clock and the lag from it: a thread delayed between
+ * two readings, or a flip mark landing between them, could otherwise return
+ * an old clock minus a newer lag and go backwards.
+ *
+ * With the variable unset the read is one predictable branch on s_cap_on (a
+ * file-scope flag, set by the first read through ps3_env_once) and then the
+ * host clock, as before: no lock, no second reading, no getenv.
  * -----------------------------------------------------------------------*/
+static int      s_cap_on;      /* PS3_CLOCK_STEP_CAP is set and valid */
+static int      s_cap_init;
+static int      s_cap_active;
+static uint64_t s_cap_ns, s_cap_from_ns, s_cap_t0, s_cap_base, s_cap_frame0;
+#ifdef _WIN32
+static SRWLOCK s_cap_lk = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_cap_lk = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 static uint64_t clock_host_ns(void)
 {
 #ifdef _WIN32
@@ -82,67 +97,103 @@ static uint64_t clock_host_ns(void)
 #endif
 }
 
-/* mark != 0: called at a flip request (a frame boundary). Returns the lag, in
- * ns, that the guest clocks are held back by. */
-static uint64_t clock_cap_lag(int mark)
+/* The cap's state is read or changed at host time 'now' (one reading, the
+ * caller's). mark != 0: a flip request, so the frame restarts here. */
+static uint64_t clock_cap_locked(uint64_t now, int mark)
 {
-    static int s_init = 0, s_on = 0, s_active = 0;
-    static uint64_t s_cap_ns = 0, s_from_ns = 0, s_t0 = 0, s_base = 0, s_frame0 = 0;
-#ifdef _WIN32
-    static SRWLOCK s_lk = SRWLOCK_INIT;
-#else
-    static pthread_mutex_t s_lk = PTHREAD_MUTEX_INITIALIZER;
-#endif
-    if (!s_init) {
-        const char* e = getenv("PS3_CLOCK_STEP_CAP");
-        if (e && *e) {
-            char* p = NULL;
-            long ms = strtol(e, &p, 10);
-            double from = (p && *p == ',') ? atof(p + 1) : 0.0;
-            if (ms >= 5 && ms <= 1000 && from >= 0.0) {
-                s_cap_ns = (uint64_t)ms * 1000000ull; s_from_ns = (uint64_t)(from * 1e9); s_on = 1;
-                fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: guest clocks advance at most %ld ms a guest frame, "
-                                "from %.1f s after the first guest clock read\n", ms, from);
-            } else fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP wants <ms 5-1000>[,<from s>]\n");
+    uint64_t lag;
+    if (!s_cap_t0) s_cap_t0 = now;
+    lag = clock_step_cap_lag(s_cap_base, s_cap_frame0, s_cap_ns, s_cap_active, now);
+    if (mark) {
+        if (!s_cap_active && now - s_cap_t0 >= s_cap_from_ns) {
+            s_cap_active = 1;
+            fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: active from %.1f s\n", (double)(now - s_cap_t0) / 1e9);
         }
-        s_init = 1;
+        s_cap_base = lag; s_cap_frame0 = now;
     }
-    if (!s_on) return 0;
-    const uint64_t now = clock_host_ns();
+    return lag;
+}
+
+/* The switch, read once through ps3_env_once (no getenv from then on). */
+static void clock_cap_init(void)
+{
+    const char* e = ps3_env_once("PS3_CLOCK_STEP_CAP");
+    if (e && *e) {
+        char* p = NULL;
+        long ms = strtol(e, &p, 10);
+        double from = (p && *p == ',') ? atof(p + 1) : 0.0;
+        if (ms >= 5 && ms <= 1000 && from >= 0.0) {
+            s_cap_ns = (uint64_t)ms * 1000000ull; s_cap_from_ns = (uint64_t)(from * 1e9);
+            fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: guest clocks advance at most %ld ms a guest frame, "
+                            "from %.1f s after the first guest clock read\n", ms, from);
+            s_cap_on = 1;
+        } else fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP wants <ms 5-1000>[,<from s>]\n");
+    }
+    s_cap_init = 1;
+}
+
+/* The lag at host time 'now', in ns: 0 with the cap off (one branch), else
+ * the cap's state read under the lock. */
+static uint64_t clock_lag_at(uint64_t now)
+{
+    if (!s_cap_init) clock_cap_init();
+    if (!s_cap_on) return 0;
     uint64_t lag;
 #ifdef _WIN32
-    AcquireSRWLockExclusive(&s_lk);
+    AcquireSRWLockExclusive(&s_cap_lk);
 #else
-    pthread_mutex_lock(&s_lk);
+    pthread_mutex_lock(&s_cap_lk);
 #endif
-    if (!s_t0) s_t0 = now;
-    lag = clock_step_cap_lag(s_base, s_frame0, s_cap_ns, s_active, now);
-    if (mark) {
-        if (!s_active && now - s_t0 >= s_from_ns) {
-            s_active = 1;
-            fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: active from %.1f s\n", (double)(now - s_t0) / 1e9);
-        }
-        s_base = lag; s_frame0 = now;
-    }
+    lag = clock_cap_locked(now, 0);
 #ifdef _WIN32
-    ReleaseSRWLockExclusive(&s_lk);
+    ReleaseSRWLockExclusive(&s_cap_lk);
 #else
-    pthread_mutex_unlock(&s_lk);
+    pthread_mutex_unlock(&s_cap_lk);
 #endif
     return lag;
+}
+
+/* The guest clock in ns at host time 'now': one reading in, one value out.
+ * With the cap off this is the host time and nothing else. */
+static uint64_t clock_ns_identity(uint64_t ns) { return ns; }
+static uint64_t clock_ns_at(uint64_t now)
+{
+    return clock_step_cap_apply(now, clock_lag_at(now), clock_ns_identity);
+}
+
+/* The guest clock in ns, now (a guest clock read). */
+static uint64_t clock_ns(void)
+{
+    return clock_ns_at(clock_host_ns());
 }
 
 /* The guest asked for a flip: a frame boundary for PS3_CLOCK_STEP_CAP. */
 void ps3_clock_frame_mark(void)
 {
-    (void)clock_cap_lag(1);
+    if (!s_cap_init) clock_cap_init();
+    if (!s_cap_on) return;
+    const uint64_t now = clock_host_ns();
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_lock(&s_cap_lk);
+#endif
+    (void)clock_cap_locked(now, 1);
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_unlock(&s_cap_lk);
+#endif
 }
 
-/* How far the guest clocks are held back now, in ns (0 when the cap is off). */
-uint64_t ps3_clock_lag_ns(void)
+/* The ns -> guest unit conversions, for clock_step_cap_apply. */
+static uint64_t tb_from_ns(uint64_t ns)
 {
-    return clock_cap_lag(0);
+    return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
+           (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
 }
+
+static uint64_t us_from_ns(uint64_t ns) { return ns / 1000ull; }
 
 /* ---------------------------------------------------------------------------
  * PPU timebase (mftb/mftbu) -- THE guest clock.
@@ -157,30 +208,14 @@ uint64_t ps3_clock_lag_ns(void)
  * -----------------------------------------------------------------------*/
 uint64_t ppu_timebase_now(void)
 {
-    uint64_t tb;
-#ifdef _WIN32
-    /* Counted from HOST boot, as the PS3 timebase counts from console boot
-     * and as the POSIX path below does. A per-process anchor made every
-     * launch start at 0, so the upper word read 0 for the first ~54 s and
-     * clock-derived seeds repeated run to run. */
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t d = (uint64_t)now.QuadPart;
-    uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    tb = (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
-#else
-    const uint64_t ns = host_monotonic_ns();
-    tb = (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
-         (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
-#endif
-    {   const uint64_t lag = ps3_clock_lag_ns();      /* PS3_CLOCK_STEP_CAP */
-        if (lag) {
-            const uint64_t lt = (lag / 1000000000ull) * PS3_TIMEBASE_FREQ +
-                                (lag % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
-            tb = tb > lt ? tb - lt : 0;
-        } }
-    return tb;
+    /* ONE host reading feeds both the clock and the cap's lag (clock_ns
+     * above): two readings could return an old clock minus a newer lag. */
+    return tb_from_ns(clock_ns());
+}
+
+static uint64_t system_time_us_at(uint64_t now)
+{
+    return clock_step_cap_apply(now, clock_lag_at(now), us_from_ns);
 }
 
 /* Microseconds of guest system time (sys_time_get_system_time). On Windows
@@ -191,22 +226,8 @@ uint64_t ppu_timebase_now(void)
  * difference meaningless and every such limiter sleep its whole period). */
 uint64_t ps3_system_time_us(void)
 {
-    uint64_t us;
-#ifdef _WIN32
-    /* Time since host boot (#788), as on POSIX: anchoring at the first call
-     * gave every launch the same small values and so the same RNG seeds. */
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t d = (uint64_t)now.QuadPart;
-    uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    us = (d / q) * 1000000ull + (d % q) * 1000000ull / q;
-#else
-    us = host_monotonic_ns() / 1000ull;
-#endif
-    {   const uint64_t lag_us = ps3_clock_lag_ns() / 1000ull;   /* PS3_CLOCK_STEP_CAP */
-        if (lag_us) us = us > lag_us ? us - lag_us : 0; }
-    return us;
+    /* One host reading for the stamp and the lag, as in ppu_timebase_now. */
+    return system_time_us_at(clock_host_ns());
 }
 
 #ifndef _WIN32
@@ -534,24 +555,12 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     uint32_t sec_addr  = LV2_ARG_PTR(ctx, 0);
     uint32_t nsec_addr = LV2_ARG_PTR(ctx, 1);
 
-    uint64_t sec, nsec;
-
-#ifdef _WIN32
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-
-    /* Convert QPC to seconds + nanoseconds */
-    sec  = (uint64_t)(now.QuadPart / s_qpc_freq.QuadPart);
-    uint64_t remainder = (uint64_t)(now.QuadPart % s_qpc_freq.QuadPart);
-    nsec = (remainder * 1000000000ULL) / (uint64_t)s_qpc_freq.QuadPart;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    sec  = (uint64_t)ts.tv_sec;
-    nsec = (uint64_t)ts.tv_nsec;
-#endif
-    {   const uint64_t lag = ps3_clock_lag_ns();      /* PS3_CLOCK_STEP_CAP */
+    /* One host reading of the wall clock for both fields and for the cap's
+     * lag (PS3_CLOCK_STEP_CAP), as in ppu_timebase_now. */
+    const uint64_t host_ns = clock_host_ns();
+    uint64_t sec  = host_ns / 1000000000ull;
+    uint64_t nsec = host_ns % 1000000000ull;
+    {   const uint64_t lag = clock_lag_at(host_ns);
         if (lag) {
             uint64_t total = sec * 1000000000ULL + nsec;
             total = total > lag ? total - lag : 0;
