@@ -1,10 +1,25 @@
-# Online play (psnr)
+# Online play (re-psn)
 
-Titles that matchmake through sceNpMatching2 find each other through a
-[psnr](https://github.com/sp00nznet/psnr) server. psnr is a small stand-in for
-PSN's rooms and leaderboards. Once players are matched, the title's own
-traffic goes directly between them over `sys_net` P2P sockets; the server does
-not carry it.
+Titles that matchmake through sceNpMatching2 find each other through a psnr
+server, a small stand-in for PSN's rooms and leaderboards. psnr started as
+[sp00nznet/psnr](https://github.com/sp00nznet/psnr) and is developed further in
+its fork [re-psn](https://github.com/undecuple/re-psn), whose server speaks the
+same protocol. ps3recomp keeps the short name psnr for it: the C client in
+`libs/network/psnr/`, `np_psnr.c` and `PSNR_SERVER`.
+
+Once players are matched, the title's own traffic goes directly between them
+over `sys_net` P2P sockets. A server run with its relay on (`-relay`) can carry
+it instead, and `np_psnr.c` decides per peer:
+
+- Datagrams go through the server to a peer that nothing has come from directly
+  in the 3 seconds since the first punch to it.
+- Streams go through the server to a peer whose ROUTE push from the server says
+  so. re-psn sets that flag for a player whose probe came from another address
+  than the local one it reported, seen from another network, and for every
+  player when it runs with `-relay-force`.
+
+To connect another runtime or title to re-psn, see its
+[integration guide](https://github.com/undecuple/re-psn/blob/main/docs/integrating.md).
 
 Offline is still the default. Nothing below changes a title unless it is
 set.
@@ -34,7 +49,7 @@ the OS login name. Offline with no name, nothing changes ("PS3Player").
 ## Two players on one machine
 
 ```
-psnr                                    # server/ in the psnr repo; listens on :36100
+re-psn                                  # the server (server/ in the re-psn repo); listens on :36100
 PS3_NET_P2P_PORT=3658 ./build/simpsons <EBOOT.elf> --psnr 127.0.0.1 --username homer
 PS3_NET_P2P_PORT=3659 ./build/simpsons <EBOOT.elf> --psnr 127.0.0.1 --username bart
 ```
