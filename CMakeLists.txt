@@ -524,6 +524,11 @@ if(PS3RECOMP_BUILD_TESTS)
     add_executable(test_log_first tests/test_log_first.c)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
+    # PS3_CLOCK_STEP_CAP's arithmetic (runtime/syscalls/clock_step_cap.h): the
+    # step limit, the 2% creep, the 250 ms bound and the off path, driven with
+    # made-up host times.
+    add_executable(test_clock_step_cap tests/test_clock_step_cap.c)
+    add_test(NAME clock_step_cap COMMAND test_clock_step_cap)
 
     if(NOT WIN32)
         # The vector single-precision ops against the exact per-lane references.
