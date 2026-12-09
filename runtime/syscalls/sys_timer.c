@@ -67,13 +67,16 @@ int lv2_deadline_passed(int64_t deadline)
  * and 250 ms into the frame they run at the host rate again. clock_step_cap.h
  * has the rule; this is the state, the switch and the lock.
  *
- * Every guest clock goes through clock_ns when the cap is on, which takes ONE
- * host reading and derives both the clock and the lag from it: a thread
- * delayed between two readings, or a flip mark landing between them, could
- * otherwise return an old clock minus a newer lag and go backwards. (The one
+ * Every guest clock goes through clock_cap_read when the cap is on, which
+ * takes ONE host reading UNDER THE LOCK and derives both the clock and the
+ * lag from it: a thread delayed between a reading and the lock, or a flip
+ * mark landing between them, could otherwise return an old clock minus a
+ * newer lag and go backwards. The lock orders every reading against every
+ * flip mark, so inside clock_cap_locked frame0 <= now always holds. (The one
  * exception is sys_time_get_current_time: the guest gets the wall clock, and
  * the lag is measured on the monotonic clock -- two readings by necessity,
- * documented where it happens.)
+ * documented where it happens; the monotonic one is still taken under the
+ * lock.)
  *
  * With the variable unset each clock runs master's own code: one branch on
  * s_cap_on (a file-scope flag, set by the first read through ps3_env_once)
@@ -103,7 +106,8 @@ static uint64_t clock_host_ns(void)
 }
 
 /* The cap's state is read or changed at host time 'now' (one reading, the
- * caller's). mark != 0: a flip request, so the frame restarts here. */
+ * caller's, taken with s_cap_lk held). mark != 0: a flip request, so the
+ * frame restarts here. */
 static uint64_t clock_cap_locked(uint64_t now, int mark)
 {
     uint64_t lag;
@@ -146,53 +150,46 @@ static int clock_cap_enabled(void)
     return s_cap_on;
 }
 
-/* The lag at host time 'now', in ns: 0 with the cap off (one branch), else
- * the cap's state read under the lock. */
-static uint64_t clock_lag_at(uint64_t now)
+/* One guest clock read, cap on: the host reading is taken WITH THE LOCK
+ * HELD, so it is ordered against every flip mark, and the clock and the lag
+ * both come from it. A reading taken outside the lock could be older than
+ * the flip mark that then sets the lag: the thread would return an old clock
+ * minus a newer lag, i.e. go backwards. Inside the lock frame0 <= now always
+ * holds, and lag's slope is at most 0.98, so now - lag(now) never decreases.
+ *
+ * Also returns the lag through lag_out when it is not NULL (system time and
+ * current time need the lag itself, not the clock). */
+static uint64_t clock_cap_read(uint64_t* lag_out)
 {
     if (!s_cap_init) clock_cap_init();
-    if (!s_cap_on) return 0;
-    uint64_t lag;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_cap_lk);
 #else
     pthread_mutex_lock(&s_cap_lk);
 #endif
-    lag = clock_cap_locked(now, 0);
+    const uint64_t now = clock_host_ns();
+    const uint64_t lag = clock_cap_locked(now, 0);
 #ifdef _WIN32
     ReleaseSRWLockExclusive(&s_cap_lk);
 #else
     pthread_mutex_unlock(&s_cap_lk);
 #endif
-    return lag;
+    if (lag_out) *lag_out = lag;
+    return now;
 }
 
-/* The guest clock in ns at host time 'now': one reading in, one value out.
- * With the cap off this is the host time and nothing else. */
-static uint64_t clock_ns_identity(uint64_t ns) { return ns; }
-static uint64_t clock_ns_at(uint64_t now)
-{
-    return clock_step_cap_apply(now, clock_lag_at(now), clock_ns_identity);
-}
-
-/* The guest clock in ns, now (a guest clock read). */
-static uint64_t clock_ns(void)
-{
-    return clock_ns_at(clock_host_ns());
-}
-
-/* The guest asked for a flip: a frame boundary for PS3_CLOCK_STEP_CAP. */
+/* The guest asked for a flip: a frame boundary for PS3_CLOCK_STEP_CAP. The
+ * host reading is taken under the lock, as every cap-on reading is. */
 void ps3_clock_frame_mark(void)
 {
     if (!s_cap_init) clock_cap_init();
     if (!s_cap_on) return;
-    const uint64_t now = clock_host_ns();
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_cap_lk);
 #else
     pthread_mutex_lock(&s_cap_lk);
 #endif
-    (void)clock_cap_locked(now, 1);
+    (void)clock_cap_locked(clock_host_ns(), 1);
 #ifdef _WIN32
     ReleaseSRWLockExclusive(&s_cap_lk);
 #else
@@ -237,14 +234,12 @@ uint64_t ppu_timebase_now(void)
                (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
 #endif
     }
-    /* Cap on: ONE host reading feeds both the clock and the lag (clock_ns
-     * above): two readings could return an old clock minus a newer lag. */
-    return tb_from_ns(clock_ns());
-}
-
-static uint64_t system_time_us_at(uint64_t now)
-{
-    return clock_step_cap_apply(now, clock_lag_at(now), us_from_ns);
+    /* Cap on: ONE host reading, taken under the lock, feeds both the clock
+     * and the lag (clock_cap_read above): two readings could return an old
+     * clock minus a newer lag. */
+    uint64_t lag;
+    const uint64_t now = clock_cap_read(&lag);
+    return clock_step_cap_apply(now, lag, tb_from_ns);
 }
 
 /* Microseconds of guest system time (sys_time_get_system_time). On Windows
@@ -268,8 +263,10 @@ uint64_t ps3_system_time_us(void)
         return host_monotonic_ns() / 1000ull;
 #endif
     }
-    /* Cap on: one host reading for the stamp and the lag. */
-    return system_time_us_at(clock_host_ns());
+    /* Cap on: one host reading, under the lock, for the stamp and the lag. */
+    uint64_t lag;
+    const uint64_t now = clock_cap_read(&lag);
+    return clock_step_cap_apply(now, lag, us_from_ns);
 }
 
 #ifndef _WIN32
@@ -618,11 +615,12 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     /* PS3_CLOCK_STEP_CAP. This is the one guest clock with two readings by
      * necessity: the wall clock above (CLOCK_REALTIME, or QPC on Windows) is
      * what the guest gets, and the cap's lag is measured on the monotonic
-     * clock. The lag comes from ONE monotonic reading, taken here, and is
-     * subtracted from the wall-clock value read in this same call. With the
-     * cap off nothing extra is read and the value is master's. */
+     * clock. The lag comes from ONE monotonic reading, taken under the cap's
+     * lock here, and is subtracted from the wall-clock value read in this same
+     * call. With the cap off nothing extra is read and the value is master's. */
     if (clock_cap_enabled()) {
-        const uint64_t lag = clock_lag_at(clock_host_ns());
+        uint64_t lag;
+        (void)clock_cap_read(&lag);
         if (lag) {
             uint64_t total = sec * 1000000000ULL + nsec;
             total = total > lag ? total - lag : 0;

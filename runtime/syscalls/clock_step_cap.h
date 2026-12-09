@@ -23,9 +23,10 @@
  * The two functions below are the whole rule, plain functions of their
  * inputs, so that they can be tested without a running title
  * (tests/test_clock_step_cap.c); sys_timer.c only keeps the state, the lock
- * and the switch. Both take the caller's ONE host reading 'now': the clock
- * value and the lag it subtracts must come from the same reading, or a thread
- * delayed between two of them could see the clock go backwards.
+ * and the switch. Both take the caller's ONE host reading 'now' -- taken
+ * under that lock: the clock value and the lag it subtracts must come from
+ * the same reading, and the reading must be ordered against the flip marks,
+ * or a thread delayed between them could see the clock go backwards.
  */
 #ifndef PS3RECOMP_CLOCK_STEP_CAP_H
 #define PS3RECOMP_CLOCK_STEP_CAP_H

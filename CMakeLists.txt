@@ -526,8 +526,15 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME log_first COMMAND test_log_first)
     # PS3_CLOCK_STEP_CAP's arithmetic (runtime/syscalls/clock_step_cap.h): the
     # step limit, the 2% creep, the 250 ms bound and the off path, driven with
-    # made-up host times.
+    # made-up host times. And the cap-on path's lock discipline: the test also
+    # compiles sys_timer.c in with the host clock faked, so it needs the
+    # runtime's include dir.
     add_executable(test_clock_step_cap tests/test_clock_step_cap.c)
+    target_include_directories(test_clock_step_cap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        target_link_libraries(test_clock_step_cap PRIVATE Threads::Threads)
+    endif()
     add_test(NAME clock_step_cap COMMAND test_clock_step_cap)
 
     if(NOT WIN32)
