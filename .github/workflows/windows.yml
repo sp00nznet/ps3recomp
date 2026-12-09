@@ -175,6 +175,15 @@ jobs:
           .\test_np_identity.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # The relay and datagram size: a payload too large for psnr's relay
+      # fails the send with EMSGSIZE; nothing goes out.
+      - name: Run the relay datagram size test
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_np_relay_size.exe libs/network/tests/test_np_relay_size.c ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_np_relay_size.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
       - name: Run the NAT traversal test
