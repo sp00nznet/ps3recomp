@@ -55,16 +55,16 @@ static inline uint64_t clock_step_cap_lag(uint64_t base, uint64_t frame0, uint64
 }
 
 /* The guest clock at host time 'now': the host time less 'lag', converted to
- * the guest's unit by 'from_ns' (e.g. the timebase at 79.8 MHz). With no lag
- * it is exactly from_ns(now). */
+ * the guest's unit by 'from_ns' (e.g. the timebase at 79.8 MHz). The
+ * difference is converted once -- not each side separately, whose two
+ * roundings can make the guest value fall by a unit even as now - lag rises --
+ * so the value is monotonic whenever now - lag is. With no lag it is exactly
+ * from_ns(now). */
 static inline uint64_t clock_step_cap_apply(uint64_t now, uint64_t lag,
                                             uint64_t (*from_ns)(uint64_t))
 {
     if (!lag) return from_ns(now);
-    {
-        const uint64_t held = from_ns(lag), clock = from_ns(now);
-        return clock > held ? clock - held : 0;
-    }
+    return from_ns(now > lag ? now - lag : 0);
 }
 
 #endif /* PS3RECOMP_CLOCK_STEP_CAP_H */

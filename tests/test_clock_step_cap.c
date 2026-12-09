@@ -10,8 +10,9 @@
  *   - 250 ms into the frame the holding stops growing (a load, not a slow
  *     frame);
  *   - and with the switch off (active 0, base 0) it is 0: host time.
- * clock_step_cap_apply: the clock is the same host reading less that lag, so
- * one reading never yields a value below an earlier reading's.
+ * clock_step_cap_apply: the clock is the same host reading less that lag --
+ * the difference converted once, not each side separately -- so one reading
+ * never yields a value below an earlier reading's.
  *
  * The second half compiles sys_timer.c in with the host clock replaced by a
  * fake one (the seam: clock_gettime(CLOCK_MONOTONIC) on POSIX,
@@ -106,6 +107,19 @@ static void rule_test(void)
         for (uint64_t t = 0; t <= 2000 * MS; t += 3 * MS) {
             const uint64_t tb = clock_step_cap_apply(frame0 + t, lag_at(frame0, cap, frame0 + t), rule_tb_from_ns);
             CHECK(tb > prev_tb, "the guest clock must rise at +%llu ms", (unsigned long long)(t / MS));
+            prev_tb = tb;
+        } }
+
+    /* One ns at a time through the creep, on the timebase's own conversion:
+     * the value never falls. Converting now and lag separately rounds each
+     * down, so a step that crosses a timebase tick for now but not for lag
+     * lost a tick; converting the difference once cannot. */
+    {   uint64_t prev_tb = 0;
+        for (uint64_t t = cap; t <= 400 * MS; t += 1) {
+            const uint64_t tb = clock_step_cap_apply(frame0 + t, lag_at(frame0, cap, frame0 + t),
+                                                    rule_tb_from_ns);
+            CHECK(tb >= prev_tb, "the timebase value fell at +%llu ns: %llu < %llu",
+                  (unsigned long long)t, (unsigned long long)tb, (unsigned long long)prev_tb);
             prev_tb = tb;
         } }
 
@@ -345,6 +359,20 @@ static void cap_lock_test(void)
     /* And a read after the flip is not below either. */
     g_fake_now = g_inject_at;
     CHECK(ppu_timebase_now() >= v1, "the read after the flip is not below the previous one");
+
+    /* The same property through the cap-on path, one ns at a time through the
+     * creep on the timebase's unit: the guest clock never falls. */
+    {   const uint64_t F2 = g_fake_now + 100 * MS;
+        g_fake_now = F2;
+        ps3_clock_frame_mark();
+        uint64_t prev = 0;
+        for (uint64_t t = 58 * MS; t < 59 * MS; t += 1) {
+            g_fake_now = F2 + t;
+            const uint64_t tb = ppu_timebase_now();
+            CHECK(tb >= prev, "the cap-on timebase fell at +%llu ns: %llu < %llu",
+                  (unsigned long long)t, (unsigned long long)tb, (unsigned long long)prev);
+            prev = tb;
+        } }
 }
 
 int main(void)
