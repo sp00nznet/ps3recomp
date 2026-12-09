@@ -31,6 +31,7 @@ int  rsx_draw_engine_enabled(void) { return 0; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
 static uint64_t now_us;
 uint64_t ps3_system_time_us(void) { return now_us; }
+void ps3_clock_frame_mark(void) {}   /* sys_timer.c: flip = frame boundary */
 /* What the drain does when it reaches a flip queued in the command stream. */
 static void flip_executed(void) { s_fifo_flips_reached++; }
 int main(void)

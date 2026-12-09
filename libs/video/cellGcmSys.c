@@ -3520,6 +3520,9 @@ u32 cellGcm_display_buffer_count(void)
 
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
+    /* A frame boundary for PS3_CLOCK_STEP_CAP (runtime/syscalls/sys_timer.c);
+     * does nothing when that is off. */
+    { extern void ps3_clock_frame_mark(void); ps3_clock_frame_mark(); }
     /* GCM_FLIPCOUNT=1: every flip, with a timestamp. FLIP_DBG caps at 20 lines,
      * which answers "did it ever flip?" and not "is it still flipping, and how
      * fast?" -- the question that matters when a title stops appearing on

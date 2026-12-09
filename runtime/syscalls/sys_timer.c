@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE /* tm_gmtoff on glibc */
 #endif
 #include "sys_timer.h"
+#include "clock_step_cap.h"   /* PS3_CLOCK_STEP_CAP's arithmetic */
 #include "sys_ppu_thread.h"   /* ppu_thread_note_block */
 #include <time.h>
 #include "sys_event.h"
@@ -14,6 +15,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/ps3_env_once.h"   /* PS3_CLOCK_STEP_CAP, looked up once */
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
@@ -57,6 +59,154 @@ int lv2_deadline_passed(int64_t deadline)
 #endif
 
 /* ---------------------------------------------------------------------------
+ * PS3_CLOCK_STEP_CAP=<ms>[,<from s>] -- the guest clocks' advance per frame.
+ *
+ * Opt-in, default off. The guest-visible clocks (the timebase below,
+ * sys_time_get_system_time, sys_time_get_current_time) advance at most <ms>
+ * from one flip request to the next; past that they creep at 2% of host time
+ * and 250 ms into the frame they run at the host rate again. clock_step_cap.h
+ * has the rule; this is the state, the switch and the lock.
+ *
+ * Every guest clock goes through clock_cap_read when the cap is on, which
+ * takes ONE host reading UNDER THE LOCK and derives both the clock and the
+ * lag from it: a thread delayed between a reading and the lock, or a flip
+ * mark landing between them, could otherwise return an old clock minus a
+ * newer lag and go backwards. The lock orders every reading against every
+ * flip mark, so inside clock_cap_locked frame0 <= now always holds. (The one
+ * exception is sys_time_get_current_time: the guest gets the wall clock, and
+ * the lag is measured on the monotonic clock -- two readings by necessity,
+ * documented where it happens; the monotonic one is still taken under the
+ * lock.)
+ *
+ * With the variable unset each clock runs master's own code: one branch on
+ * s_cap_on (a file-scope flag, set by the first read through ps3_env_once)
+ * and then exactly the expression it had before -- the QPC-to-timebase and
+ * QPC-to-us split multiplies, not a route through ns. No lock, no second
+ * reading, no getenv.
+ * -----------------------------------------------------------------------*/
+static int      s_cap_on;      /* PS3_CLOCK_STEP_CAP is set and valid */
+static int      s_cap_init;
+static int      s_cap_active;
+static uint64_t s_cap_ns, s_cap_from_ns, s_cap_t0, s_cap_base, s_cap_frame0;
+#ifdef _WIN32
+static SRWLOCK s_cap_lk = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_cap_lk = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static uint64_t clock_host_ns(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER n; ensure_qpc_init(); QueryPerformanceCounter(&n);
+    const uint64_t q = (uint64_t)s_qpc_freq.QuadPart, v = (uint64_t)n.QuadPart;
+    return (v / q) * 1000000000ull + (v % q) * 1000000000ull / q;
+#else
+    return host_monotonic_ns();
+#endif
+}
+
+/* The cap's state is read or changed at host time 'now' (one reading, the
+ * caller's, taken with s_cap_lk held). mark != 0: a flip request, so the
+ * frame restarts here. */
+static uint64_t clock_cap_locked(uint64_t now, int mark)
+{
+    uint64_t lag;
+    if (!s_cap_t0) s_cap_t0 = now;
+    lag = clock_step_cap_lag(s_cap_base, s_cap_frame0, s_cap_ns, s_cap_active, now);
+    if (mark) {
+        if (!s_cap_active && now - s_cap_t0 >= s_cap_from_ns) {
+            s_cap_active = 1;
+            fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: active from %.1f s\n", (double)(now - s_cap_t0) / 1e9);
+        }
+        s_cap_base = lag; s_cap_frame0 = now;
+    }
+    return lag;
+}
+
+/* The switch, read once through ps3_env_once (no getenv from then on). */
+static void clock_cap_init(void)
+{
+    const char* e = ps3_env_once("PS3_CLOCK_STEP_CAP");
+    if (e && *e) {
+        char* p = NULL;
+        long ms = strtol(e, &p, 10);
+        double from = (p && *p == ',') ? atof(p + 1) : 0.0;
+        if (ms >= 5 && ms <= 1000 && from >= 0.0) {
+            s_cap_ns = (uint64_t)ms * 1000000ull; s_cap_from_ns = (uint64_t)(from * 1e9);
+            fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP: guest clocks advance at most %ld ms a guest frame, "
+                            "from %.1f s after the first guest clock read\n", ms, from);
+            s_cap_on = 1;
+        } else fprintf(stderr, "[clock] PS3_CLOCK_STEP_CAP wants <ms 5-1000>[,<from s>]\n");
+    }
+    s_cap_init = 1;
+}
+
+/* Is the cap on? One predictable branch on the file-scope flag once the
+ * switch has been read; the init check is a second one, in the first reads
+ * only (clock_cap_init runs once). */
+static int clock_cap_enabled(void)
+{
+    if (!s_cap_init) clock_cap_init();
+    return s_cap_on;
+}
+
+/* One guest clock read, cap on: the host reading is taken WITH THE LOCK
+ * HELD, so it is ordered against every flip mark, and the clock and the lag
+ * both come from it. A reading taken outside the lock could be older than
+ * the flip mark that then sets the lag: the thread would return an old clock
+ * minus a newer lag, i.e. go backwards. Inside the lock frame0 <= now always
+ * holds, and lag's slope is at most 0.98, so now - lag(now) never decreases.
+ *
+ * Also returns the lag through lag_out when it is not NULL (system time and
+ * current time need the lag itself, not the clock). */
+static uint64_t clock_cap_read(uint64_t* lag_out)
+{
+    if (!s_cap_init) clock_cap_init();
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_lock(&s_cap_lk);
+#endif
+    const uint64_t now = clock_host_ns();
+    const uint64_t lag = clock_cap_locked(now, 0);
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_unlock(&s_cap_lk);
+#endif
+    if (lag_out) *lag_out = lag;
+    return now;
+}
+
+/* The guest asked for a flip: a frame boundary for PS3_CLOCK_STEP_CAP. The
+ * host reading is taken under the lock, as every cap-on reading is. */
+void ps3_clock_frame_mark(void)
+{
+    if (!s_cap_init) clock_cap_init();
+    if (!s_cap_on) return;
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_lock(&s_cap_lk);
+#endif
+    (void)clock_cap_locked(clock_host_ns(), 1);
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&s_cap_lk);
+#else
+    pthread_mutex_unlock(&s_cap_lk);
+#endif
+}
+
+/* The ns -> guest unit conversions, for clock_step_cap_apply. */
+static uint64_t tb_from_ns(uint64_t ns)
+{
+    return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
+           (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
+}
+
+static uint64_t us_from_ns(uint64_t ns) { return ns / 1000ull; }
+
+/* ---------------------------------------------------------------------------
  * PPU timebase (mftb/mftbu) -- THE guest clock.
  *
  * One global monotonic counter scaled to the PS3 timebase (79.8 MHz),
@@ -69,22 +219,27 @@ int lv2_deadline_passed(int64_t deadline)
  * -----------------------------------------------------------------------*/
 uint64_t ppu_timebase_now(void)
 {
+    if (!clock_cap_enabled()) {
+        /* Master's code, unchanged, when the cap is off. */
 #ifdef _WIN32
-    /* Counted from HOST boot, as the PS3 timebase counts from console boot
-     * and as the POSIX path below does. A per-process anchor made every
-     * launch start at 0, so the upper word read 0 for the first ~54 s and
-     * clock-derived seeds repeated run to run. */
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t d = (uint64_t)now.QuadPart;
-    uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
+        ensure_qpc_init();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        uint64_t d = (uint64_t)now.QuadPart;
+        uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
+        return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
-    const uint64_t ns = host_monotonic_ns();
-    return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
-           (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
+        const uint64_t ns = host_monotonic_ns();
+        return (ns / 1000000000ull) * PS3_TIMEBASE_FREQ +
+               (ns % 1000000000ull) * PS3_TIMEBASE_FREQ / 1000000000ull;
 #endif
+    }
+    /* Cap on: ONE host reading, taken under the lock, feeds both the clock
+     * and the lag (clock_cap_read above): two readings could return an old
+     * clock minus a newer lag. */
+    uint64_t lag;
+    const uint64_t now = clock_cap_read(&lag);
+    return clock_step_cap_apply(now, lag, tb_from_ns);
 }
 
 /* Microseconds of guest system time (sys_time_get_system_time). On Windows
@@ -95,18 +250,23 @@ uint64_t ppu_timebase_now(void)
  * difference meaningless and every such limiter sleep its whole period). */
 uint64_t ps3_system_time_us(void)
 {
+    if (!clock_cap_enabled()) {
+        /* Master's code, unchanged, when the cap is off. */
 #ifdef _WIN32
-    /* Time since host boot (#788), as on POSIX: anchoring at the first call
-     * gave every launch the same small values and so the same RNG seeds. */
-    ensure_qpc_init();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    uint64_t d = (uint64_t)now.QuadPart;
-    uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    return (d / q) * 1000000ull + (d % q) * 1000000ull / q;
+        ensure_qpc_init();
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        uint64_t d = (uint64_t)now.QuadPart;
+        uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
+        return (d / q) * 1000000ull + (d % q) * 1000000ull / q;
 #else
-    return host_monotonic_ns() / 1000ull;
+        return host_monotonic_ns() / 1000ull;
 #endif
+    }
+    /* Cap on: one host reading, under the lock, for the stamp and the lag. */
+    uint64_t lag;
+    const uint64_t now = clock_cap_read(&lag);
+    return clock_step_cap_apply(now, lag, us_from_ns);
 }
 
 #ifndef _WIN32
@@ -451,6 +611,22 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     sec  = (uint64_t)ts.tv_sec;
     nsec = (uint64_t)ts.tv_nsec;
 #endif
+
+    /* PS3_CLOCK_STEP_CAP. This is the one guest clock with two readings by
+     * necessity: the wall clock above (CLOCK_REALTIME, or QPC on Windows) is
+     * what the guest gets, and the cap's lag is measured on the monotonic
+     * clock. The lag comes from ONE monotonic reading, taken under the cap's
+     * lock here, and is subtracted from the wall-clock value read in this same
+     * call. With the cap off nothing extra is read and the value is master's. */
+    if (clock_cap_enabled()) {
+        uint64_t lag;
+        (void)clock_cap_read(&lag);
+        if (lag) {
+            uint64_t total = sec * 1000000000ULL + nsec;
+            total = total > lag ? total - lag : 0;
+            sec = total / 1000000000ULL; nsec = total % 1000000000ULL;
+        }
+    }
 
     if (sec_addr != 0) {
         write_be64(sec_addr, sec);
