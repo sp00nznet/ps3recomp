@@ -91,7 +91,8 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port);
 /* The relay (psnr docs/api.md, "Relay"), when psnr runs with -relay.
  * - A peer that never answered our punches gets our datagrams through the
  *   relay: np_psnr_p2p_route sends them there and returns 1; 0 means send
- *   directly as usual.
+ *   directly as usual; -1 means the datagram is too large for the relay
+ *   (over 65490 bytes) and nothing was sent.
  * - psnr says (ROUTE) which peers take streams only through the relay:
  *   np_psnr_stream_connect opens one to such a peer and returns its socket,
  *   -2 when the peer takes direct connections, -1 when the relay failed.
