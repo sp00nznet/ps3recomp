@@ -623,6 +623,7 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (s_sockets[s].p2p) {
         int r = np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
                                   (const uint8_t*)&a.sin_addr, ntohs(a.sin_port));
+        if (r == -2) return host_fail();             /* the relayed send failed */
         if (r < 0) return fail(SYS_NET_EMSGSIZE);   /* too large for psnr's relay */
         if (r) return (int32_t)len;                 /* went through psnr's relay */
     }
