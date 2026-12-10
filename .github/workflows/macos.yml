@@ -225,6 +225,13 @@ jobs:
             -o /tmp/test_host_window_offscreen
           /tmp/test_host_window_offscreen
 
+      # The relay and datagram size: a payload too large for psnr's relay
+      # fails the send with EMSGSIZE; nothing goes out.
+      - name: Run the relay datagram size test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_np_relay_size libs/network/tests/test_np_relay_size.c
+          /tmp/test_np_relay_size
+
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
       - name: Run the NAT traversal test

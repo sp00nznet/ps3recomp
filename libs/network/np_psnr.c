@@ -3,6 +3,7 @@
  */
 #include "np_psnr.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -319,6 +320,8 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
     UNLOCK();
 }
 
+#define RELAY_DGRAM 65507   /* an IPv4 UDP datagram: the relay header and the payload */
+
 int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
 {
     uint8_t stack[1536], *pkt = stack, sip[4];
@@ -329,12 +332,21 @@ int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16
     if (p && p->relay_udp) to = p->user;
     UNLOCK();
     if (!to || !s_client || !s_p2p_send) return 0;
-    if (len + 17 > sizeof(stack) && !(pkt = (uint8_t*)malloc(len + 17))) return 0;
-    size_t n = psnr_relay_wrap(s_client, to, buf, len, pkt, len + 17);
-    psnr_server_addr(s_client, sip, &sport);
-    s_p2p_send(pkt, (uint32_t)n, sip, sport);
+    /* psnr_relay_wrap returns 0 when the wrapped datagram won't fit: the
+     * payload is too large for the relay, and nothing goes out. */
+    size_t cap = (size_t)len + 17 < RELAY_DGRAM ? (size_t)len + 17 : RELAY_DGRAM;
+    if (cap > sizeof(stack) && !(pkt = (uint8_t*)malloc(cap))) return 0;
+    size_t n = psnr_relay_wrap(s_client, to, buf, len, pkt, cap);
+    int sent = 0;
+    if (n) {
+        psnr_server_addr(s_client, sip, &sport);
+        sent = s_p2p_send(pkt, (uint32_t)n, sip, sport);
+    }
+    int err = errno;   /* the caller reads the send's error; keep it past free */
     if (pkt != stack) free(pkt);
-    return 1;
+    errno = err;
+    if (!n) return -1;
+    return sent < 0 ? -2 : 1;
 }
 
 int64_t np_psnr_stream_connect(const uint8_t ip[4], uint16_t port)

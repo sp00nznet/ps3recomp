@@ -620,9 +620,13 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (!to) return sys_net_bnet_send(s, buf, len, flags);   /* connected socket */
     if (read_sockaddr(EA(to), &a)) return fail(SYS_NET_EINVAL);
-    if (s_sockets[s].p2p && np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
-                                             (const uint8_t*)&a.sin_addr, ntohs(a.sin_port)))
-        return (int32_t)len;   /* went through psnr's relay */
+    if (s_sockets[s].p2p) {
+        int r = np_psnr_p2p_route(GUEST_PTR(EA(buf), const char*), len,
+                                  (const uint8_t*)&a.sin_addr, ntohs(a.sin_port));
+        if (r == -2) return host_fail();             /* the relayed send failed */
+        if (r < 0) return fail(SYS_NET_EMSGSIZE);   /* too large for psnr's relay */
+        if (r) return (int32_t)len;                 /* went through psnr's relay */
+    }
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, PS3_NET_HOST_SEND_FLAGS,
                    (struct sockaddr*)&a, sizeof(a));
