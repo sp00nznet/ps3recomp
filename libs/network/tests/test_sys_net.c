@@ -39,8 +39,19 @@ int  np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t ip[4], uint16_t* port)
     (void)ip; (void)port;
     return *len >= 4 && !memcmp(buf, "PSNR", 4);
 }
-static int s_route;   /* what np_psnr_p2p_route answers: 0 direct, 1 relayed, -1 too large */
-int     np_psnr_p2p_route(const void* b, uint32_t l, const uint8_t ip[4], uint16_t p) { (void)b; (void)l; (void)ip; (void)p; return s_route; }
+static int s_route;   /* what np_psnr_p2p_route answers: 0 direct, 1 relayed, -1 too large, -2 send failed */
+int     np_psnr_p2p_route(const void* b, uint32_t l, const uint8_t ip[4], uint16_t p)
+{
+    (void)b; (void)l; (void)ip; (void)p;
+    if (s_route == -2) {   /* the host's error for a full send buffer */
+#ifdef _WIN32
+        WSASetLastError(WSAEWOULDBLOCK);
+#else
+        errno = EAGAIN;
+#endif
+    }
+    return s_route;
+}
 int64_t np_psnr_stream_connect(const uint8_t ip[4], uint16_t p) { (void)ip; (void)p; return -2; }
 
 static struct { uint32_t nid; void (*fn)(ppu_context*); } s_reg[64];
@@ -224,6 +235,8 @@ int main(void)
     assert(call("sendto", p2p, BUF, 3, 0, ADDR_A, 16) == 3);   /* to itself */
     s_route = -1;   /* too large for psnr's relay: the send fails, nothing goes out */
     assert((uint32_t)call("sendto", p2p, BUF, 3, 0, ADDR_A, 16) == 0x80010228u && errno_cell() == SYS_NET_EMSGSIZE);
+    s_route = -2;   /* the relayed send failed: the title gets the host's error */
+    assert((uint32_t)call("sendto", p2p, BUF, 3, 0, ADDR_A, 16) == 0x80010223u && errno_cell() == SYS_NET_EWOULDBLOCK);
     s_route = 0;
     assert(C3("socketpoll", POLLFD, 0, 0) == 0);
     vm_write32(POLLFD, (uint32_t)p2p);

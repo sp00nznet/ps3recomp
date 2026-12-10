@@ -1,8 +1,9 @@
 /*
  * test_np_relay_size - np_psnr's relay and datagram size: a payload whose
  * wrapped datagram fits in an IPv4 UDP datagram (65507 bytes) goes to the
- * server, and a larger one fails the send with nothing sent. The socket is a
- * fake sender that records what goes out.
+ * server, and a larger one fails the send with nothing sent. A relayed
+ * datagram the host would not send fails the send with the host's error. The
+ * socket is a fake sender that records what goes out.
  *
  *   clang-cl /I include /Fe:test_np_relay_size.exe libs/network/tests/test_np_relay_size.c ws2_32.lib
  *   cc -std=gnu17 -I include -o test_np_relay_size libs/network/tests/test_np_relay_size.c
@@ -16,10 +17,15 @@ const char* np_fake_username(void) { return "PS3Player"; }
 
 static uint32_t s_sent_len;
 static int s_nsent;
+static int s_refuse;   /* the host refuses the send: -1 with errno EAGAIN */
 
 static int fake_send(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
 {
     (void)buf; (void)ip; (void)port;
+    if (s_refuse) {
+        errno = EAGAIN;
+        return -1;
+    }
     s_sent_len = len;
     s_nsent++;
     return (int)len;
@@ -56,6 +62,19 @@ int main(void)
      * and nothing goes out. */
     assert(np_psnr_p2p_route(s_payload, 65491, sym, 50000) < 0);
     assert(np_psnr_p2p_route(s_payload, 65507, sym, 50000) < 0);
+    assert(s_nsent == 2);
+
+    /* The host refuses the relayed datagram (a full send buffer on a
+     * nonblocking socket): the send fails with -2 and the host's error kept,
+     * from the stack buffer and from the heap one alike. */
+    s_refuse = 1;
+    errno = 0;
+    assert(np_psnr_p2p_route(s_payload, 5, sym, 50000) == -2 && errno == EAGAIN);
+    errno = 0;
+    assert(np_psnr_p2p_route(s_payload, 65490, sym, 50000) == -2 && errno == EAGAIN);
+    /* Too large is still too large: nothing is tried. */
+    assert(np_psnr_p2p_route(s_payload, 65491, sym, 50000) == -1);
+    s_refuse = 0;
     assert(s_nsent == 2);
 
     /* A peer reached directly is not the relay's business, at any size. */

@@ -3,6 +3,7 @@
  */
 #include "np_psnr.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -336,12 +337,16 @@ int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16
     size_t cap = (size_t)len + 17 < RELAY_DGRAM ? (size_t)len + 17 : RELAY_DGRAM;
     if (cap > sizeof(stack) && !(pkt = (uint8_t*)malloc(cap))) return 0;
     size_t n = psnr_relay_wrap(s_client, to, buf, len, pkt, cap);
+    int sent = 0;
     if (n) {
         psnr_server_addr(s_client, sip, &sport);
-        s_p2p_send(pkt, (uint32_t)n, sip, sport);
+        sent = s_p2p_send(pkt, (uint32_t)n, sip, sport);
     }
+    int err = errno;   /* the caller reads the send's error; keep it past free */
     if (pkt != stack) free(pkt);
-    return n ? 1 : -1;
+    errno = err;
+    if (!n) return -1;
+    return sent < 0 ? -2 : 1;
 }
 
 int64_t np_psnr_stream_connect(const uint8_t ip[4], uint16_t port)
