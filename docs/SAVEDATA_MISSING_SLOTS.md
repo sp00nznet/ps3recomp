@@ -8,7 +8,9 @@ copies of slot 1 in empty slots.
 Ports relying on the previous AutoLoad2 override can set
 `PS3_SAVEDATA_AUTOLOAD_NODATA_OK=1` before the call (Windows batch:
 `set PS3_SAVEDATA_AUTOLOAD_NODATA_OK=1`). Only the exact value `1` enables it.
-Other errors and callback behavior are unchanged. This is a process-wide
+The option applies only when funcStat saw isNewData. A missing file in an
+existing save still propagates NODATA. The registered nine-argument UserAutoLoad
+handler shares this rule. Other errors and callbacks are unchanged. This is a process-wide
 AutoLoad2 compatibility option, not a save format change.
 
 ## Legacy AutoLoad compatibility

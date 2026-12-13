@@ -8,6 +8,7 @@ with tempfile.TemporaryDirectory(prefix='savedata-missing-') as tmp:
     binary = directory/('test.exe' if os.name == 'nt' else 'test')
     env = environ()
     env.pop('PS3_GAMEDATA_ROOT', None)
+    env.pop('PS3_SAVEDATA_ARG9_OFF', None)
     source = root/'libs/system/tests/test_savedata_autoload_missing.c'
     if os.name == 'nt':
         command = [os.environ.get('CC', 'clang-cl'), '/nologo', '/W0', '/UNDEBUG',

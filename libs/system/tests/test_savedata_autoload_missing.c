@@ -14,6 +14,7 @@ void spu_lockline_unlock(void) {}
 void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*))
 { (void)nid; (void)name; (void)fn; }
 ps3_guest_caller_fn g_ps3_guest_caller;
+static int file_error;
 static int loading, step, stat_calls, file_calls, force_error;
 static const char payload[] = "independent save preview";
 static void callback(u32 opd, u64 cb, u64 get, u64 set,
@@ -33,6 +34,7 @@ static void callback(u32 opd, u64 cb, u64 get, u64 set,
         }
     } else {
         assert(opd == 0x900); ++file_calls;
+        if (file_error) { vm_write32(cb, (u32)file_error); return; }
         if (step++) { assert(vm_read32(get) == sizeof(payload)); vm_write32(cb, 1); return; }
         vm_write32(set, loading ? 0 : 1);
         vm_write32(set + 8, CELL_SAVEDATA_FILETYPE_NORMALFILE);
@@ -62,6 +64,21 @@ static s32 legacy_load(const char* name)
     loading = 1; step = 0;
     return cellSaveDataAutoLoad(0, name, 0, (void*)0x200,
                                (void*)0x800, (void*)0x900, 0, (void*)7);
+}
+/* The registered nine-argument bridge delegates to AutoLoad2. */
+static s32 user_load(const char* name)
+{
+    ppu_context ctx = {0};
+    loading = 1; step = 0;
+    strcpy((char*)vm_base + 0x600, name);
+    ctx.gpr[1] = 0x2000;
+    ctx.gpr[5] = 0x600;
+    ctx.gpr[7] = 0x200;
+    ctx.gpr[8] = 0x800;
+    ctx.gpr[9] = 0x900;
+    vm_write64(0x2000 + SAVEDATA_ARG9_SP_OFF, 7);
+    hle_cellSaveDataUserAutoLoad(&ctx);
+    return (s32)ctx.gpr[3];
 }
 int main(int argc, char** argv)
 {
@@ -103,6 +120,19 @@ int main(int argc, char** argv)
     assert(file_calls == before && !memcmp(vm_base + 0x500, payload, sizeof(payload)));
     /* Calling the legacy entry must not re-enable the override for AutoLoad2. */
     assert(load("MISSING") == CELL_SAVEDATA_ERROR_NODATA);
+    for (int enabled = 0; enabled < 2; ++enabled) {
+        compat(enabled ? "1" : "0");
+        assert(user_load("MISSING") == (enabled ? CELL_OK : CELL_SAVEDATA_ERROR_NODATA));
+        assert(user_load("PRESENT") == CELL_OK);
+        file_error = CELL_SAVEDATA_CBRESULT_ERR_NODATA;
+        assert(load("PRESENT") == CELL_SAVEDATA_ERROR_NODATA);
+        assert(user_load("PRESENT") == CELL_SAVEDATA_ERROR_NODATA);
+        file_error = CELL_SAVEDATA_CBRESULT_ERR_BROKEN;
+        assert(load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
+        assert(user_load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
+        file_error = 0;
+        assert(!ps3_savedata_busy());
+    }
     free(vm_base);
     puts("PASS AutoLoad2 missing slots, unchanged legacy AutoLoad, exact opt-in, callbacks and real save/load round trip");
     return 0;

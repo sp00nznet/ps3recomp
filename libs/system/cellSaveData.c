@@ -864,25 +864,34 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
                                 CellSaveDataStatCallback funcStat,
                                 CellSaveDataFileCallback funcFile,
-                                void* userdata);
+                                void* userdata, int* was_new);
 
-static s32 savedata_execute(const char* dirName, int is_save,
+static s32 savedata_execute_ex(const char* dirName, int is_save,
                              CellSaveDataSetBuf* setBuf,
                              CellSaveDataStatCallback funcStat,
                              CellSaveDataFileCallback funcFile,
-                             void* userdata)
+                             void* userdata, int* was_new)
 {
     __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
-    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
+    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata, was_new);
     __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
     return r;
+}
+
+static s32 savedata_execute(const char* dirName, int is_save,
+                            CellSaveDataSetBuf* setBuf,
+                            CellSaveDataStatCallback funcStat,
+                            CellSaveDataFileCallback funcFile,
+                            void* userdata)
+{
+    return savedata_execute_ex(dirName, is_save, setBuf, funcStat, funcFile, userdata, NULL);
 }
 
 static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
                                 CellSaveDataStatCallback funcStat,
                                 CellSaveDataFileCallback funcFile,
-                                void* userdata)
+                                void* userdata, int* was_new)
 {
     if (!dirName || !funcStat)
         return CELL_SAVEDATA_ERROR_PARAM;
@@ -891,6 +900,7 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     build_save_path(save_path, sizeof(save_path), dirName);
 
     int is_new = !dir_has_save(save_path);
+    if (was_new) *was_new = is_new;
 
     printf("[cellSaveData] %s dir='%s' (new=%d)\n",
            is_save ? "SAVE" : "LOAD", dirName, is_new);
@@ -1326,24 +1336,14 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
      * into guest BE memory and dispatch through g_ps3_guest_caller.
      * Even on first-run-no-data, the game observes funcStat fire with
      * isNewData=1 so its title state machine can advance. */
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
-    /* Full sequence: funcStat, then the funcFile loop that reads the files.
-     * Stopping after funcStat (OK_NEXT) left a title with a save on disk
-     * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
-     *
-     * The legacy AutoLoad entry below keeps flOw's first-boot workaround.
-     * Do not apply that override globally to AutoLoad2: reporting success for
-     * a missing slot makes Eternal Sonata reuse the previous slot's preview
-     * buffer, displaying phantom saves. Ports relying on the old AutoLoad2
-     * result can explicitly opt in without affecting the legacy entry. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    const char* nodata_ok = getenv("PS3_SAVEDATA_AUTOLOAD_NODATA_OK");
-    if (r == CELL_SAVEDATA_ERROR_NODATA && nodata_ok && !strcmp(nodata_ok, "1"))
-        return CELL_OK;
+    /* Use the same slot state passed to funcStat. A file callback may
+     * report missing data for an existing slot. That is not a first boot. */
+    int was_new = 0;
+    s32 r = savedata_execute_ex(dirName, 0, setBuf, funcStat, funcFile, userdata, &was_new);
+    if (was_new && r == CELL_SAVEDATA_ERROR_NODATA) {
+        const char* compat = getenv("PS3_SAVEDATA_AUTOLOAD_NODATA_OK");
+        if (compat && !strcmp(compat, "1")) return CELL_OK;
+    }
     return r;
 }
 
