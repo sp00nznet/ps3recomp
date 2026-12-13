@@ -2349,7 +2349,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     /* Hash the CODE, not the constants: with fp_k[] hoisted into the per-draw
      * constant buffer the compiled shader is invariant under constant changes,
      * so hashing them made the pipeline key move every draw. */
-    const u32 usz = d3d12_fp_program_size(vm_base + off);
+    const u32 usz = d3d12_fp_size_bounded(vm_base + off,
+        (u32)((0x100000000ull - off < RSX_D3D12_FP_MAX_BYTES) ?
+            0x100000000ull - off : RSX_D3D12_FP_MAX_BYTES));
     if (!usz) return NULL;
     u32 uhash;
     {
@@ -3543,7 +3545,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
                                              dr->fp_addr & ~0x3u);
             if (vm_base && foff != 0xFFFFFFFFu) {
-                const u32 size = d3d12_fp_program_size(vm_base + foff);
+                const u32 size = d3d12_fp_size_bounded(vm_base + foff,
+                    (u32)((0x100000000ull - foff < RSX_D3D12_FP_MAX_BYTES) ?
+                        0x100000000ull - foff : RSX_D3D12_FP_MAX_BYTES));
                 if (size) rsx_fp_extract_consts(vm_base + foff, size, &ts[20], 64);
             }
             /* FPK_DBG=1: the fragment constants as the shader will see them.

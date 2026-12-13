@@ -47,6 +47,21 @@ int main(void)
     assert(guarded && VirtualAlloc(guarded, 8192, MEM_COMMIT, PAGE_READWRITE));
     memcpy(guarded,code,size);
     assert(d3d12_fp_program_size(guarded)==size);
+    assert(!d3d12_fp_size_bounded(guarded,size-1));
+    u32 resume = 1;
+    assert(!rsx_fp_program_prefix(guarded,4096,&resume) && resume==4096);
+    ins(guarded+4080,(1u<<24)|1,2|swz|always,0,0);
+    assert(!rsx_fp_program_prefix(guarded,4096,&resume) && resume==4080);
+    assert(d3d12_fp_program_size(guarded)==4112);
+    DWORD old;
+    assert(VirtualProtect(guarded+4096,4096,PAGE_READONLY,&old));
+    assert(!d3d12_fp_program_size(guarded));
+    assert(VirtualProtect(guarded+4096,4096,PAGE_READWRITE|PAGE_GUARD,&old));
+    assert(!d3d12_fp_program_size(guarded));
+    MEMORY_BASIC_INFORMATION region;
+    assert(VirtualQuery(guarded+4096,&region,sizeof region));
+    assert(region.Protect & PAGE_GUARD);
+    assert(VirtualProtect(guarded+4096,4096,PAGE_READWRITE,&old));
     memset(guarded,0,8192);
     assert(d3d12_fp_program_size(guarded)==0);
     ins(guarded,(1u<<24)|(15u<<9)|1,swz|always,0,0);
@@ -57,6 +72,19 @@ int main(void)
     if(FAILED(hr)&&errors)fprintf(stderr,"%s\n",(char*)errors->lpVtbl->GetBufferPointer(errors));
     assert(SUCCEEDED(hr)&&blob);blob->lpVtbl->Release(blob);if(errors)errors->lpVtbl->Release(errors);
 #endif
+    memset(code, 0, sizeof code);
+    for (u32 last = 0; last < sizeof code; last += 16) {
+        word(code + last, 1);
+        u32 at = 0;
+        u32 part = rsx_fp_program_prefix(code,4096,&at);
+        if (!part) {
+            u32 end = rsx_fp_program_size(code+at,(u32)sizeof(code)-at);
+            assert(end);
+            part = at+end;
+        }
+        assert(part == last+16 && part == rsx_fp_program_size(code,sizeof code));
+        word(code + last, 0);
+    }
     puts("PASS long FP END bounds, tail sampling/constants/hash (Windows also checks guarded memory and real HLSL)");
     return 0;
 }

@@ -113,8 +113,9 @@ u32 rsx_fp_read_word(const u8* p)
     return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
 }
 
-u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
+u32 rsx_fp_program_prefix(const u8* ucode, u32 max_bytes, u32* resume)
 {
+    if (resume) *resume = 0;
     if (!ucode) return 0;
     u32 off = 0;
     while (off + 16 <= max_bytes) {
@@ -127,12 +128,22 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
         if (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
             ((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
             ((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) {
-            if (off + 16 > max_bytes) return 0;
+            if (off + 16 > max_bytes) {
+                /* Revisit the instruction, never its literal as an opcode. */
+                if (resume) *resume = off - 16;
+                return 0;
+            }
             off += 16;
         }
         if (w0 & FP_END) return off;
     }
+    if (resume) *resume = off;
     return 0;
+}
+
+u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
+{
+    return rsx_fp_program_prefix(ucode, max_bytes, NULL);
 }
 
 static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)

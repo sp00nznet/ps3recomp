@@ -259,6 +259,8 @@ const char* rsx_fp_opcode_name(u32 opcode);
  * walk logic so callers (e.g. a shader cache hashing the bytecode) agree with
  * the decompiler on where a program ends. */
 u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes);
+/* On a short read, resume points to the first incomplete instruction. */
+u32 rsx_fp_program_prefix(const u8* ucode, u32 max_bytes, u32* resume);
 
 #ifdef __cplusplus
 }
