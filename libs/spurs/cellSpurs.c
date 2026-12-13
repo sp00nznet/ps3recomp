@@ -919,6 +919,19 @@ static int port_binding(u32 owner, u32 port)
     return -1;
 }
 
+/* Keep delivery and detach owner-checked even with a global namespace. */
+static int spurs_port_in_use(u32 owner, u32 port)
+{
+#if defined(PS3RECOMP_SPURS_OWNER_PORTS) && PS3RECOMP_SPURS_OWNER_PORTS
+    return port_binding(owner, port) >= 0;
+#else
+    (void)owner;
+    for (size_t i = 0; i < s_spurs_event_queue_n; ++i)
+        if (s_spurs_ports[i].port == port) return 1;
+    return 0;
+#endif
+}
+
 /* Release only queues that have no surviving owner. A shared queue still has
  * a producer after one of its SPURS instances has stopped. */
 static void spurs_cancel_attached_queues(u32 owner)
@@ -983,10 +996,10 @@ s32 cellSpursAttachLv2EventQueue(CellSpurs* spurs, u32 queue, u8* port, s32 isDy
     if (isDynamic) {
         for (u32 i = 0; i < 64; ++i) {
             p = (16 + i) % 64;
-            if (port_binding(owner, p) < 0) break;
+            if (!spurs_port_in_use(owner, p)) break;
         }
     }
-    if (port_binding(owner, p) >= 0) {
+    if (spurs_port_in_use(owner, p)) {
         ReleaseSRWLockExclusive(&s_spurs_queue_lock);
         return CELL_SPURS_CORE_ERROR_BUSY;
     }
@@ -1117,7 +1130,11 @@ static int task2_range_valid(u64 ea, u32 bytes)
  * +0x00 revision u32, +0x04 name char*, +0x08 args u64, +0x10 priority u8[8],
  * +0x18 maxContention u32, +0x1C enableClearLs s32, +0x20 taskNameBuffer. */
 enum {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     TS2ATTR_SIZE        = 0x200,
+#else
+    TS2ATTR_SIZE        = 0x80,
+#endif
     TS2ATTR_REVISION    = 0x00,
     TS2ATTR_ARGS        = 0x08,
     TS2ATTR_PRIORITY    = 0x10,
@@ -1141,6 +1158,7 @@ s32 _cellSpursTasksetAttribute2Initialize(u64 attr_ea, u32 revision)
  * a null attr means the defaults above. */
 s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 attr_ea)
 {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     u64 owner = (uintptr_t)spurs, ea = (uintptr_t)taskset;
     if (!owner || !ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if ((owner | ea) & 127u) return CELL_SPURS_TASK_ERROR_ALIGN;
@@ -1183,6 +1201,33 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
     }
     free(saved); spu_taskset2_unlock();
     return rc ? CELL_SPURS_TASK_ERROR_AGAIN : CELL_OK;
+#else
+    u64 args = 0;
+    u32 maxContention = 8;
+    if (attr_ea) {
+        if (!spurs_guest_range_valid((u32)attr_ea, TS2ATTR_SIZE)) return (s32)0x8041090Du;
+        args = vm_read64((u32)attr_ea + TS2ATTR_ARGS);
+        maxContention = vm_read32((u32)attr_ea + TS2ATTR_MAX_CONT);
+        if (vm_read32((u32)attr_ea + TS2ATTR_NAME_BUF) & 0xFu) return CELL_SPURS_TASK_ERROR_ALIGN;
+    }
+    if (((u32)(uintptr_t)taskset) & 0x7Fu) return CELL_SPURS_TASK_ERROR_ALIGN;
+    s32 rc = spurs_create_taskset(spurs, taskset, args, NULL, maxContention, SPURS_TASKSET2_SIZE);
+    if (rc == CELL_OK) {
+        u32 ts_ea = (u32)(uintptr_t)taskset;
+        /* Only a Taskset2 has the task exit-code array (+0x1980) that the SPU
+         * side of cellSpursJoinTask2 reads; the runtime fills it on task exit
+         * for the tasksets registered here. */
+        spu_taskset2_register(ts_ea, NULL);
+        /* A Taskset2 also carries two lv2 event flags (ids at +0x1898 and
+         * +0x189C), and the SPU task library refuses to create a task in a
+         * taskset whose flags are 0 (CELL_SPURS_TASK_ERROR_PERM). God of War:
+         * Ascension's tasks start their next phase that way, from the SPU. */
+        extern int64_t sys_event_flag_create_host(uint32_t id_out, uint64_t init_pattern);
+        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID1, 0);
+        sys_event_flag_create_host(ts_ea + CSTS_EVENT_FLAG_ID2, 0);
+    }
+    return rc;
+#endif
 }
 
 s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
@@ -1321,12 +1366,16 @@ s32 cellSpursCreateTask2WithBinInfo(u64 taskset_ea, u64 taskId_ea, u64 binInfo_e
                                     u64 argument_ea, u64 context_ea, u64 name_ea,
                                     u64 reserved)
 {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     if (!binInfo_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if (reserved) return CELL_SPURS_TASK_ERROR_INVAL;
     if (!task2_range_valid(binInfo_ea,32)) return CELL_SPURS_TASK_ERROR_FAULT;
     if (vm_read32((u32)binInfo_ea+12)) return CELL_SPURS_TASK_ERROR_INVAL;
     return task2_create(taskset_ea,taskId_ea,vm_read64((u32)binInfo_ea),argument_ea,
                         context_ea,vm_read32((u32)binInfo_ea+8),binInfo_ea+16,name_ea);
+#else
+    return CELL_SPURS_TASK_ERROR_NOSYS;
+#endif
 }
 
 /* Scoped notification waiter. Lock order is Task2 lifetime -> guest lock-line
@@ -1361,6 +1410,7 @@ static void task2_written(void* opaque)
 
 s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
 {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     if (!taskset_ea || !exitCode_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if (taskset_ea & 127u) return CELL_SPURS_TASK_ERROR_ALIGN;
     if (taskId >= 128) return CELL_SPURS_TASK_ERROR_INVAL;
@@ -1442,10 +1492,14 @@ s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
     pthread_cond_destroy(&wait.cv); pthread_mutex_destroy(&wait.lock);
 #endif
     return rc;
+#else
+    return CELL_SPURS_TASK_ERROR_NOSYS;
+#endif
 }
 
 s32 cellSpursDestroyTaskset2(u64 taskset_ea)
 {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     if (!taskset_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     if (taskset_ea&127u) return CELL_SPURS_TASK_ERROR_ALIGN;
     if (!task2_range_valid(taskset_ea,TS2_STRUCT_END)) return CELL_SPURS_TASK_ERROR_FAULT;
@@ -1477,6 +1531,9 @@ s32 cellSpursDestroyTaskset2(u64 taskset_ea)
         vm_write32(ea+CSTS_WID,32);
     }
     spu_taskset2_unlock(); return rc;
+#else
+    return CELL_SPURS_TASK_ERROR_NOSYS;
+#endif
 }
 
 /* =========================================================================
@@ -1840,6 +1897,7 @@ s32 _cellSpursTaskAttribute2Initialize(u64 attr_ea, u32 revision)
 s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
                          u64 argument_ea, u64 attr_ea)
 {
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
     if (!taskset || !id_ea || !elf_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     u64 context_ea=0, name_ea=0, pattern_ea=0;
     u32 size_context=0;
@@ -1853,6 +1911,21 @@ s32 cellSpursCreateTask2(CellSpursTaskset* taskset, u64 id_ea, u64 elf_ea,
     }
     return task2_create((uintptr_t)taskset,id_ea,elf_ea,argument_ea,
                         context_ea,size_context,pattern_ea,name_ea);
+#else
+    if (!taskset || !id_ea || !elf_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    u32 context_ea = 0, size_context = 0, ls_pattern_ea = 0;
+    if (attr_ea) {
+        if (!spurs_guest_range_valid((u32)attr_ea, 0x24)) return (s32)0x8041090Du;
+        size_context  = vm_read32((u32)attr_ea + TASK2ATTR_SIZE_CTX);
+        context_ea    = (u32)vm_read64((u32)attr_ea + TASK2ATTR_EA_CTX);
+        ls_pattern_ea = (u32)attr_ea + TASK2ATTR_LS_PAT;
+    }
+    s32 rc = cellSpursCreateTask(taskset, (CellSpursTaskId*)(uintptr_t)(u32)id_ea,
+                                 (void*)(uintptr_t)(u32)elf_ea,
+                                 (void*)(uintptr_t)context_ea, size_context,
+                                 ls_pattern_ea, (u32)argument_ea);
+    return rc;
+#endif
 }
 
 /* The SDK's versioned taskset-attribute initializer. Only argTaskset and the

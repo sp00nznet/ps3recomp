@@ -16,6 +16,15 @@ int main(void) {
  u8* port=(u8*)(uintptr_t)0x100;
  vm_base[0x100]=1;
  assert(cellSpursAttachLv2EventQueue(a,11,port,0)==CELL_OK);
+#if !defined(PS3RECOMP_SPURS_OWNER_PORTS) || !PS3RECOMP_SPURS_OWNER_PORTS
+ assert(cellSpursAttachLv2EventQueue(b,22,port,0)==CELL_SPURS_CORE_ERROR_BUSY);
+ assert(cellSpursAttachLv2EventQueue(b,22,port,1)==CELL_OK && vm_base[0x100]==16);
+ assert(port_binding(0x4000,1)<0 && port_binding(0x2000,1)>=0);
+ spurs_cancel_attached_queues(0);
+ free(s_spurs_ports);
+ free(vm_base);
+ return 0;
+#endif
  assert(cellSpursAttachLv2EventQueue(b,22,port,0)==CELL_OK);
  assert(s_spurs_event_queue_n==2);
  assert(cellSpursAttachLv2EventQueue(a,33,port,0)==CELL_SPURS_CORE_ERROR_BUSY);

@@ -10,6 +10,7 @@ if os.name == 'nt':
     print('SKIP: standalone fixture requires POSIX C toolchain')
     raise SystemExit(0)
 FIXTURE = r'''
+#define PS3RECOMP_SPURS_TASK2 1
 #include "libs/spurs/cellSpurs.c"
 #include <assert.h>
 uint8_t* vm_base;
