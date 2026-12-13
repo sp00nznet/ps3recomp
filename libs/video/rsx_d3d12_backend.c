@@ -204,7 +204,8 @@ typedef struct {
     ID3D12Resource* up;
     u32 off, w, h, fmt; /* current contents (resource reused when dims match) */
     u32 pitch;
-    u32 csum;           /* sparse checksum of the source bytes last uploaded */
+    u64 csum;           /* level-zero source fingerprint for 2D uploads */
+    u32 requested_mips; /* affects the stride between cube faces */
     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
@@ -2837,20 +2838,89 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
  * NV40 layout (matches RPCS3 convert_linear_swizzle). POT dims only, which is
  * what the hardware requires for swizzled textures. */
 
-/* Sparse FNV-1a over a texture's source bytes -- enough to notice an animated
- * surface changing, cheap enough to run on every bind. Kept a function rather
- * than a statement-expression macro so the file still compiles under MSVC;
- * ps3recomp builds with clang-cl, but titles like Tokyo Jungle drive the build
- * through the Visual Studio generator. */
-static u32 tex_csum(const u8* base, u32 nbytes)
+#ifdef PS3RECOMP_D3D12_XXH3
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#if XXH_VERSION_NUMBER < 800
+#error "Texture checks require the stable XXH3 API (xxHash 0.8.0+)"
+#endif
+#ifdef PS3RECOMP_XXH3_AVX512
+#include <intrin.h>
+extern u64 rsx_texture_hash_avx512(const void* src, size_t n);
+
+static int vp_can_hash_avx512(void)
 {
-    u32 h = 2166136261u;
-    u32 step = nbytes > 4096u ? nbytes / 1024u : 4u;
-    for (u32 i = 0; i + 3 < nbytes; i += step) {
-        u32 w32; memcpy(&w32, base + i, sizeof w32);
-        h ^= w32; h *= 16777619u;
+    int regs[4];
+    __cpuidex(regs, 0, 0);
+    if (regs[0] < 7) return 0;
+    __cpuidex(regs, 1, 0);
+    /* AVX and OSXSAVE, then XMM, YMM, opmask and both ZMM states. */
+    if ((regs[2] & 0x18000000) != 0x18000000 || (_xgetbv(0) & 0xe6) != 0xe6)
+        return 0;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & 0x10020) == 0x10020; /* AVX2 and AVX-512F */
+}
+#endif
+#endif
+
+/* Check every source byte read by the level-zero decode, including a
+ * partial final word. Padding is not image data. A 64-bit fingerprint
+ * reduces accidental collisions but is not a byte-for-byte comparison. */
+static u64 tex_csum(const u8* base, u32 nbytes)
+{
+#ifdef PS3RECOMP_D3D12_XXH3
+#ifdef PS3RECOMP_XXH3_AVX512
+    /* The render thread owns the slot cache. Leave small rows inline. */
+    static int wide = -1;
+    if (wide < 0) wide = vp_can_hash_avx512();
+    if (wide && nbytes > 240) return rsx_texture_hash_avx512(base, nbytes);
+#endif
+    return XXH3_64bits(base, nbytes);
+#else
+    u64 hash = 14695981039346656037ull;
+    while (nbytes >= sizeof(u64)) {
+        u64 word;
+        memcpy(&word, base, sizeof word);
+        hash = (hash ^ word) * 1099511628211ull;
+        base += sizeof word;
+        nbytes -= sizeof word;
     }
-    return h;
+    for (u32 i = 0; i < nbytes; ++i)
+        hash = (hash ^ base[i]) * 1099511628211ull;
+    return hash;
+#endif
+}
+
+/* Validate the last row before narrowing. A linear pitch can be much
+ * larger than a row of texels. Compressed rows are already block rows. */
+static int vp_tex_span(const rsx_tex_layout* tl, u32 w, u32 off)
+{
+    const u64 row = tl->compressed ? tl->row_bytes : (u64)w * tl->bytes_per_texel;
+    if (!tl->rows || !row || row > tl->row_bytes) return 0;
+    const u64 span = (u64)(tl->rows - 1) * tl->row_bytes + row;
+    return span <= 0xffffffffu && span <= 0x100000000ull - off;
+}
+
+static u64 vp_tex_hash(const u8* src, const rsx_tex_layout* tl, u32 w)
+{
+    const u32 row = tl->compressed ? tl->row_bytes : w * tl->bytes_per_texel;
+    if (row == tl->row_bytes)
+        return tex_csum(src, row * tl->rows);
+    u64 hash = 14695981039346656037ull;
+    for (u32 y = 0; y < tl->rows; ++y) {
+        u64 part = tex_csum(src + (size_t)y * tl->row_bytes, row);
+        hash = (hash ^ part) * 1099511628211ull;
+    }
+    return hash;
+}
+
+/* The legacy uploader decodes only level zero. Mip count still matters
+ * for the distance between cube faces. A hash of one face can never
+ * validate the remaining five, so cubes refresh once per frame. */
+static int vp_tex_unchanged(const VPTexSlot* c, const u8* guest, const rsx_tex_layout* tl)
+{
+    return !c->cube && vp_tex_span(tl, c->w, c->off) &&
+           vp_tex_hash(guest + c->off, tl, c->w) == c->csum;
 }
 
 /* The DXGI format a guest texture is uploaded as -- the DECODED image's, which
@@ -2916,16 +2986,11 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     u32 blkrow  = dxt ? tl.row_bytes : 0;
     u32 blkrows = dxt ? tl.rows      : 0;
     const u32 key_off = off;         /* lookup key: the offset as bound */
-    /* Sparse checksum of a texture's source bytes -- enough to notice an
-     * animated surface changing, cheap enough to run on every bind. */
-    /* (portable helper tex_csum() -- see above; a statement-expression macro
-     * here was a GCC/Clang extension MSVC rejects.) */
-    #define TEX_CSUM(base, nbytes) tex_csum((base), (nbytes))
     int slot = -1, freeslot = -1;
     for (int i = 0; i < VP_TEX_SLOTS; i++) {
         VPTexSlot* c = &s_d3d.vp_tex[i];
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
-            && c->cube == cube && c->pitch == pitch_arg) {
+            && c->cube == cube && c->pitch == pitch_arg && c->requested_mips == mips) {
             c->last_frame = s_d3d.frame_count;
             if (c->used) return i;                /* already bound this frame */
             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
@@ -2935,9 +3000,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             /* Held from an earlier frame: re-upload only if the guest bytes
              * changed. Most of this scene's textures are static, and converting
              * every one of them every frame was ~70% of the frame's CPU time. */
-            u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
-            u32 cs = TEX_CSUM(vm_base + c->off, nb);
-            if (cs == c->csum) { c->used = 1; return i; }
+            if (vp_tex_unchanged(c, vm_base, &tl)) { c->used = 1; return i; }
             slot = i; break;                      /* stale: fall through and redo */
         }
         /* A new texture takes an empty slot, else the one used least
@@ -3050,7 +3113,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (slot < 0) return -1;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
     t->last_frame = s_d3d.frame_count;
-    t->pitch = pitch_arg;
+    if (!cube && !vp_tex_span(&tl, w, off)) return -1;
+    /* Do not expose the old key if allocation or mapping fails. */
+    t->key = 0;
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -3476,9 +3541,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1;
-    { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
-      t->csum = TEX_CSUM(vm_base + off, nb); }
-    #undef TEX_CSUM
+    t->pitch = pitch_arg; t->requested_mips = mips;
+    if (!cube) t->csum = vp_tex_hash(vm_base + off, &tl, w);
     return slot;
 }
 

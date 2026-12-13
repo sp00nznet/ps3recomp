@@ -181,6 +181,20 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+if(WIN32)
+    option(PS3RECOMP_D3D12_XXH3 "Use an installed xxHash header for full D3D12 texture checks" OFF)
+    if(PS3RECOMP_D3D12_XXH3)
+        find_path(PS3RECOMP_XXHASH_INCLUDE_DIR xxhash.h REQUIRED)
+        target_include_directories(ps3recomp_runtime SYSTEM PRIVATE "${PS3RECOMP_XXHASH_INCLUDE_DIR}")
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_XXH3=1)
+        if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC AND
+           CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_XXH3_AVX512=1)
+            set_property(SOURCE libs/video/rsx_texture_xxh3_avx512.c APPEND PROPERTY COMPILE_OPTIONS -mavx512f)
+        endif()
+    endif()
+endif()
+
 # Platform-specific link libraries
 if(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
