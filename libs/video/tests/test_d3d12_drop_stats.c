@@ -46,6 +46,41 @@ int main(void)
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, MAX_VERTICES + 1);
     CHECK(s_d3d12_stats.drop[D3D12_DROP_BAD_COUNT] == 2, "empty and oversized draws drop as bad_count");
 
+    {
+        static rsx_state st;
+        st.primitive_type = RSX_PRIMITIVE_TRIANGLES;
+        st.vp_ucode_bytes = 48;
+        st.transform_program_start = 1;
+        st.vp_ucode[28] = 1; /* END in the first selected instruction */
+        u8* code = st.vp_ucode + 16;
+        VPVSEntry* e = &s_d3d.vp_vs[1];
+        s_d3d.vp_vs_n = 2;
+        e->hash = vp_hash_ucode(code, 16);
+        e->vs = (ID3DBlob*)e;
+        vp_remember(&st, code, 32, 16, 1);
+        CHECK(vp_previous(&st, code, 32) == 1, "repeat the previous lookup");
+        st.vp_ucode[32] ^= 1;
+        CHECK(vp_previous(&st, code, 32) == 1, "ignore unrelated bytes after END");
+        code[0] ^= 1;
+        CHECK(vp_previous(&st, code, 32) < 0, "in-place instruction edit");
+        code[0] ^= 1;
+        CHECK(vp_previous(&st, code, 16) < 0, "available length changed");
+        st.transform_branch_bits = 1;
+        CHECK(vp_previous(&st, code, 32) < 0, "branch bits changed");
+        st.transform_branch_bits = 0;
+        st.primitive_type = RSX_PRIMITIVE_POINTS;
+        CHECK(vp_previous(&st, code, 32) < 0, "point variants bypass reuse");
+        st.primitive_type = RSX_PRIMITIVE_TRIANGLES;
+        e->hash ^= 1;
+        CHECK(vp_previous(&st, code, 32) < 0, "slot key changed");
+        e->hash ^= 1;
+        e->vs = (ID3DBlob*)&st;
+        CHECK(vp_previous(&st, code, 32) < 0, "replaced blob");
+        e->vs = NULL;
+        s_d3d.vp_vs_n = 0;
+        CHECK(vp_previous(&st, code, 32) < 0, "evicted slot");
+    }
+
     /* An indexed draw without vertex-program resources: no_vp_resources. */
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     CHECK(s_d3d12_stats.drop[D3D12_DROP_NO_VP_RESOURCES] == 1, "indexed draw without VP resources is counted");

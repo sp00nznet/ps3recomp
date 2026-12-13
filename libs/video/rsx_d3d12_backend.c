@@ -370,6 +370,12 @@ typedef struct {
     u64                   tex_ring_used[FRAME_COUNT];
     VPVSEntry             vp_vs[VP_VS_CACHE];   /* per-draw decompiled VS cache  */
     int                   vp_vs_n;
+    struct {
+        u8 code[sizeof(((rsx_state*)0)->vp_ucode)];
+        u32 bytes, available, branches, hash;
+        int slot;
+        ID3DBlob* vs;
+    } last_vp;
     VPFPEntry             vp_fp[VP_FP_CACHE];   /* guest-FP PSO cache            */
     int                   vp_fp_n;
     u32                   srv_inc;              /* CBV_SRV_UAV descriptor size   */
@@ -1913,6 +1919,36 @@ static void compile_vp(void)
  * gcm/cube's plasma FP `c = tex2D(t0, uv).x; out = (c, 0, c, 1)`. */
 #include "rsx_fp_decompiler.h"
 
+/* Reuse a previous successful lookup only after comparing the actual
+ * bytes through END. The start may move within the instruction store.
+ * Leave points on the full lookup path for point-sprite variants. */
+static int vp_previous(const rsx_state* st, const u8* code, u32 available)
+{
+    const int i = s_d3d.last_vp.slot;
+    if (st->primitive_type == RSX_PRIMITIVE_POINTS || !s_d3d.last_vp.bytes ||
+        i < 0 || i >= s_d3d.vp_vs_n || !s_d3d.vp_vs[i].vs ||
+        s_d3d.vp_vs[i].vs != s_d3d.last_vp.vs ||
+        s_d3d.vp_vs[i].hash != s_d3d.last_vp.hash ||
+        available != s_d3d.last_vp.available ||
+        st->transform_branch_bits != s_d3d.last_vp.branches ||
+        memcmp(code, s_d3d.last_vp.code, s_d3d.last_vp.bytes))
+        return -1;
+    return i;
+}
+
+static void vp_remember(const rsx_state* st, const u8* code, u32 available, u32 bytes, int i)
+{
+    if (st->primitive_type == RSX_PRIMITIVE_POINTS || !bytes || bytes > available ||
+        bytes > sizeof(s_d3d.last_vp.code)) return;
+    memcpy(s_d3d.last_vp.code, code, bytes);
+    s_d3d.last_vp.bytes = bytes;
+    s_d3d.last_vp.available = available;
+    s_d3d.last_vp.branches = st->transform_branch_bits;
+    s_d3d.last_vp.slot = i;
+    s_d3d.last_vp.hash = s_d3d.vp_vs[i].hash;
+    s_d3d.last_vp.vs = s_d3d.vp_vs[i].vs;
+}
+
 /* Hash + compile the CURRENT rsx_state vertex program into the VS cache;
  * returns the cache slot (or -1). Called at draw-record time so each draw
  * carries the VP that was loaded when it was submitted. */
@@ -1943,12 +1979,18 @@ static int vp_get_vs(const rsx_state* st)
     /* Hash the program's own bytes, up to its end bit, not everything behind it in the store (as the Metal
      * backend does). A title that keeps several programs resident and uploads another one behind the program it
      * draws with changed that hash on every upload, so nearly every draw missed the cache and ran D3DCompile. */
+    const u32 available = vlen;
+    const int previous = vp_previous(st, vuc, available);
+    if (previous >= 0) return previous;
     { extern u32 rsx_vp_program_size_instrs(const u8*, u32);
       const u32 instrs = rsx_vp_program_size_instrs(vuc, vlen);
       if (instrs) vlen = instrs * 16u; }
     u32 hash = vp_hash_ucode(vuc, vlen);
     for (int i = 0; i < s_d3d.vp_vs_n; i++)
-        if (s_d3d.vp_vs[i].hash == hash) return i;
+        if (s_d3d.vp_vs[i].hash == hash) {
+            vp_remember(st, vuc, available, vlen, i);
+            return i;
+        }
 
     static char hlsl[262144];
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
@@ -2016,6 +2058,7 @@ static int vp_get_vs(const rsx_state* st)
     int slot;
     if (s_d3d.vp_vs_n < VP_VS_CACHE) slot = s_d3d.vp_vs_n++;
     else {  /* evict slot 0 */
+        s_d3d.last_vp.bytes = 0;
         if (s_d3d.vp_vs[0].vs) s_d3d.vp_vs[0].vs->lpVtbl->Release(s_d3d.vp_vs[0].vs);
         memmove(&s_d3d.vp_vs[0], &s_d3d.vp_vs[1], sizeof(VPVSEntry)*(VP_VS_CACHE-1));
         slot = VP_VS_CACHE - 1;
