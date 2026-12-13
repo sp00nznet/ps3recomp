@@ -653,13 +653,16 @@ static void fp_expand_helper(Out* out)
         "                  (mask & 8u) ? e.a : v.a);\n}\n");
 }
 
+enum { FP_LITERAL, FP_BUFFERED, FP_LEGACY_D3D12 };
+
 static int rsx_fp_decompile_internal(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask, u32 tex_vol_mask,
-    int buffered, const rsx_fp_shadow_desc* shadow, const u8 gamma_masks[16],
+    int mode, const rsx_fp_shadow_desc* shadow, const u8 gamma_masks[16],
     const u8* expand_masks,
     char* out, u32 out_size, u32* out_constant_count)
 {
     if (!ucode || !out || out_size == 0) return -1;
+    const int buffered = mode == FP_BUFFERED;
     /* Cube and volume units are declared on their own t-register; with none
      * the 2D array keeps every 2D-only program byte-identical. */
     const u32 tex_sep_mask = tex_cube_mask | tex_vol_mask;
@@ -1293,6 +1296,14 @@ static int rsx_fp_decompile_internal(
             out_puts(&o, "    { float4 _d = _rsx_dbg; _d.w = 1.0;"
                          " r[0] = _d; h[0] = _d; }\n");
     }
+    /* Alpha test always reads colour zero, also for MRT and depth exports. */
+    if (mode == FP_LEGACY_D3D12) {
+        char alpha[160];
+        snprintf(alpha, sizeof(alpha),
+                 "    if (alpha_state.x != 0 && !rsx_alpha_pass(%s[0].a)) discard;\n",
+                 export_file);
+        out_puts(&o, alpha);
+    }
     if (targets == 1 && !depth_export) {
         char tail[96];
         snprintf(tail, sizeof(tail),
@@ -1391,7 +1402,15 @@ static int rsx_fp_decompile_internal(
     out_puts(&p,
         "SamplerState rsx_samp[16] : register(s0);\n"
     );
-    if (buffered) {
+    if (mode == FP_LEGACY_D3D12) {
+        /* vp_record_cb writes enable, ref/255 and the low three compare bits
+         * after four float4s. No state-dependent shader or PSO variant. */
+        out_puts(&p,
+            "cbuffer LegacyAlpha : register(b1) { float4 alpha_state : packoffset(c4); };\n"
+            "bool rsx_alpha_pass(float a) { float b = alpha_state.y; uint f = (uint)alpha_state.z; "
+            "return f == 7 || (f == 1 && a < b) || (f == 2 && a == b) || (f == 3 && a <= b) || "
+            "(f == 4 && a > b) || (f == 5 && a != b) || (f == 6 && a >= b); }\n");
+    } else if (buffered) {
         char constants_decl[192];
         snprintf(
             constants_decl, sizeof(constants_decl),
@@ -1453,11 +1472,18 @@ static int rsx_fp_decompile_internal(
     return count;
 }
 
+int rsx_fp_decompile_legacy_d3d12(const u8* ucode, u32 max_bytes, u32 ctrl,
+                                  char* out, u32 out_size)
+{
+    return rsx_fp_decompile_internal(
+        ucode, max_bytes, ctrl, 0, 0, FP_LEGACY_D3D12, NULL, NULL, NULL, out, out_size, NULL);
+}
+
 int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
                         u32 tex_cube_mask, char* out, u32 out_size)
 {
     return rsx_fp_decompile_internal(
-        ucode, max_bytes, ctrl, tex_cube_mask, 0, 0, NULL, NULL, NULL, out, out_size, NULL);
+        ucode, max_bytes, ctrl, tex_cube_mask, 0, FP_LITERAL, NULL, NULL, NULL, out, out_size, NULL);
 }
 
 int rsx_fp_decompile_buffered_ex(
@@ -1465,7 +1491,7 @@ int rsx_fp_decompile_buffered_ex(
     char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(
-        ucode, max_bytes, ctrl, tex_cube_mask, 0, 1, NULL, NULL, NULL, out, out_size,
+        ucode, max_bytes, ctrl, tex_cube_mask, 0, FP_BUFFERED, NULL, NULL, NULL, out, out_size,
         out_constant_count);
 }
 
@@ -1475,7 +1501,7 @@ int rsx_fp_decompile_buffered_shadow_ex(
     char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
-        1, shadow, NULL, NULL, out, out_size, out_constant_count);
+        FP_BUFFERED, shadow, NULL, NULL, out, out_size, out_constant_count);
 }
 
 int rsx_fp_decompile_buffered_shadow_color_ex(
@@ -1484,7 +1510,7 @@ int rsx_fp_decompile_buffered_shadow_color_ex(
     char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
-        1, shadow, gamma_masks, NULL, out, out_size, out_constant_count);
+        FP_BUFFERED, shadow, gamma_masks, NULL, out, out_size, out_constant_count);
 }
 
 int rsx_fp_decompile_buffered_shadow_color_expand_ex(
@@ -1494,7 +1520,7 @@ int rsx_fp_decompile_buffered_shadow_color_expand_ex(
     char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
-        1, shadow, gamma_masks, expand_masks, out, out_size, out_constant_count);
+        FP_BUFFERED, shadow, gamma_masks, expand_masks, out, out_size, out_constant_count);
 }
 
 int rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
@@ -1504,7 +1530,7 @@ int rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
     char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, tex_vol_mask,
-        1, shadow, gamma_masks, expand_masks, out, out_size, out_constant_count);
+        FP_BUFFERED, shadow, gamma_masks, expand_masks, out, out_size, out_constant_count);
 }
 
 static float fp_half_to_float(u16 h)
@@ -1986,5 +2012,5 @@ int rsx_fp_decompile_buffered_color_ex(
     const u8 gamma_masks[16], char* out, u32 out_size, u32* out_constant_count)
 {
     return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, tex_cube_mask, 0,
-        1, NULL, gamma_masks, NULL, out, out_size, out_constant_count);
+        FP_BUFFERED, NULL, gamma_masks, NULL, out, out_size, out_constant_count);
 }
