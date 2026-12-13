@@ -195,6 +195,13 @@ typedef struct {
 #define DRAW_SRV_STRIDE 16
 #define SRV_HEAP_SIZE (DRAW_SRV_BASE + MAX_DRAWS * DRAW_SRV_STRIDE)
 
+/* Guest indices only. No mapped buffer pointers survive a draw. */
+typedef struct {
+    const rsx_state* state;
+    u32 epoch, next, address, dma, primitive;
+    u32 length, anchor, prev2, prev;
+} VPStripRun;
+
 /* Per-frame VP texture slot: a guest texture uploaded for this frame's VP
  * draws (re-uploaded every frame -- gcm/cube's plasma animates in guest
  * memory). Each draw that samples it writes its own SRV into its window at
@@ -354,6 +361,7 @@ typedef struct {
     u32                   vp_vb_offset;
     ID3D12Resource*       vp_ib;                /* u32 indices of indexed VP draws, per-frame */
     void*                 vp_ib_mapped;
+    VPStripRun            strip;
     u32                   vp_ib_offset;         /* in indices */
     ID3D12Resource*       vp_cb;                /* per-draw VP constant slots    */
     void*                 vp_cb_mapped;
@@ -7219,23 +7227,46 @@ static u32 upload_tris_vp_indexed(const rsx_state* state, u32 first, u32 count)
 static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count, int fan)
 {
     extern uint8_t* vm_base;
-    if (!state || !vm_base || !s_d3d.vp_vb_mapped) return 0;
-    if (!state->vertex_attribs[0].enabled) return 0;
-    if (count < 3) return 0;
-    u32 tris = count - 2;
-    u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
-    if (tris * 3 > maxv) tris = maxv / 3;
+    VPStripRun* r = &s_d3d.strip;
+    if (!state || !vm_base || !s_d3d.vp_vb_mapped || !state->vertex_attribs[0].enabled) {
+        r->length = 0;
+        return 0;
+    }
+
+    /* Consecutive index batches in one BEGIN share the fan anchor or
+     * the last two strip indices, including a one- or two-index prefix. */
+    if (!state->in_begin_end || r->state != state || r->epoch != state->begin_epoch ||
+        r->next != first || r->address != state->index_array_offset ||
+        r->dma != state->index_array_dma || r->primitive != state->primitive_type)
+        r->length = 0;
+    r->state = state;
+    r->epoch = state->begin_epoch;
+    r->next = first + count;
+    r->address = state->index_array_offset;
+    r->dma = state->index_array_dma;
+    r->primitive = state->primitive_type;
+
+    const u32 maxv = (MAX_VERTICES * VP_VERT_STRIDE - s_d3d.vp_vb_offset) / VP_VERT_STRIDE;
     VPSlot* out = (VPSlot*)((u8*)s_d3d.vp_vb_mapped
         + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE + s_d3d.vp_vb_offset);
     u32 o = 0;
     vc_begin_draw();
-    for (u32 t = 0; t < tris; t++) {
-        u32 i0 = fan ? 0 : t;
-        u32 i1 = t + 1, i2 = t + 2;
-        if (!fan && (t & 1)) { u32 tmp = i1; i1 = i2; i2 = tmp; }
-        read_vp_vertex_cached(state, read_guest_index(state, first + i0), &out[o*16]); o++;
-        read_vp_vertex_cached(state, read_guest_index(state, first + i1), &out[o*16]); o++;
-        read_vp_vertex_cached(state, read_guest_index(state, first + i2), &out[o*16]); o++;
+    for (u32 k = 0; k < count; ++k) {
+        const u32 idx = read_guest_index(state, first + k);
+        if (state->restart_enabled && idx == state->restart_index) {
+            r->length = 0;
+            continue;
+        }
+        if (!r->length) r->anchor = idx;
+        if (r->length >= 2 && maxv - o >= 3) {
+            const int odd = !fan && (r->length & 1);
+            read_vp_vertex_cached(state, fan ? r->anchor : r->prev2, &out[16 * o++]);
+            read_vp_vertex_cached(state, odd ? idx : r->prev, &out[16 * o++]);
+            read_vp_vertex_cached(state, odd ? r->prev : idx, &out[16 * o++]);
+        }
+        r->prev2 = r->prev;
+        r->prev = idx;
+        r->length++;
     }
     s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
     return o;
