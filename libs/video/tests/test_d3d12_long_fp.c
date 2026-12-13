@@ -85,6 +85,40 @@ int main(void)
         assert(part == last+16 && part == rsx_fp_program_size(code,sizeof code));
         word(code + last, 0);
     }
+    /* Inline values must change the b1 payload without creating new PSOs. */
+    static char next[RSX_FP_HLSL_BUFFER_SIZE];
+    static float values[RSX_FP_LEGACY_SLOTS * 4 + 1];
+    for (unsigned n = 1; n <= RSX_FP_LEGACY_SLOTS + 1; n++) {
+        for (unsigned i = 0; i < n; ++i) {
+            ins(code + 32*i, (1u<<24)|(15u<<9)|(i+1==n), 2|swz|always, 0, 0);
+            word(code + 32*i + 16, 0x3e800000);
+        }
+        const u32 bytes = 32*n;
+        int eligible;
+        u32 hash = rsx_fp_b1_hash(code, bytes, &eligible);
+        assert(eligible == (n <= RSX_FP_LEGACY_SLOTS));
+        if (!eligible) {
+            assert(rsx_fp_decompile_b1(code,bytes,0x40,hlsl,sizeof hlsl) < 0);
+            assert(rsx_fp_decompile(code,bytes,0x40,hlsl,sizeof hlsl) > 0);
+            break;
+        }
+        values[4*n] = -11;
+        assert(rsx_fp_extract_consts(code,bytes,values,n)==(int)n);
+        assert(values[4*n-4]==0.25f && values[4*n]==-11);
+        if (n!=1 && n!=64 && n!=65 && n!=128) continue;
+        assert(rsx_fp_decompile_b1(code, bytes, 0x40, hlsl, sizeof hlsl)>0);
+        assert(strstr(hlsl,"float4 texscale[4]") && strstr(hlsl,"float4 alpha_state;"));
+        word(code + bytes - 16, 0x3f000000);
+        assert(rsx_fp_b1_hash(code,bytes,&eligible) == hash && eligible);
+        assert(rsx_fp_extract_consts(code,bytes,values,n)==(int)n);
+        assert(values[4*n-4]==0.5f && values[4*n]==-11);
+        assert(rsx_fp_decompile_b1(code, bytes, 0x40, next, sizeof next)>0 && !strcmp(hlsl,next));
+#ifdef _WIN32
+        ID3DBlob* b=NULL;
+        assert(SUCCEEDED(D3DCompile(next,strlen(next),"legacy-b1",NULL,NULL,"main","ps_5_0",0,0,&b,NULL)));
+        b->lpVtbl->Release(b);
+#endif
+    }
     puts("PASS long FP END bounds, tail sampling/constants/hash (Windows also checks guarded memory and real HLSL)");
     return 0;
 }

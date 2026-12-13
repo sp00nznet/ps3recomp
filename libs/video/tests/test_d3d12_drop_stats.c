@@ -66,7 +66,7 @@ static void test_pull(void)
     state.vertex_data4f[8][1] = 0.75f;
     for (unsigned i = 0; i < 7; i++) {
         rsx_vertex_attrib* a = &state.vertex_attribs[i];
-        a->enabled = 1; a->stride = 64; a->size = 3;
+        a->enabled = 1; a->stride = 64; a->size = i == 5 ? 1 : 3; /* packed CMP is one word */
         a->type = i+1; a->offset = 256+i*8;
     }
     float ref[3][16][4];
@@ -83,6 +83,37 @@ static void test_pull(void)
     dr->vertex_count = 3;
     pull_restore(dr);
     CHECK(!dr->packed && !memcmp(vb,ref,sizeof ref),"expand original snapshot in place");
+    static const u32 strip[6] = {0, 1, 2, 1, 3, 2};
+    static const u32 fan[6] = {0, 1, 2, 0, 2, 3};
+    for (int shape = 0; shape < 2; shape++) {
+        s_d3d.vp_vb_offset = 256;
+        s_d3d.vp_ib_offset = 1;
+        CHECK(pull_strip_indices(&state, 1, 4, shape) == 6, "pull strip/fan at nonzero offset");
+        CHECK(!memcmp(ib + 1, shape ? fan : strip, sizeof strip), "preserve winding and fan anchor");
+        CHECK(s_ix_vbase == 1 && s_ix_nverts == 4 && !s_ix_run_valid, "separate list state");
+        CHECK(s_d3d.vp_vb_offset == 1280 && s_d3d.vp_ib_offset == 7, "reserve fallback room");
+        pull_expand(&s_ix_meta, vb + 256, 4);
+        for (int i = 0; i < 4; i++) {
+            float expected[16][4];
+            for (int a = 0; a < 16; a++) rsx_fetch_attrib(&state,a,guest[(i+1)*2+1],expected[a]);
+            CHECK(!memcmp(vb + 256 * (i + 1), expected, 256), "strip vertex after fallback");
+        }
+    }
+    s_d3d.vp_ib_offset = VP_MAX_INDICES - 5;
+    s_d3d.vp_vb_offset = 0;
+    CHECK(pull_strip_indices(&state, 1, 4, 0) == 6 && !s_ix_packed, "index exhaustion uses CPU");
+    CHECK(!pull_strip_indices(&state, 1, 2, 1), "incomplete fan");
+    state.in_begin_end = 1;
+    state.begin_epoch++;
+    s_d3d.vp_vb_offset = s_d3d.vp_ib_offset = 0;
+    CHECK(!pull_strip_indices(&state, 0, 2, 0), "hold two strip corners");
+    CHECK(pull_strip_indices(&state, 2, 2, 0) == 6 && !memcmp(ib, strip, sizeof strip),
+          "carry strip winding across packets");
+    state.begin_epoch++;
+    s_d3d.vp_vb_offset = s_d3d.vp_ib_offset = 0;
+    CHECK(!pull_strip_indices(&state, 0, 1, 1), "hold fan anchor");
+    CHECK(pull_strip_indices(&state, 1, 3, 1) == 6 && !memcmp(ib, fan, sizeof fan),
+          "carry fan anchor across packets");
     PullPlan plan;
     state.vertex_attribs[1].frequency = 2;
     CHECK(!pull_make_plan(&state,0,3,&plan),"instancing fallback");

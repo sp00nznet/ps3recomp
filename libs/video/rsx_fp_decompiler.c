@@ -695,7 +695,7 @@ static int rsx_fp_decompile_internal(
             return -1;
         }
     u32 buffered_constant_count = 0;
-    if (buffered) {
+    if (buffered == 1) {
         rsx_fp_constant_block constants;
         const int result =
             rsx_fp_collect_constants(ucode, max_bytes, &constants);
@@ -1381,7 +1381,7 @@ static int rsx_fp_decompile_internal(
      * BOTTOM (0 otherwise) and a pixel-center bias in fp_alpha.z (-0.5 for INTEGER
      * centers, 0 for HALF). A backend that leaves both 0 gets the host position. */
     if (strstr(o.p, "_rsx_wpos("))
-        out_puts(&p, buffered
+        out_puts(&p, buffered == 1
             ? "#define _rsx_wpos(p) float4((p).x + fp_alpha.z, "
               "(fp_alpha.y != 0.0 ? fp_alpha.y - (p).y : (p).y) + fp_alpha.z, (p).z, (p).w)\n"
             : "#define _rsx_wpos(p) (p)\n");
@@ -1403,7 +1403,11 @@ static int rsx_fp_decompile_internal(
     out_puts(&p,
         "SamplerState rsx_samp[16] : register(s0);\n"
     );
-    if (buffered) {
+    if (buffered == 2) {
+        if (constant_slot > RSX_FP_LEGACY_SLOTS) return -1;
+        out_puts(&p, "cbuffer PSConstants : register(b1) { float4 texscale[4]; "
+                     "float4 alpha_state; float4 fp_constants[128]; };\n");
+    } else if (buffered) {
         char constants_decl[192];
         snprintf(
             constants_decl, sizeof(constants_decl),
@@ -1470,6 +1474,14 @@ int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
 {
     return rsx_fp_decompile_internal(
         ucode, max_bytes, ctrl, tex_cube_mask, 0, 0, NULL, NULL, NULL, out, out_size, NULL);
+}
+
+/* Legacy b1 reserves c0..c4 for the draw, unlike the draw-engine layout.
+ * Only use this variant with the matching per-draw upload. */
+int rsx_fp_decompile_b1(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size)
+{
+    return rsx_fp_decompile_internal(
+        ucode, max_bytes, ctrl, 0, 0, 2, NULL, NULL, NULL, out, out_size, NULL);
 }
 
 int rsx_fp_decompile_buffered_ex(
@@ -1762,8 +1774,9 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
  * on their values, so including them in the pipeline key made it change every
  * time the title re-patched a constant -- which is exactly what thrashed the
  * cache. */
-u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
+static u32 fp_hash_code(const u8* ucode, u32 max_bytes, int* accepts_b1)
 {
+    unsigned count = 0;
     u32 h = 2166136261u;
     if (!ucode) return h;
     u32 off = 0;
@@ -1779,10 +1792,29 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
             ((((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
              (((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) ||
              (((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST));
-        if (has_k) off += 16;            /* skip the constant, do not hash it */
+        /* The existing extractor ignores branch address fields. Do not
+         * use the buffered shader if the emitter would assign a different
+         * slot, or if the upload would truncate this program. */
+        if (accepts_b1 && is_branch && fp_instruction_has_constant(w1, w2, w3))
+            *accepts_b1 = 0;
+        if (has_k) {
+            if (accepts_b1 && ++count > RSX_FP_LEGACY_SLOTS) *accepts_b1 = 0;
+            off += 16;
+        }
         if (w0 & FP_END) break;
     }
     return h;
+}
+
+u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
+{
+    return fp_hash_code(ucode, max_bytes, NULL);
+}
+
+u32 rsx_fp_b1_hash(const u8* ucode, u32 size, int* accepts_b1)
+{
+    *accepts_b1 = 1;
+    return fp_hash_code(ucode, size, accepts_b1);
 }
 
 /* Scale texel-space coordinates to the 0..1 range HLSL sampling expects.

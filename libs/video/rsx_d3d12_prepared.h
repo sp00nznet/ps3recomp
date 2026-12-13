@@ -63,11 +63,7 @@ static void prepared_release(int shutdown)
  * may be shorter, or a following page may no longer be accessible. */
 static u32 prepared_readable(const u8* code, u32 limit)
 {
-    MEMORY_BASIC_INFORMATION info;
-    if (!VirtualQuery(code, &info, sizeof info) || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD | PAGE_EXECUTE))) return 0;
-    SIZE_T span = info.RegionSize - ((uintptr_t)code - (uintptr_t)info.BaseAddress);
-    return span < limit ? (u32)span : limit;
+    return d3d12_read_span(code, limit);
 }
 
 static int prepared_matches(const PreparedDraw* p, const PreparedKey* key,

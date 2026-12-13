@@ -133,8 +133,7 @@ static int pull_make_plan(const rsx_state *st, u32 first, u32 count, PullPlan *p
         u32 off = v->offset & 0x7fffffff, loc = (v->offset >> 31) ^ 1u, c = v->size ? v->size : 4;
         if (c > 4)
             c = 4;
-        if (v->type == 6 && c != 3)
-            return 0;
+        /* CMP always stores a single 11:11:10 word, even for size 1. */
         u32 width = pull_width(v->type, c);
         PullGroup *g = plan->groups ? &plan->group[plan->groups - 1] : NULL;
         if (width > v->stride)

@@ -69,6 +69,12 @@ extern unsigned long long g_rsx_fp_nonfinite_constants;
  *          control word is available (standalone tests) to fall back to the
  *          legacy "whichever of r0/h0 was written" heuristic. */
 #define RSX_FP_CTRL_AUTO 0xFFFFFFFFu
+/* Legacy D3D12 opt-in. The caller checks eligibility on a sized
+ * program and uploads the same slots to b1, starting at c5. */
+#define RSX_FP_LEGACY_SLOTS 128
+u32 rsx_fp_b1_hash(const u8* ucode, u32 size, int* accepts_b1);
+int rsx_fp_decompile_b1(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size);
+
 int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size);
 
 /* Apply the NV4097 fixed-function alpha test to an already-decompiled pixel
