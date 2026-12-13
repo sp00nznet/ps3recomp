@@ -189,8 +189,14 @@ static HRESULT rsx_d3d12_compile_cached(LPCVOID source, SIZE_T len, LPCSTR name,
     if (!*code) {
         hr = RSX_D3D12_COMPILE(source, len, name, defines, include, entry, target, flags1, flags2, code,
                                errors);
-        if (SUCCEEDED(hr) && *code && path[0])
-            rsx_dxbc_write(path, &h, source, *code);
+        if (SUCCEEDED(hr) && *code && dir && *dir &&
+            (!path[0] || !rsx_dxbc_write(path, &h, source, *code))) {
+#ifdef RSX_DXBC_REQUIRE_OUTPUT
+            (*code)->lpVtbl->Release(*code);
+            *code = NULL;
+            hr = E_FAIL;
+#endif
+        }
     }
     if (SUCCEEDED(hr) && *code && (*code)->lpVtbl->GetBufferSize(*code) <= RSX_DXBC_LIMIT) {
         char *copy = (char *)malloc(len);
