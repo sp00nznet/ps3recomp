@@ -201,6 +201,49 @@ static void present_guest_frame(void)
     InterlockedIncrement(&g_frames_presented);
 }
 
+/* Keep deadlines in whole milliseconds even when Windows reports coarse
+ * tick counts. The FIFO wake and the guest tick interval are independent
+ * of the clock source. Fall back in the same time domain on failure. */
+struct FrameClockMs {
+#ifdef _WIN32
+    LARGE_INTEGER origin = {};
+    ULONGLONG hz = 0;
+    ULONGLONG start = 0;
+    ULONGLONG last = 0;
+
+    FrameClockMs()
+    {
+        const char* qpc = getenv("PS3RECOMP_FRAME_QPC");
+        LARGE_INTEGER freq = {};
+        if (qpc && !strcmp(qpc, "1") && QueryPerformanceFrequency(&freq) &&
+            freq.QuadPart > 0 && (ULONGLONG)freq.QuadPart <= (~0ull / 1000) &&
+            QueryPerformanceCounter(&origin)) {
+            start = last = GetTickCount64();
+            hz = (ULONGLONG)freq.QuadPart;
+        }
+    }
+#endif
+
+    ULONGLONG now()
+    {
+#ifdef _WIN32
+        if (hz) {
+            LARGE_INTEGER stamp;
+            if (QueryPerformanceCounter(&stamp) && stamp.QuadPart >= origin.QuadPart) {
+                const ULONGLONG dt = (ULONGLONG)stamp.QuadPart - (ULONGLONG)origin.QuadPart;
+                const ULONGLONG ms = start + dt / hz * 1000 + dt % hz * 1000 / hz;
+                if (ms >= last) return last = ms;
+            }
+            hz = 0;
+        }
+        const ULONGLONG tick = GetTickCount64();
+        return tick < last ? last : tick;
+#else
+        return GetTickCount64();
+#endif
+    }
+};
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
@@ -211,7 +254,8 @@ static DWORD WINAPI frame_clock(LPVOID)
             rsx_ok ? "OK -- window open" : "FAILED");
 
     unsigned  last_flip = 0;
-    ULONGLONG next_tick = GetTickCount64();
+    FrameClockMs clock;
+    ULONGLONG next_tick = clock.now();
 
     for (;;) {
         /* Wait on the FIFO kick event, not a flat Sleep(4): the runtime
@@ -219,7 +263,7 @@ static DWORD WINAPI frame_clock(LPVOID)
          * a ring recycle, and, opted in, an SPU write of put). Nothing kicks:
          * the same 4 ms. GCM_FIFO_KICK=0 restores the plain sleep. */
         cellGcm_fifo_kick_wait(4);
-        ULONGLONG now = GetTickCount64();
+        ULONGLONG now = clock.now();
 
         int fired = 0;
         while ((long long)(now - next_tick) >= 0 && fired < 240) {
