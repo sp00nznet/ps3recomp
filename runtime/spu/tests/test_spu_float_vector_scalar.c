@@ -63,6 +63,19 @@ static void check(int op, u128 a, u128 b, u128 c)
 int main(int argc, char** argv)
 {
     const long millions = argc > 1 ? atol(argv[1]) : 16;
+    /* Products landing just below or just above a single-precision
+     * boundary, both signs, and one extended operand needing repair. */
+    {
+        u128 a = { ._u32 = { 0x3f800000, 0xbf800000, 0x00800000, 0xff800000 } };
+        u128 b = { ._u32 = { 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000 } };
+        u128 c = { ._u32 = { 0x8d800000, 0x0d800000, 0x00000000, 0x3f800000 } };
+        for (int op = 3; op < 6; ++op) check(op, a, b, c);
+        /* +/-2^-126 minus a 2^-200 product truncates to positive zero. */
+        a._u32[0] = a._u32[1] = 0x0d800000;
+        b._u32[0] = 0x8d800000; b._u32[1] = 0x0d800000;
+        c._u32[0] = 0x00800000; c._u32[1] = 0x80800000;
+        for (int op = 3; op < 6; ++op) check(op, a, b, c);
+    }
     /* every pair of edge words in every lane position */
     for (unsigned i = 0; i < NEDGE; i++) for (unsigned j = 0; j < NEDGE; j++) for (unsigned k = 0; k < NEDGE; k++) {
         u128 a, b, c;

@@ -1115,16 +1115,55 @@ SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fm_fix(spu__x8_st(r), ok, a, b);
 }
 /* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+/* Four predicates suffice for the four lanes. Only signed zeros and
+ * normal binary32 operands may bypass the scalar SPU path. */
+SPU__X8_INLINE __mmask8 spu__x8_plain_mask(__m128i v) {
+    const __m128i a = _mm_slli_epi32(v, 1);
+    /* Exponents 1..254 pass after adding one. Exponent 255 wraps. */
+    return _mm_cmpeq_epi32_mask(a, _mm_setzero_si128()) |
+           _mm_cmpge_epu32_mask(_mm_add_epi32(a, _mm_set1_epi32(0x01000000)), _mm_set1_epi32(0x02000000));
+}
+#endif
 SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128i x = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)), y = spu__x8_ld(b);
     const __m128i z = _mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc));
     const __m256d p = _mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), zz = spu__x8_wide(z);
     const __m256d sum = _mm256_add_pd(p, zz), bb = _mm256_sub_pd(sum, p);
     const __m256d err = _mm256_add_pd(_mm256_sub_pd(p, _mm256_sub_pd(sum, bb)), _mm256_sub_pd(zz, bb));
+#if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+    const __m256i u = _mm256_castpd_si256(sum);
+    const __m256i twice = _mm256_slli_epi64(u, 1);
+    const __mmask8 zero = _mm256_cmpeq_epi64_mask(twice, _mm256_setzero_si256());
+    /* Binary64 exponents 897..1150 correspond to normal binary32 results. */
+    const __mmask8 normal = _mm256_cmplt_epu64_mask(
+        _mm256_sub_epi64(twice, _mm256_set1_epi64x(897ull << 53)), _mm256_set1_epi64x(254ull << 53));
+    const __mmask8 boundary = _mm256_testn_epi64_mask(u, _mm256_set1_epi64x(0x1fffffff));
+    const __mmask8 inexact = _mm256_cmp_pd_mask(err, _mm256_setzero_pd(), _CMP_NEQ_UQ);
+    const __mmask8 eligible = normal & boundary & inexact;
+    __mmask8 ok = (normal | zero) & spu__x8_plain_mask(x) & spu__x8_plain_mask(y) & spu__x8_plain_mask(z);
+    __mmask8 decrement = 0;
+    if (eligible) {
+        /* At a binary32 boundary, opposite signs of the rounded sum and
+         * its TwoSum residual mean the magnitude rounded up. Truncation
+         * needs the preceding magnitude. Use the old fix-up outside RN. */
+        if ((_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST)
+            decrement = eligible & _mm256_movepi64_mask(_mm256_xor_si256(u, _mm256_castpd_si256(err)));
+        else
+            ok &= ~eligible;
+    }
+    const __m256d t = _mm256_castsi256_pd(_mm256_and_si256(u, _mm256_set1_epi64x(~0x1fffffffll)));
+    __m128i r = _mm_castps_si128(_mm256_cvtpd_ps(t));
+    r = _mm_mask_add_epi32(r, decrement, r, _mm_set1_epi32(-1));
+    /* Flush the predecessor of the minimum normal and both signed zeros. */
+    r = _mm_maskz_mov_epi32(_mm_test_epi32_mask(r, _mm_set1_epi32(0x7f800000)), r);
+    return ok == 15 ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), _mm_movm_epi32(ok), a, b, c, negp, negc);
+#else
     __m128i ok, zm;
     const __m128i r = spu__x8_trunc0(sum, &ok, &zm, &err);
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+#endif
 }
 SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
 SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
