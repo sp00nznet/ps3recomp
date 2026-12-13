@@ -26,4 +26,4 @@ The scanner accepts inputs up to 512 MiB. It bounds program size, checks offsets
 
 ## Local regression test
 
-Build with `clang-cl /std:c17 /Ilibs/video libs/video/tests/test_d3d12_shader_cache.c` and run the resulting executable in an empty temporary directory. It creates and moves fixture files there.
+Run `python tools/test_d3d12_precompile_cg.py` from the same developer environment. The test uses temporary directories and synthetic shader inputs.

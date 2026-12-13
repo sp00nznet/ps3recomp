@@ -8020,8 +8020,6 @@ void rsx_d3d12_backend_shutdown(void)
 
     wait_for_gpu();
 
-    rsx_dxbc_preload_clear();
-    rsx_dxbc_clear();
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
         s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
@@ -8045,6 +8043,9 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
+
+    rsx_dxbc_preload_clear();
+    rsx_dxbc_clear();
 
     if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
 
