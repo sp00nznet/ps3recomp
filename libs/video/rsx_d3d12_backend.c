@@ -49,6 +49,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include "rsx_d3d12_device.h"
+#include "rsx_d3d12_pipeline_cache.h"
 
 /* Link libraries */
 #pragma comment(lib, "d3d12.lib")
@@ -347,6 +348,7 @@ typedef struct {
      * constant bank. This produces exact position + texcoord (vs. the frac
      * approximation). Used for the 2D/dbgfont quad draws. */
     ID3D12RootSignature*  vp_root_sig;          /* CBV(b0) + SRV table + sampler */
+    ID3DBlob*             vp_root_blob;         /* cache identity, if enabled */
     ID3D12PipelineState*  pipeline_state_vp;    /* decompiled VS + atlas PS      */
     ID3D12PipelineState*  pipeline_state_vp_color; /* decompiled VS + colour PS (untextured 3D) */
     ID3D12Resource*       vp_vb;                /* raw float4 attrib0, per-frame */
@@ -1339,7 +1341,11 @@ static int init_d3d12(u32 width, u32 height)
             s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0,
                 sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
                 &IID_ID3D12RootSignature, (void**)&s_d3d.vp_root_sig);
-            sig->lpVtbl->Release(sig);
+            const char* cache = getenv("PS3RECOMP_D3D12_PIPELINE_CACHE");
+            if (cache && *cache && s_d3d.vp_root_sig)
+                s_d3d.vp_root_blob = sig;
+            else
+                sig->lpVtbl->Release(sig);
         } else if (err) { printf("[D3D12] VP root sig: %s\n", (const char*)err->lpVtbl->GetBufferPointer(err)); err->lpVtbl->Release(err); }
 
         /* raw float4 vertex buffer + constant bank (both UPLOAD, persistently mapped) */
@@ -2659,7 +2665,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     }
     if (e) e->lpVtbl->Release(e);
 
-    D3D12_INPUT_ELEMENT_DESC il[16];
+    D3D12_INPUT_ELEMENT_DESC il[16] = {0};
     for (int _i = 0; _i < 16; _i++) {
         il[_i].SemanticName = "ATTR"; il[_i].SemanticIndex = _i;
         il[_i].Format = DXGI_FORMAT_R32G32B32A32_FLOAT; il[_i].InputSlot = 0;
@@ -2755,8 +2761,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     pd.SampleDesc.Count = 1;
 
     ID3D12PipelineState* pso = NULL;
-    hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-        s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+    hr = rsx_create_guest_pipeline(s_d3d.device, &pd, s_d3d.vp_root_blob, &pso);
     pb->lpVtbl->Release(pb);
     if (FAILED(hr)) {
         static int _e3=0; if (PS3_LOG_FIRST(_e3, 16)) printf("[FP] PSO FAIL (fp=0x%08X, 0x%08lX)\n", fp_addr, hr);
@@ -8017,6 +8022,12 @@ void rsx_d3d12_backend_shutdown(void)
     if (!s_d3d.initialized) return;
 
     wait_for_gpu();
+
+    rsx_pso_drain();
+    if (s_d3d.vp_root_blob) {
+        s_d3d.vp_root_blob->lpVtbl->Release(s_d3d.vp_root_blob);
+        s_d3d.vp_root_blob = NULL;
+    }
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
