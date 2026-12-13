@@ -26,6 +26,8 @@ float rsx_rd_half_be(const u8* p)
     float o; memcpy(&o, &f, 4); return o;
 }
 
+static void rsx_decode_array(const u8* p, u32 type, u32 n, int idx, const rsx_vertex_attrib* attr, float out[4]);
+
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
 {
     /* A disabled attribute array feeds the CONSTANT vertex attribute register
@@ -77,7 +79,12 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
 
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
-    switch (a->type) {
+    rsx_decode_array(p, a->type, n, idx, a, out);
+}
+
+static void rsx_decode_array(const u8* p, u32 type, u32 n, int idx, const rsx_vertex_attrib* attr, float out[4])
+{
+    switch (type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
@@ -119,9 +126,9 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     default:
         { static int t = -1; if (t < 0) t = getenv("VTX_TYPEDBG") ? 1 : 0;
           if (t) { static u32 seen = 0;
-              if (!(seen & (1u << (a->type & 31)))) { seen |= 1u << (a->type & 31);
+              if (!(seen & (1u << (type & 31)))) { seen |= 1u << (type & 31);
                   fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
-                          a->type, idx, a->size, a->stride); } } }
+                          type, idx, attr ? attr->size : n, attr ? attr->stride : 0); } } }
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
     }
@@ -135,4 +142,32 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     if (n < 4) out[3] = 1.0f;
     if (n < 3) out[2] = 0.0f;
     if (n < 2) out[1] = 0.0f;
+}
+
+/* Prepare layout only. Guest bytes are still loaded on each fetch. */
+void rsx_prepare_nonfloat(const rsx_state* st, rsx_array_layout layout[16])
+{
+    for (int i = 0; i < 16; ++i) {
+        const rsx_vertex_attrib* a = &st->vertex_attribs[i];
+        rsx_array_layout* l = &layout[i];
+        l->stride = 0;
+        if (!a->enabled || !a->stride || a->type == 2 || !a->type || a->type > 7 ||
+            !rsx_vertex_freq_plain(a->frequency, (st->frequency_divider_op >> i) & 1u))
+            continue;
+        l->local = !(a->offset & 0x80000000u);
+        l->base = a->offset & 0x7fffffffu;
+        /* LOCAL is a fixed base plus offset. MAIN may cross an IO page
+         * boundary and still needs a fresh translation per vertex. */
+        if (l->local) l->base = cellGcmResolveLocated(1, l->base);
+        l->stride = a->stride;
+        l->type = a->type;
+        l->size = a->size && a->size <= 4 ? a->size : 4;
+    }
+}
+
+void rsx_fetch_nonfloat(const rsx_array_layout* l, u32 vi, float out[4])
+{
+    u32 address = l->base + vi * l->stride;
+    if (!l->local) address = cellGcmResolveLocated(0, address);
+    rsx_decode_array(vm_base + address, l->type, l->size, 0, NULL, out);
 }
