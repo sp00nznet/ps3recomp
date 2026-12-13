@@ -83,6 +83,143 @@ static int rsx_dxbc_same(const rsx_dxbc_header *a, const rsx_dxbc_header *b)
     x.bytecode_hash = y.bytecode_hash = 0;
     return memcmp(&x, &y, sizeof x) == 0;
 }
+#define RSX_DXBC_INITIAL_SLOTS 4096u
+#define RSX_DXBC_INITIAL_BUDGET (64u * 1024u * 1024u)
+typedef struct {
+    rsx_dxbc_header header;
+    uint64_t key;
+    unsigned char *data;
+    int local;
+} rsx_dxbc_initial_entry;
+static rsx_dxbc_initial_entry rsx_dxbc_initial[RSX_DXBC_INITIAL_SLOTS];
+static unsigned rsx_dxbc_initial_count;
+static int rsx_dxbc_static_complete;
+
+static rsx_dxbc_initial_entry *rsx_dxbc_initial_slot(uint64_t key)
+{
+    size_t i = key & (RSX_DXBC_INITIAL_SLOTS - 1);
+    while (rsx_dxbc_initial[i].data && rsx_dxbc_initial[i].key != key)
+        i = (i + 1) & (RSX_DXBC_INITIAL_SLOTS - 1);
+    return &rsx_dxbc_initial[i];
+}
+
+static void rsx_dxbc_preload_clear(void)
+{
+    for (size_t i = 0; i < RSX_DXBC_INITIAL_SLOTS; ++i) {
+        free(rsx_dxbc_initial[i].data);
+        rsx_dxbc_initial[i].data = NULL;
+    }
+    rsx_dxbc_initial_count = 0;
+    rsx_dxbc_static_complete = 0;
+}
+
+static size_t rsx_dxbc_preload_file(const char *path, uint64_t key, size_t remaining, int local)
+{
+    rsx_dxbc_initial_entry *entry = rsx_dxbc_initial_slot(key);
+    if (entry->data)
+        return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return 0;
+    rsx_dxbc_header h, expected;
+    size_t used = 0;
+    if (fread(&h, 1, sizeof h, file) == sizeof h && h.bytecode_size >= 4 &&
+        h.bytecode_size <= RSX_DXBC_LIMIT && memchr(h.entry, 0, sizeof h.entry) &&
+        memchr(h.target, 0, sizeof h.target) &&
+        rsx_dxbc_identity(&expected, h.source_size, h.entry, h.target, h.flags1, h.flags2) &&
+        rsx_dxbc_same(&h, &expected)) {
+        const size_t len = (size_t)h.source_size + h.bytecode_size;
+        unsigned char *data = len <= remaining ? malloc(len) : NULL;
+        if (data && fread(data, 1, len, file) == len && fgetc(file) == EOF && !ferror(file) &&
+            !memcmp(data + h.source_size, "DXBC", 4) &&
+            rsx_dxbc_hash(data, len - h.bytecode_size,
+                          rsx_dxbc_hash(&expected, sizeof expected, UINT64_C(14695981039346656037))) ==
+                key &&
+            rsx_dxbc_hash(data + h.source_size, h.bytecode_size, UINT64_C(14695981039346656037)) ==
+                h.bytecode_hash) {
+            *entry = (rsx_dxbc_initial_entry){h, key, data, local};
+            used = len;
+        } else {
+            free(data);
+        }
+    }
+    fclose(file);
+    return used;
+}
+
+/* The shipped pack has first claim on the shared snapshot budget. If its
+ * enumeration is incomplete, keep its disk lookup ahead of any local hit. */
+static int rsx_dxbc_preload_dir(const char *dir, const char *suffix, int local, size_t *bytes)
+{
+    if (!dir || !*dir)
+        return 1;
+    char path[MAX_PATH];
+    const int prefix = snprintf(path, sizeof path, "%s%s/", dir, suffix);
+    if (prefix <= 0 || prefix + 25 >= (int)sizeof path)
+        return 0;
+    memcpy(path + prefix, "dxbc-*.bin", sizeof "dxbc-*.bin");
+    WIN32_FIND_DATAA item;
+    HANDLE find = FindFirstFileA(path, &item);
+    DWORD end = GetLastError();
+    int complete = 1;
+    if (find != INVALID_HANDLE_VALUE) {
+        end = ERROR_SUCCESS;
+        for (unsigned scanned = 0;
+             scanned < 2 * RSX_DXBC_INITIAL_SLOTS && rsx_dxbc_initial_count < RSX_DXBC_INITIAL_SLOTS / 2 &&
+             *bytes < RSX_DXBC_INITIAL_BUDGET;
+             ++scanned) {
+            const char *name = item.cFileName;
+            if (!(item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && strlen(name) == 25 &&
+                !strncmp(name, "dxbc-", 5) && !strcmp(name + 21, ".bin") &&
+                strspn(name + 5, "0123456789abcdef") == 16) {
+                memcpy(path + prefix, name, 26);
+                const size_t size = rsx_dxbc_preload_file(path, strtoull(name + 5, NULL, 16),
+                                                          RSX_DXBC_INITIAL_BUDGET - *bytes, local);
+                *bytes += size;
+                rsx_dxbc_initial_count += size != 0;
+                if (!size)
+                    complete = 0;
+            }
+            if (!FindNextFileA(find, &item)) {
+                end = GetLastError();
+                break;
+            }
+        }
+        FindClose(find);
+    }
+    return complete &&
+           (end == ERROR_NO_MORE_FILES || end == ERROR_FILE_NOT_FOUND || end == ERROR_PATH_NOT_FOUND);
+}
+
+static void rsx_dxbc_preload_initial(void)
+{
+    const char *flag = getenv("PS3RECOMP_D3D12_DXBC_PRELOAD");
+    const char *disabled = getenv("PS3RECOMP_D3D12_SHADER_CACHE_DISABLE");
+    if (!flag || strcmp(flag, "1") || (disabled && atoi(disabled)))
+        return;
+    size_t bytes = 0;
+    rsx_dxbc_static_complete =
+        rsx_dxbc_preload_dir(getenv("PS3RECOMP_D3D12_INITIAL_CACHE"), "/dxbc-v2", 0, &bytes);
+    rsx_dxbc_preload_dir(getenv("PS3RECOMP_D3D12_SHADER_CACHE"), "", 1, &bytes);
+}
+
+static const rsx_dxbc_initial_entry *rsx_dxbc_preloaded(const rsx_dxbc_header *want, const void *source,
+                                                        uint64_t key)
+{
+    if (!rsx_dxbc_initial_count)
+        return NULL;
+    const rsx_dxbc_initial_entry *e = rsx_dxbc_initial_slot(key);
+    return e->data && rsx_dxbc_same(&e->header, want) && !memcmp(e->data, source, want->source_size) ? e
+                                                                                                     : NULL;
+}
+
+static int rsx_dxbc_copy_preloaded(const rsx_dxbc_initial_entry *entry, size_t len, ID3DBlob **code)
+{
+    if (!entry || FAILED(D3DCreateBlob(entry->header.bytecode_size, code)))
+        return 0;
+    memcpy((*code)->lpVtbl->GetBufferPointer(*code), entry->data + len, entry->header.bytecode_size);
+    return 1;
+}
 static ID3DBlob *rsx_dxbc_read(const char *path, const rsx_dxbc_header *want, const void *source)
 {
     FILE *f = fopen(path, "rb");
@@ -170,12 +307,18 @@ static HRESULT rsx_d3d12_compile_cached(LPCVOID source, SIZE_T len, LPCSTR name,
         }
     }
     char path[MAX_PATH] = {0};
+    const rsx_dxbc_initial_entry *preload = rsx_dxbc_preloaded(&h, source, key);
+    if (preload && (!preload->local || rsx_dxbc_static_complete))
+        rsx_dxbc_copy_preloaded(preload, len, code);
     if (!*code && initial && *initial) {
         char seed[MAX_PATH];
         int n =
             snprintf(seed, sizeof seed, "%s/dxbc-v2/dxbc-%016llx.bin", initial, (unsigned long long)key);
         if (n > 0 && n < (int)sizeof seed)
             *code = rsx_dxbc_read(seed, &h, source);
+    }
+    if (!*code && preload && preload->local && !rsx_dxbc_static_complete) {
+        rsx_dxbc_copy_preloaded(preload, len, code);
     }
     if (!*code && dir && *dir) {
         CreateDirectoryA(dir, NULL);

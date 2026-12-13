@@ -8006,6 +8006,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
     rsx_set_backend(&s_d3d12_backend);
 
+    rsx_dxbc_preload_initial();
     s_d3d.initialized = 1;
     s_d3d.last_fps_time = GetTickCount64();
 
@@ -8019,6 +8020,7 @@ void rsx_d3d12_backend_shutdown(void)
 
     wait_for_gpu();
 
+    rsx_dxbc_preload_clear();
     rsx_dxbc_clear();
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {

@@ -97,6 +97,26 @@ int main(void)
     }
     assert(compiles == 10);
     rsx_dxbc_clear();
+    assert(CreateDirectoryA("dxbc-v2", NULL));
+    char seed[MAX_PATH];
+    snprintf(seed, sizeof seed, "dxbc-v2/dxbc-%016llx.bin", (unsigned long long)key);
+    assert(MoveFileA(path, seed));
+    _putenv_s("PS3RECOMP_D3D12_INITIAL_CACHE", ".");
+    _putenv_s("PS3RECOMP_D3D12_DXBC_PRELOAD", "1");
+    assert(!rsx_dxbc_preload_file(seed, key, 1, 0));
+    rsx_dxbc_preload_initial();
+    assert(rsx_dxbc_initial_count == 4 && rsx_dxbc_static_complete);
+    assert(DeleteFileA(seed));
+    assert(MoveFileA(dir, "hidden"));
+    compile_ok(source, 0, "ps_5_0");
+    compile_ok(source, 0, "ps_4_0");
+    assert(compiles == 10);
+    rsx_dxbc_clear();
+    rsx_dxbc_preload_clear();
+    assert(!rsx_dxbc_initial_count);
+    compile_ok(source, 0, "ps_5_0");
+    assert(compiles == 11);
+    rsx_dxbc_clear();
     puts("PASS exact source/flags/profile, memory/disk reuse, corrupted/truncated cache fallback and "
          "compile errors");
     return 0;
