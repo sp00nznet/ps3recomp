@@ -2877,6 +2877,8 @@ static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
     }
 }
 
+#include "rsx_d3d12_bc_heap.h"
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch_arg)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
@@ -3063,6 +3065,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * crashes. */
     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube || t->pitch != pitch_arg)) {
         t->res->lpVtbl->Release(t->res); t->res = NULL;
+        bc_heap_detach(slot);
         if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
     }
     if (!t->res) {
@@ -3074,7 +3077,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         td.MipLevels = 1;
         td.Format = dxfmt; td.SampleDesc.Count = 1;
         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        if (FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
+        if (!(dxt && !cube && bc_heap_enabled() && bc_heap_place(slot, &td, &t->res)) &&
+            FAILED(s_d3d.device->lpVtbl->CreateCommittedResource(
                 s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                 &IID_ID3D12Resource, (void**)&t->res)))
@@ -8017,6 +8021,7 @@ void rsx_d3d12_backend_shutdown(void)
     if (!s_d3d.initialized) return;
 
     wait_for_gpu();
+    bc_heap_release_all();
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
