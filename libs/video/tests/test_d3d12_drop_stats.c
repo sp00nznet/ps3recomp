@@ -34,6 +34,14 @@ static int failures, checks;
 static void check_texture_changes(void)
 {
     u8 bytes[8193] = {0};
+#ifdef PS3RECOMP_D3D12_XXH3
+    for (u32 i = 0; i < sizeof bytes; ++i) bytes[i] = (u8)(i * 43u);
+    int identical = 1;
+    for (u32 n = 0; n <= 8192; ++n)
+        if (tex_csum(bytes + 1, n) != XXH3_64bits(bytes + 1, n)) identical = 0;
+    CHECK(identical, "dispatched XXH3 matches the baseline at all lengths");
+    memset(bytes, 0, sizeof bytes);
+#endif
     const u64 before = tex_csum(bytes, 8192);
     bytes[5] = 1;  /* skipped by the old 8-byte step */
     CHECK(tex_csum(bytes, 8192) != before, "an edit between samples changes the key");

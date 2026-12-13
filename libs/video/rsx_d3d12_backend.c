@@ -2838,11 +2838,45 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
  * NV40 layout (matches RPCS3 convert_linear_swizzle). POT dims only, which is
  * what the hardware requires for swizzled textures. */
 
+#ifdef PS3RECOMP_D3D12_XXH3
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#if XXH_VERSION_NUMBER < 800
+#error "Texture checks require the stable XXH3 API (xxHash 0.8.0+)"
+#endif
+#ifdef PS3RECOMP_XXH3_AVX512
+#include <intrin.h>
+extern u64 rsx_texture_hash_avx512(const void* src, size_t n);
+
+static int vp_can_hash_avx512(void)
+{
+    int regs[4];
+    __cpuidex(regs, 0, 0);
+    if (regs[0] < 7) return 0;
+    __cpuidex(regs, 1, 0);
+    /* AVX and OSXSAVE, then XMM, YMM, opmask and both ZMM states. */
+    if ((regs[2] & 0x18000000) != 0x18000000 || (_xgetbv(0) & 0xe6) != 0xe6)
+        return 0;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & 0x10020) == 0x10020; /* AVX2 and AVX-512F */
+}
+#endif
+#endif
+
 /* Check every source byte read by the level-zero decode, including a
  * partial final word. Padding is not image data. A 64-bit fingerprint
  * reduces accidental collisions but is not a byte-for-byte comparison. */
 static u64 tex_csum(const u8* base, u32 nbytes)
 {
+#ifdef PS3RECOMP_D3D12_XXH3
+#ifdef PS3RECOMP_XXH3_AVX512
+    /* The render thread owns the slot cache. Leave small rows inline. */
+    static int wide = -1;
+    if (wide < 0) wide = vp_can_hash_avx512();
+    if (wide && nbytes > 240) return rsx_texture_hash_avx512(base, nbytes);
+#endif
+    return XXH3_64bits(base, nbytes);
+#else
     u64 hash = 14695981039346656037ull;
     while (nbytes >= sizeof(u64)) {
         u64 word;
@@ -2854,6 +2888,7 @@ static u64 tex_csum(const u8* base, u32 nbytes)
     for (u32 i = 0; i < nbytes; ++i)
         hash = (hash ^ base[i]) * 1099511628211ull;
     return hash;
+#endif
 }
 
 /* Validate the last row before narrowing. A linear pitch can be much
