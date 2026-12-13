@@ -14,7 +14,7 @@ static D3D12_TEXTURE_ADDRESS_MODE rsx_wrap(u32 w)
 
 /* Sampler from the guest's TEXTURE_ADDRESS (wrap S [3:0], T [11:8], R [19:16]),
  * TEXTURE_FILTER (LOD bias [12:0] signed x/256, min [18:16], mag [26:24]) and
- * TEXTURE_CONTROL0 (max anisotropy [6:4]) and BORDER_COLOR (ARGB). */
+ * TEXTURE_CONTROL0 (min/max LOD [30:19]/[18:7], max anisotropy [6:4]) and BORDER_COLOR (ARGB). */
 static void rsx_sampler_desc(const u32 k[4], D3D12_SAMPLER_DESC* s)
 {
     const u32 addr = k[0], filter = k[1], ctrl0 = k[2], border = k[3];

@@ -2127,8 +2127,10 @@ static void vp_sampler_defaults(void)
 static int vp_sampler(const D3D12DrawRecord* dr, int u)
 {
     if (!dr->tex[u].set) return u == 0 ? 0 : 1;
+    /* Include both 4.8 LOD bounds (bits 7..30) in the key passed to
+     * rsx_sampler_desc. Enable and the low four bits do not affect it. */
     const u32 k[4] = { dr->tex[u].addr & 0x000F0F0Fu, dr->tex[u].filter & 0x07071FFFu,
-                       dr->tex[u].ctrl0 & 0x70u, dr->tex[u].border };
+                       dr->tex[u].ctrl0 & 0x7FFFFFF0u, dr->tex[u].border };
     for (u32 i = 2; i < s_d3d.samp_n; i++)
         if (!memcmp(s_d3d.samp_key[i], k, sizeof k)) return (int)i;
     if (s_d3d.samp_n >= 2048) return u == 0 ? 0 : 1;

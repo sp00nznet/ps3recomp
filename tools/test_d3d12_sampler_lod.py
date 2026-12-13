@@ -7,9 +7,13 @@ if os.name != 'nt':
     raise SystemExit(0)
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='sampler-lod-') as tmp:
+    backend = (root/'libs/video/rsx_d3d12_backend.c').read_text(encoding='utf-8')
+    start = backend.index('static void vp_sampler_defaults(void)\n{')
+    end = backend.index('\n}', backend.index('static int vp_sampler(', start)) + 2
+    (Path(tmp)/'sampler_lookup.inc').write_text(backend[start:end], encoding='utf-8')
     binary = Path(tmp)/'test.exe'
     subprocess.run([os.environ.get('CC', 'clang-cl'), '/nologo', '/W4', '/UNDEBUG',
-        '/I'+str(root/'libs/video'), str(root/'libs/video/tests/test_d3d12_sampler.c'),
+        '/I'+tmp, '/I'+str(root/'libs/video'), str(root/'libs/video/tests/test_d3d12_sampler.c'),
         '/Fe:'+str(binary)], cwd=tmp, env=environ(), check=True)
     subprocess.run([str(binary)], cwd=tmp, check=True, timeout=30)
-    print('PASS base-only, full-chain, fractional, non-mip and inverted LOD ranges')
+    print('PASS sampler key isolation, defaults, full heap, base-only, full-chain, fractional, non-mip and inverted LOD ranges')
