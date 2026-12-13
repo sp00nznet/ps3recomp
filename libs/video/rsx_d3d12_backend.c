@@ -6516,11 +6516,31 @@ static void vs_arrays(const rsx_state* st, u32 prim, u32 count)
     vs_attrs(st);
 }
 
+static rsx_array_layout s_vp_layout[16];
+static int s_vp_layout_active;
+
+static void vp_prepare_layout(const rsx_state* st)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* option = getenv("PS3RECOMP_D3D12_VERTEX_LAYOUT");
+        enabled = option && !strcmp(option, "1");
+    }
+    s_vp_layout_active = enabled && st && vm_base;
+#ifdef NV4097_INLINE_ARRAY
+    if (st && st->inline_stride) s_vp_layout_active = 0;
+#endif
+    if (s_vp_layout_active) rsx_prepare_nonfloat(st, s_vp_layout);
+}
+
 static void read_vp_vertex(const rsx_state* state, u32 vi, VPSlot* out16)
 {
     if (s_vs_on > 0) s_vs.conv++;
     for (int i = 0; i < 16; i++) {
-        rsx_fetch_attrib(state, i, vi, out16[i].v);
+        if (s_vp_layout_active && s_vp_layout[i].stride)
+            rsx_fetch_nonfloat(&s_vp_layout[i], vi, out16[i].v);
+        else
+            rsx_fetch_attrib(state, i, vi, out16[i].v);
         if (i == 0) {
             const rsx_vertex_attrib* a = &state->vertex_attribs[0];
             u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
@@ -7294,6 +7314,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
 
     if (!s_d3d.pipeline_ready || !s_d3d.vb_mapped) D3D12_DROP(D3D12_DROP_NOT_READY);
     if (count == 0 || count > MAX_VERTICES) D3D12_DROP(D3D12_DROP_BAD_COUNT);
+    vp_prepare_layout(s_d3d.current_rsx_state);
     vs_arrays(s_d3d.current_rsx_state, primitive, count);
 
     /* QUADS (prim 8) have no D3D12 topology; expand to a triangle list.
@@ -7565,6 +7586,7 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
      * list. Other primitives are skipped rather than drawn wrong. */
     u32 emitted = 0;
     u32 rec = s_d3d.vp_vb_offset;
+    vp_prepare_layout(s_d3d.current_rsx_state);
     const long long vs_t0 = vs_begin_indexed(s_d3d.current_rsx_state, primitive, first, count);
     int ix_used = 0, ix_cont = 0;
     const u32 ib0 = s_d3d.vp_ib_offset;

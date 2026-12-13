@@ -68,6 +68,13 @@ float rsx_rd_half_be(const u8* p);  /* 2-byte IEEE half -> float  */
  */
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4]);
 
+/* Rebuild per draw. A zero stride means use rsx_fetch_attrib instead. */
+typedef struct {
+    u32 base, stride, size, type, local;
+} rsx_array_layout;
+void rsx_prepare_nonfloat(const rsx_state* st, rsx_array_layout layout[16]);
+void rsx_fetch_nonfloat(const rsx_array_layout* l, u32 vi, float out[4]);
+
 #ifdef __cplusplus
 }
 #endif
