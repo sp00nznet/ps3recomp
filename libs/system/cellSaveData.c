@@ -864,25 +864,34 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
                                 CellSaveDataStatCallback funcStat,
                                 CellSaveDataFileCallback funcFile,
-                                void* userdata);
+                                void* userdata, int* was_new);
 
-static s32 savedata_execute(const char* dirName, int is_save,
+static s32 savedata_execute_ex(const char* dirName, int is_save,
                              CellSaveDataSetBuf* setBuf,
                              CellSaveDataStatCallback funcStat,
                              CellSaveDataFileCallback funcFile,
-                             void* userdata)
+                             void* userdata, int* was_new)
 {
     __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
-    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
+    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata, was_new);
     __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
     return r;
+}
+
+static s32 savedata_execute(const char* dirName, int is_save,
+                            CellSaveDataSetBuf* setBuf,
+                            CellSaveDataStatCallback funcStat,
+                            CellSaveDataFileCallback funcFile,
+                            void* userdata)
+{
+    return savedata_execute_ex(dirName, is_save, setBuf, funcStat, funcFile, userdata, NULL);
 }
 
 static s32 savedata_execute_run(const char* dirName, int is_save,
                                 CellSaveDataSetBuf* setBuf,
                                 CellSaveDataStatCallback funcStat,
                                 CellSaveDataFileCallback funcFile,
-                                void* userdata)
+                                void* userdata, int* was_new)
 {
     if (!dirName || !funcStat)
         return CELL_SAVEDATA_ERROR_PARAM;
@@ -891,6 +900,7 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     build_save_path(save_path, sizeof(save_path), dirName);
 
     int is_new = !dir_has_save(save_path);
+    if (was_new) *was_new = is_new;
 
     printf("[cellSaveData] %s dir='%s' (new=%d)\n",
            is_save ? "SAVE" : "LOAD", dirName, is_new);
@@ -1326,26 +1336,15 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
      * into guest BE memory and dispatch through g_ps3_guest_caller.
      * Even on first-run-no-data, the game observes funcStat fire with
      * isNewData=1 so its title state machine can advance. */
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
-    /* Full sequence: funcStat, then the funcFile loop that reads the files.
-     * Stopping after funcStat (OK_NEXT) left a title with a save on disk
-     * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
-     *
-     * flОw first-boot: its funcStat returns ERR_NODATA on a new profile
-     * (isNewData=1). The callback already ran and told the game "no save",
-     * so report AutoLoad as CELL_OK -- an ERROR return leaves the title
-     * parked in MODE_AUTO_LOAD (no app loop, no flips).
-     * Per the SDK the correct return here is CELL_SAVEDATA_ERROR_NODATA,
-     * and a real title handles it; that flОw does not is a bug somewhere in
-     * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
-     * compat return until that is understood -- it was dropped once already
-     * in the fold merge and cost a boot regression. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+    /* Use the same slot state passed to funcStat. A file callback may
+     * report missing data for an existing slot. That is not a first boot. */
+    int was_new = 0;
+    s32 r = savedata_execute_ex(dirName, 0, setBuf, funcStat, funcFile, userdata, &was_new);
+    if (was_new && r == CELL_SAVEDATA_ERROR_NODATA) {
+        const char* compat = getenv("PS3_SAVEDATA_AUTOLOAD_NODATA_OK");
+        if (compat && !strcmp(compat, "1")) return CELL_OK;
+    }
+    return r;
 }
 
 s32 cellSaveDataDelete2(u32 container)
@@ -1468,8 +1467,8 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
     int is_new = !dir_has_save(save_path);
 
     (void)is_new;
-    /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
-     * return (it calls this old non-_2 variant). */
+    /* flOw calls this legacy non-_2 entry. Retain its first-boot compatibility
+     * return independently of AutoLoad2 and its opt-in environment variable. */
     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
     return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
 }
