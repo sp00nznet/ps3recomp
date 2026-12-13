@@ -1,5 +1,11 @@
 # Task2 HLE lifecycle and evidence
 
+Enable with CMake **-DPS3RECOMP_SPURS_TASK2=ON** on the runtime build
+(or define PS3RECOMP_SPURS_TASK2=1 when compiling runtime sources directly).
+By default CreateTaskset2 and CreateTask2 follow the legacy path with the
+128-byte attribute footprint and SPU exit array. The three additional PPU
+calls return TASK_ERROR_NOSYS. The host fixture exercises both builds.
+
 This revision implements the three #786 entry points for the existing direct
 SPU-task backend: CreateTask2WithBinInfo, JoinTask2 and DestroyTaskset2. It also
 repairs their CreateTask2 and Taskset2 construction/Attribute2 dependencies. The prior limited

@@ -155,6 +155,11 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+option(PS3RECOMP_SPURS_TASK2 "Use the transactional SPURS Task2 backend" OFF)
+if(PS3RECOMP_SPURS_TASK2)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_TASK2=1)
+endif()
+
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)

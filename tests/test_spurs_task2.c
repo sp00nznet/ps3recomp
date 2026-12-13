@@ -498,6 +498,21 @@ int main(int argc, char** argv)
 {
     (void)argv;
     vm_base = calloc(1, ppu_vm_size); assert(vm_base);
+#if !defined(PS3RECOMP_SPURS_TASK2) || !PS3RECOMP_SPURS_TASK2
+    vm_base[0x8080] = 0xA5;
+    assert(_cellSpursTasksetAttribute2Initialize(0x8000, 1) == 0);
+    assert(vm_base[0x8080] == 0xA5);
+    s_inst[0].ea = 0xB000;
+    assert(cellSpursCreateTaskset2((CellSpurs*)0xB000, (CellSpursTaskset*)0x1000, 0) == 0);
+    assert(!spu_taskset2_known(0x1000));
+    spu_taskset2_set_exit(0x1000, 0, 1, 0x12345678);
+    assert(vm_read32(0x2988) == 0x12345678 && vm_base[0x298F] == 2);
+    assert((u32)cellSpursCreateTask2WithBinInfo(0x1000,0,0,0,0,0,0) == CELL_SPURS_TASK_ERROR_NOSYS);
+    assert((u32)cellSpursJoinTask2(0x1000,0,0) == CELL_SPURS_TASK_ERROR_NOSYS);
+    assert((u32)cellSpursDestroyTaskset2(0x1000) == CELL_SPURS_TASK_ERROR_NOSYS);
+    free(vm_base);
+    return 0;
+#endif
     checked = CreateEvent(NULL, TRUE, FALSE, NULL);
     allow_dispatch = CreateEvent(NULL, TRUE, FALSE, NULL);
     dispatch_ready = CreateEvent(NULL, TRUE, FALSE, NULL);
