@@ -2321,10 +2321,23 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
     return mask;
 }
 
+/* Read once on the D3D12 thread. The default preserves the original
+ * dependency rule for both the current and non-current depth surfaces. */
+static int depth_feedback_enabled(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* value = getenv("PS3RECOMP_D3D12_DEPTH_FEEDBACK");
+        enabled = value && !strcmp(value, "1");
+    }
+    return enabled;
+}
+
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
                                           u32 cube_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs, u32* sampled_units)
 {
+    u32 fp_extent;
     if (sampled_units) *sampled_units = 0xFFFFu; /* conservative failure fallback */
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;   /* 0: a depth-only pass */
     if (rtfmt == 0) rtfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2356,6 +2369,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         u32 usz = rsx_fp_program_size(vm_base + off, 4096);
         if (usz == 0) usz = 64;
         s_perf_pso_hashbytes += (int)usz;
+        fp_extent = usz;
         static int consts_inline = -1;
         if (consts_inline < 0) { const char* e = getenv("FP_CONSTBUF");
                                  consts_inline = (e && e[0] == '0') ? 1 : 0; }
@@ -2777,7 +2791,13 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         memmove(&s_d3d.vp_fp[0], &s_d3d.vp_fp[1], sizeof(VPFPEntry) * (VP_FP_CACHE - 1));
         s_d3d.vp_fp_n = VP_FP_CACHE - 1;
     }
-    const u32 units = rsx_fp_texture_units(vm_base + off, 4096);
+    /* Follow the size used by this PSO, including END past 4 KiB on
+     * long-program builds. A legacy size fallback of 64 without an END
+     * cannot establish the dependency mask, so keep all units live. */
+    u32 units = 0xFFFFu;
+    if (depth_feedback_enabled() &&
+        (fp_extent != 64 || rsx_fp_program_size(vm_base + off, fp_extent)))
+        units = rsx_fp_texture_units(vm_base + off, fp_extent);
     s_d3d.vp_fp[s_d3d.vp_fp_n].sampled_units = units;
     if (sampled_units) *sampled_units = units;
     s_d3d.vp_fp[s_d3d.vp_fp_n].fp_addr = fp_addr;
@@ -5313,7 +5333,9 @@ static void render_frame(void)
                      * geometry (visible as false contours on animated models).
                      * Only actual FP reads are dependencies; enabled but unused
                      * texture registers must not trigger a copy per geometry draw. */
-                    if (!(dr->fp_sampled_units & (1u << _u)) || ds < 0 ||
+                    if (ds < 0 ||
+                        (depth_feedback_enabled() ? !(dr->fp_sampled_units & (1u << _u))
+                                                  : ds == cur_z) ||
                         s_d3d.off_ds[ds].conv_gen == s_d3d.off_ds[ds].gen)
                         continue;
                     ds_convert(ds, dr->tex_rt[_u]);
