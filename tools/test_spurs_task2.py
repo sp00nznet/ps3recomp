@@ -102,6 +102,7 @@ with tempfile.TemporaryDirectory(prefix='spurs-task2-') as tmp:
         subprocess.run([str(binary)], cwd=temp, env=environ(), check=True, timeout=15)
         print('PASS: compatibility Taskset2 footprint, exit code and disabled entry points')
     command.insert(1, '-DPS3RECOMP_SPURS_TASK2=1')
+    command.insert(1, '-DPS3RECOMP_SPURS_OWNER_PORTS=1')
     subprocess.run(command, cwd=temp, env=environ(), check=True)
     if args.negative_control:
         try:

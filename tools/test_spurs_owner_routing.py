@@ -44,6 +44,7 @@ with tempfile.TemporaryDirectory(prefix='spurs-owner-routing-') as directory:
         commands = [common + ['-c', str(event), '-Dsys_event_flag_set=audit_unused_flag_set', '-o', str(obj)],
                     common + [str(test), str(obj), '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections', '-o', str(binary)]]
     for command in commands:
+        command.insert(1, '-DPS3RECOMP_SPURS_OWNER_PORTS=1')
         subprocess.run(command, cwd=temp, env=env, check=True)
     cases = ['single', 'distinct-ports', 'same-static', 'same-dynamic', 'reverse-order', 'throw-collision',
              'duplicate-no-mutation', 'detach', 'finalize-helper', 'finalized-sender', 'reuse-with-detach',

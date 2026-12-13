@@ -913,6 +913,19 @@ static int port_binding(u32 owner, u32 port)
     return -1;
 }
 
+/* Keep delivery and detach owner-checked even with a global namespace. */
+static int spurs_port_in_use(u32 owner, u32 port)
+{
+#if defined(PS3RECOMP_SPURS_OWNER_PORTS) && PS3RECOMP_SPURS_OWNER_PORTS
+    return port_binding(owner, port) >= 0;
+#else
+    (void)owner;
+    for (size_t i = 0; i < s_spurs_event_queue_n; ++i)
+        if (s_spurs_ports[i].port == port) return 1;
+    return 0;
+#endif
+}
+
 /* Release only queues that have no surviving owner. A shared queue still has
  * a producer after one of its SPURS instances has stopped. */
 static void spurs_cancel_attached_queues(u32 owner)
@@ -955,10 +968,10 @@ s32 cellSpursAttachLv2EventQueue(CellSpurs* spurs, u32 queue, u8* port, s32 isDy
     if (isDynamic) {
         for (u32 i = 0; i < 64; ++i) {
             p = (16 + i) % 64;
-            if (port_binding(owner, p) < 0) break;
+            if (!spurs_port_in_use(owner, p)) break;
         }
     }
-    if (port_binding(owner, p) >= 0) {
+    if (spurs_port_in_use(owner, p)) {
         ReleaseSRWLockExclusive(&s_spurs_queue_lock);
         return CELL_SPURS_CORE_ERROR_BUSY;
     }

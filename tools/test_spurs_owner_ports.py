@@ -26,3 +26,6 @@ with tempfile.TemporaryDirectory(prefix='spurs-owner-ports-') as directory:
                    '-pthread', '-o', str(binary)]
     subprocess.run(command, cwd=temp, env=env, check=True)
     subprocess.run([str(binary)], cwd=temp, check=True, timeout=15)
+    command.insert(1, '-DPS3RECOMP_SPURS_OWNER_PORTS=1')
+    subprocess.run(command, cwd=temp, env=env, check=True)
+    subprocess.run([str(binary)], cwd=temp, check=True, timeout=15)

@@ -160,6 +160,11 @@ if(PS3RECOMP_SPURS_TASK2)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_TASK2=1)
 endif()
 
+option(PS3RECOMP_SPURS_OWNER_PORTS "Allow per-instance SPURS event port namespaces" OFF)
+if(PS3RECOMP_SPURS_OWNER_PORTS)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_OWNER_PORTS=1)
+endif()
+
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)
