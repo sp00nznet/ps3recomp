@@ -1912,7 +1912,6 @@ static void compile_vp(void)
  * hardcoded pixel shaders for draws whose FP we can translate -- e.g.
  * gcm/cube's plasma FP `c = tex2D(t0, uv).x; out = (c, 0, c, 1)`. */
 #include "rsx_fp_decompiler.h"
-#include "rsx_d3d12_fp_size.h"
 
 /* Hash + compile the CURRENT rsx_state vertex program into the VS cache;
  * returns the cache slot (or -1). Called at draw-record time so each draw
@@ -2320,7 +2319,11 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
     return mask;
 }
 
-static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+#include "rsx_d3d12_fp_size.h"
+#include "rsx_d3d12_prepared.h"
+
+static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
+                                          int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                           DXGI_FORMAT rtfmt, u32 ctrl, u32 cmask, u32 cull,
                                           u32 cube_mask, u32 unnorm_mask, const u32 unnorm_dim[16][3], u64 zs)
 {
@@ -2344,27 +2347,47 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     u32 off = cellGcmResolveLocated((fp_addr & 0x3u) == 1, fp_addr & ~0x3u);
     if (off == 0xFFFFFFFFu) return NULL;
 
+    const u8* program = vm_base + off;
+    PreparedKey key;
+    u32 available = (u32)((0x100000000ull - off < RSX_D3D12_FP_MAX_BYTES) ?
+                         0x100000000ull - off : RSX_D3D12_FP_MAX_BYTES);
+    if (prepared) {
+        available = prepared_readable(program, available);
+        key = (PreparedKey){vsb, vs_idx, nrt, vs_hash, s_d3d.vp_gen, off,
+                            blend, (u32)rtfmt, ctrl, cmask, cull, cube_mask, unnorm_mask, zs, {{0}}};
+        if (unnorm_mask) memcpy(key.dimensions, unnorm_dim, sizeof key.dimensions);
+        if (!capture && prepared_matches(prepared, &key, program, available))
+            return prepared->pso;
+    }
+    if (!capture) prepared = NULL;
+
     /* Content hash: inline constants are patched in place per frame (wave's
      * stamp), so identity is the BYTES, not the address. */
     /* Hash the CODE, not the constants: with fp_k[] hoisted into the per-draw
      * constant buffer the compiled shader is invariant under constant changes,
      * so hashing them made the pipeline key move every draw. */
-    const u32 usz = d3d12_fp_size_bounded(vm_base + off,
-        (u32)((0x100000000ull - off < RSX_D3D12_FP_MAX_BYTES) ?
-            0x100000000ull - off : RSX_D3D12_FP_MAX_BYTES));
+    if (!available) return NULL;
+    const u32 usz = d3d12_fp_size_bounded(program, available);
     if (!usz) return NULL;
     u32 uhash;
     {
+        if (prepared) {
+            if (prepared_snapshot(prepared, &key, program, usz)) {
+                program = prepared->code;
+            } else prepared = NULL;
+        }
         s_perf_pso_hashbytes += (int)usz;
         static int consts_inline = -1;
         if (consts_inline < 0) { const char* e = getenv("FP_CONSTBUF");
                                  consts_inline = (e && e[0] == '0') ? 1 : 0; }
-        if (consts_inline) {
+        /* The legacy literal emitter bakes constants into HLSL. Include
+         * them on both lookups when prepared reuse is requested. */
+        if (consts_inline || prepared_enabled()) {
             uhash = 2166136261u;
-            const u8* up = vm_base + off;
+            const u8* up = program;
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
         } else {
-            uhash = rsx_fp_code_hash(vm_base + off, usz);
+            uhash = rsx_fp_code_hash(program, usz);
         }
     }
 
@@ -2387,7 +2410,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
             s_d3d.vp_fp[i].unnorm_mask == unnorm_mask &&
             (!unnorm_mask || memcmp(s_d3d.vp_fp[i].unnorm_dim, unnorm_dim, sizeof(s_d3d.vp_fp[i].unnorm_dim)) == 0))
-            return s_d3d.vp_fp[i].pso;
+            return prepared_keep(prepared, s_d3d.vp_fp[i].pso);
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -2450,7 +2473,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     static int ctrl_auto = -1;
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
-    int n = rsx_fp_decompile(vm_base + off, usz, fp_ctrl, hlsl, sizeof(hlsl));
+    int n = rsx_fp_decompile(program, usz, fp_ctrl, hlsl, sizeof(hlsl));
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
     if (unnorm_mask) {
         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, 0);
@@ -2467,9 +2490,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
       if (PS3_LOG_FIRST(_d, _cap)) {
         FILE* f = fopen("fp_dump.hlsl", _d==1 ? "w" : "a");
         if (f) {
-            const u8* uc = vm_base + off;
+            const u8* uc = program;
             fprintf(f, "/* fp_addr=0x%08X vmoff=0x%08X raw:", fp_addr, off);
-            for (int _b = 0; _b < 32; _b++) fprintf(f, " %02X", uc[_b]);
+            for (u32 _b = 0; _b < 32 && _b < usz; _b++) fprintf(f, " %02X", uc[_b]);
             fprintf(f, " */\n%s\n", hlsl); fclose(f);
         } } }
 
@@ -2794,7 +2817,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
     s_d3d.vp_fp_n++;
-    return pso;
+    return prepared_keep(prepared, pso);
 }
 
 /* Upload the guest texture for a VP draw into a per-frame texture slot
@@ -4608,6 +4631,7 @@ static void render_frame(void)
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
     wait_for_gpu();
+    prepared_release(0);
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
@@ -5092,7 +5116,7 @@ static void render_frame(void)
         double _ps0 = perf_on() ? perf_now() : 0.0;
         u32 unnorm_dim[16][3];
         u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
-        if (dr->fp_addr) vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
+        if (dr->fp_addr) vp_get_fp_pso(prepared_at(_d, 1), 1, dr->vs_idx, dr->fp_addr, dr->blend_key,
                                        dr_num_rts(dr),
                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -5477,7 +5501,7 @@ static void render_frame(void)
                 u32 unnorm_dim[16][3];
                 u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
                 ID3D12PipelineState* dpso =
-                    dr->fp_addr ? vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
+                    dr->fp_addr ? vp_get_fp_pso(prepared_at(d, 0), 0, dr->vs_idx, dr->fp_addr, dr->blend_key,
                                                 dr_num_rts(dr),
                                                 dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -8024,6 +8048,8 @@ void rsx_d3d12_backend_shutdown(void)
     if (!s_d3d.initialized) return;
 
     wait_for_gpu();
+
+    prepared_release(1);
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {

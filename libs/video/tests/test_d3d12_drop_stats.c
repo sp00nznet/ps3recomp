@@ -27,6 +27,12 @@ void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory wri
 void ps3_ms(const char* key) { (void)key; }
 unsigned long long ps3_ms_now(void) { return 0; }
 
+static int pipeline_refs, shader_refs;
+static ULONG STDMETHODCALLTYPE keep_pipeline(ID3D12PipelineState* p) { (void)p; return ++pipeline_refs; }
+static ULONG STDMETHODCALLTYPE drop_pipeline(ID3D12PipelineState* p) { (void)p; return --pipeline_refs; }
+static ULONG STDMETHODCALLTYPE keep_shader(ID3DBlob* b) { (void)b; return ++shader_refs; }
+static ULONG STDMETHODCALLTYPE drop_shader(ID3DBlob* b) { (void)b; return --shader_refs; }
+
 static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
                             else fprintf(stderr, "ok   %s\n", name); } while (0)
@@ -51,6 +57,59 @@ int main(void)
     CHECK(s_d3d12_stats.drop[D3D12_DROP_NO_VP_RESOURCES] == 1, "indexed draw without VP resources is counted");
     CHECK(s_d3d12_stats.calls == 5, "every call is counted once");
     s_d3d.pipeline_ready = 0; s_d3d.vb_mapped = NULL;
+
+    {
+        ID3D12PipelineStateVtbl pv = {0};
+        ID3D10BlobVtbl bv = {0};
+        pv.AddRef = keep_pipeline;
+        pv.Release = drop_pipeline;
+        bv.AddRef = keep_shader;
+        bv.Release = drop_shader;
+        ID3D12PipelineState ps = {&pv};
+        ID3DBlob shader = {&bv};
+        u8 code[32] = {0, 1}; /* END */
+        PreparedKey a = {0};
+        a.vs = &shader;
+        a.unnorm = 1u << 9;
+        a.dimensions[9][0] = 128;
+        prepared_draws = calloc(MAX_DRAWS, sizeof(*prepared_draws));
+        prepared_count = 1;
+        PreparedDraw* p = prepared_draws;
+        CHECK(prepared_snapshot(p, &a, code, 16), "capture through END");
+        CHECK(!prepared_matches(p, &a, code, 16), "failed PSO is never a hit");
+        CHECK(prepared_keep(p, &ps) == &ps && pipeline_refs == 1 && shader_refs == 1,
+              "hold both references across eviction");
+        CHECK(prepared_matches(p, &a, code, 16), "same bytes and draw state");
+        CHECK(!prepared_matches(p, &a, code, 15), "short region");
+        code[15] = 1;
+        CHECK(!prepared_matches(p, &a, code, 16), "changed bytes");
+        code[15] = 0;
+#define MUTATE(field) do { PreparedKey b = a; b.field++; \
+    CHECK(!prepared_matches(p, &b, code, 16), "changed " #field); } while (0)
+        MUTATE(slot); MUTATE(targets); MUTATE(vs_hash); MUTATE(generation);
+        MUTATE(offset); MUTATE(blend); MUTATE(format); MUTATE(ctrl);
+        MUTATE(cmask); MUTATE(cull); MUTATE(cube); MUTATE(depth);
+        MUTATE(unnorm); MUTATE(dimensions[9][0]);
+#undef MUTATE
+        prepared_release(0);
+        CHECK(!pipeline_refs && !shader_refs && !p->pso, "retire references after wait");
+        CHECK(!prepared_snapshot(p, &a, code, 32), "reject stale length");
+        a.offset = 0xfffffff8u;
+        CHECK(!prepared_snapshot(p, &a, code, 16), "reject guest overflow");
+        u8* mem = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(mem != NULL, "mapping");
+        if (mem) {
+            DWORD old;
+            CHECK(VirtualProtect(mem + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &old), "guard");
+            CHECK(prepared_readable(mem + 4080, 8192) == 16, "limit to new mapping");
+            CHECK(!prepared_readable(mem + 4096, 8192), "no access to guard");
+            MEMORY_BASIC_INFORMATION info;
+            CHECK(VirtualQuery(mem + 4096, &info, sizeof info) && (info.Protect & PAGE_GUARD),
+                  "preserve guard");
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+        prepared_release(1);
+    }
 
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
