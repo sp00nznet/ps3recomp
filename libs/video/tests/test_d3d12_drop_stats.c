@@ -31,8 +31,50 @@ static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
                             else fprintf(stderr, "ok   %s\n", name); } while (0)
 
+static void check_texture_changes(void)
+{
+    u8 bytes[8193] = {0};
+    const u64 before = tex_csum(bytes, 8192);
+    bytes[5] = 1;  /* skipped by the old 8-byte step */
+    CHECK(tex_csum(bytes, 8192) != before, "an edit between samples changes the key");
+    bytes[5] = 0;
+    const u64 odd = tex_csum(bytes + 1, 8191);
+    bytes[8191] = 1;
+    CHECK(tex_csum(bytes + 1, 8191) != odd, "an unaligned final byte changes the key");
+    rsx_tex_layout tl;
+    VPTexSlot c = {0};
+    c.off = 1; c.w = 128;
+    rsx_texture_layout_pitched(0xa1, c.w, 64, 0, &tl);
+    c.csum = vp_tex_hash(bytes + c.off, &tl, c.w);
+    CHECK(vp_tex_unchanged(&c, bytes, &tl), "unchanged resolved source hits");
+    bytes[6] ^= 1;
+    CHECK(!vp_tex_unchanged(&c, bytes, &tl), "same offset, edited source misses");
+    bytes[6] ^= 1;
+    c.cube = 1;
+    CHECK(!vp_tex_unchanged(&c, bytes, &tl), "one face cannot validate a cube");
+    rsx_texture_layout_pitched(0xa1, 3, 2, 16, &tl);
+    CHECK(vp_tex_span(&tl, 3, 0xffffffed) && !vp_tex_span(&tl, 3, 0xffffffee),
+          "end at the guest boundary without wrapping");
+    u64 two_rows = vp_tex_hash(bytes, &tl, 3);
+    bytes[8] = 1;
+    CHECK(vp_tex_hash(bytes, &tl, 3) == two_rows, "ignore padding");
+    bytes[18] = 1;
+    CHECK(vp_tex_hash(bytes, &tl, 3) != two_rows, "include the last pitched texel");
+    tl.row_bytes = 0x80000000u; tl.rows = 3;
+    CHECK(!vp_tex_span(&tl, 3, 1), "reject a wrapped source span");
+    rsx_texture_layout_pitched(0x87, 5, 5, 256, &tl);
+    CHECK(vp_tex_hash(bytes, &tl, 5) == tex_csum(bytes, 64), "four BC2 blocks");
+    rsx_texture_layout_pitched(0x85, 8, 4, 128, &tl);
+    CHECK(vp_tex_hash(bytes, &tl, 8) == tex_csum(bytes, 128), "packed swizzled data");
+    rsx_texture_layout_pitched(0xa2, 3, 1, 16, &tl);
+    two_rows = vp_tex_hash(bytes, &tl, 3);
+    bytes[6] ^= 1;
+    CHECK(vp_tex_hash(bytes, &tl, 3) == two_rows, "16-bit source, 32-bit decode");
+}
+
 int main(void)
 {
+    check_texture_changes();
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
