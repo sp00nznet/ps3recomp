@@ -3939,6 +3939,10 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
     return rh;
 }
 
+#include "rsx_d3d12_draw_views.h"
+
+static DrawViews s_draw_views;
+
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
@@ -3958,6 +3962,9 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE &&
+        draw_view_write(&s_draw_views, s_d3d.device, res, &sv, h, s_d3d.srv_inc))
+        return;
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
 }
 
@@ -4601,6 +4608,7 @@ static void render_frame(void)
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
     wait_for_gpu();
+    draw_views_retire(&s_draw_views);
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
@@ -4977,6 +4985,12 @@ static void render_frame(void)
          * resolves to an offscreen RT (sampled directly), an uploaded guest
          * texture, or a null SRV. */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        static int cache_views = -1;
+        if (cache_views < 0) {
+            const char* opt = getenv("PS3RECOMP_D3D12_DRAW_VIEWS");
+            cache_views = opt && !strcmp(opt, "1");
+        }
+        if (cache_views) draw_views_begin(&s_draw_views, s_d3d.device);
         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
             dr->tex_rt[_u] = -1;
@@ -5081,6 +5095,7 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        draw_views_finish(&s_draw_views, s_d3d.device, s_d3d.srv_inc);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         u32 unnorm_dim[16][3];
@@ -8018,6 +8033,11 @@ void rsx_d3d12_backend_shutdown(void)
 
     wait_for_gpu();
 
+    draw_views_retire(&s_draw_views);
+    if (s_draw_views.heap) {
+        s_draw_views.heap->lpVtbl->Release(s_draw_views.heap);
+        s_draw_views.heap = NULL;
+    }
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
         s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
