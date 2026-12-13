@@ -71,6 +71,11 @@ extern unsigned long long g_rsx_fp_nonfinite_constants;
 #define RSX_FP_CTRL_AUTO 0xFFFFFFFFu
 int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size);
 
+/* Legacy D3D12 only: read the per-draw alpha state at b1, c4.
+ * The buffered draw engine uses a different constants layout. */
+int rsx_fp_decompile_legacy_d3d12(const u8* ucode, u32 max_bytes, u32 ctrl,
+                                  char* out, u32 out_size);
+
 /* Apply the NV4097 fixed-function alpha test to an already-decompiled pixel
  * shader. D3D12 has no fixed-function alpha test, so the comparison is
  * emitted immediately before the shader's final color return. `func` uses
