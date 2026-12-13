@@ -15,6 +15,7 @@
  */
 
 #include "rsx_commands.h"
+#include "rsx_vertex_formats.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
@@ -449,6 +450,31 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
     return 0;
 }
 
+/* The inline stream is packed in attribute order. An explicit larger
+ * stride can leave padding between vertices. Match the live layout and
+ * reject records that would read into the next vertex. */
+static void rsx_draw_inline(rsx_state* state)
+{
+    if (!state->inline_bytes || state->inline_bytes > sizeof state->inline_data ||
+        !s_backend || !s_backend->supports_inline_arrays || !s_backend->draw_arrays)
+        return;
+    u32 packed = 0, declared = 0;
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; ++i) {
+        const rsx_vertex_attrib* a = &state->vertex_attribs[i];
+        state->inline_offset[i] = packed;
+        if (!a->enabled || !a->size) continue;
+        if (!a->type || a->type > 7 || a->size > 4) return;
+        packed += rsx_vertex_attrib_size(a->type, a->size);
+        if (a->stride > declared) declared = a->stride;
+    }
+    const u32 stride = declared ? declared : packed;
+    if (!packed || packed > stride || state->inline_bytes < stride) return;
+    state->inline_stride = stride;
+    s_backend->draw_arrays(s_backend->userdata, state->primitive_type, 0,
+                           state->inline_bytes / stride);
+    state->inline_stride = 0;
+}
+
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
@@ -859,11 +885,25 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
 
     /* Draw */
+    if (method == NV4097_INLINE_ARRAY && state->in_begin_end) {
+        if (s_backend && s_backend->supports_inline_arrays) {
+            const u32 n = state->inline_bytes;
+            if (n <= sizeof state->inline_data - 4) {
+                for (unsigned i = 0; i < 4; ++i)
+                    state->inline_data[n + i] = (u8)(data >> (24 - i * 8));
+                state->inline_bytes += 4;
+            } else {
+                state->inline_bytes = sizeof state->inline_data + 1;
+            }
+        }
+        return 0;
+    }
     if (method == NV4097_SET_BEGIN_END) {
         if (data != 0) {
             state->primitive_type = data;
             state->in_begin_end = 1;
             state->begin_epoch++;
+            state->inline_bytes = 0;
 
             /* Flush dirty state to backend before drawing */
             if (s_backend) {
@@ -906,6 +946,8 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
                 state->texture_dirty = 0;
             }
         } else {
+            if (state->in_begin_end) rsx_draw_inline(state);
+            state->inline_bytes = 0;
             state->in_begin_end = 0;
         }
         return 0;

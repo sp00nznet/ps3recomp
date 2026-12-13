@@ -39,42 +39,50 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     out[3] = st->vertex_data4f[idx][3];
 
     const rsx_vertex_attrib* a = &st->vertex_attribs[idx];
-    if (!a->enabled || a->stride == 0 || !vm_base) return;
+    if (!a->enabled) return;
+    const u8* p;
+    if (st->inline_stride) {
+        /* No array offset, base index or frequency applies to FIFO data. */
+        if (vi >= st->inline_bytes / st->inline_stride) return;
+        p = st->inline_data + vi * st->inline_stride + st->inline_offset[idx];
+    } else {
+        if (!a->stride || !vm_base) return;
 
-    /* Vertex frequency divisor (instancing). An ordinary array
-     * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
-     * Otherwise the element index is either vertex/freq (DIVIDE: per-instance
-     * data advances once per freq verts) or vertex%freq (MODULO: a mesh
-     * repeats every freq verts). NV4097_SET_FREQUENCY_DIVIDER_OPERATION's
-     * per-attribute bit selects MODULO. DeferredShading's cube rings need
-     * this: the shared cube mesh is MODULO, the per-instance transform in
-     * attrib9 is DIVIDE -- without it attrib9 advanced every vertex and the
-     * instanced cubes drew with garbage transforms (only the baseplate,
-     * which isn't instanced, survived). */
-    u32 ei = vi;
-    if (!rsx_vertex_freq_plain(a->frequency,
-                               (st->frequency_divider_op >> idx) & 1u)) {
-        static int nofreq = -1;                 /* VP_NOFREQ: instancing kill-switch */
-        if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
-        if (!nofreq)
-            ei = (st->frequency_divider_op & (1u << idx))
-                     ? (vi % a->frequency)      /* MODULO: repeat mesh */
-                     : (vi / a->frequency);     /* DIVIDE: per-instance */
+        /* Vertex frequency divisor (instancing). An ordinary array
+         * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
+         * Otherwise the element index is either vertex/freq (DIVIDE: per-instance
+         * data advances once per freq verts) or vertex%freq (MODULO: a mesh
+         * repeats every freq verts). NV4097_SET_FREQUENCY_DIVIDER_OPERATION's
+         * per-attribute bit selects MODULO. DeferredShading's cube rings need
+         * this: the shared cube mesh is MODULO, the per-instance transform in
+         * attrib9 is DIVIDE -- without it attrib9 advanced every vertex and the
+         * instanced cubes drew with garbage transforms (only the baseplate,
+         * which isn't instanced, survived). */
+        u32 ei = vi;
+        if (!rsx_vertex_freq_plain(a->frequency,
+                                   (st->frequency_divider_op >> idx) & 1u)) {
+            static int nofreq = -1;                 /* VP_NOFREQ: instancing kill-switch */
+            if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
+            if (!nofreq)
+                ei = (st->frequency_divider_op & (1u << idx))
+                         ? (vi % a->frequency)      /* MODULO: repeat mesh */
+                         : (vi / a->frequency);     /* DIVIDE: per-instance */
+        }
+
+        /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
+         * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
+         * routing it through cellGcmResolveOffset lets the IO table win for any
+         * offset whose page the IO region also covers. One title's vertex arrays
+         * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
+         * the array was uploaded to VRAM 0xC0004480 but resolved to main
+         * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
+         * collapsed to the origin, while non-indexed geometry whose arrays lie
+         * outside the shadowed pages drew fine. */
+        u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
+        p = vm_base + ((a->offset & 0x80000000u)
+            ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
+            : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
     }
-
-    /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
-     * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
-     * routing it through cellGcmResolveOffset lets the IO table win for any
-     * offset whose page the IO region also covers. One title's vertex arrays
-     * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
-     * the array was uploaded to VRAM 0xC0004480 but resolved to main
-     * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
-     * collapsed to the origin, while non-indexed geometry whose arrays lie
-     * outside the shadowed pages drew fine. */
-    u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
-    const u8* p = vm_base + ((a->offset & 0x80000000u)
-        ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
-        : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
 
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
     switch (a->type) {
