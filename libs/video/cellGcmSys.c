@@ -3259,10 +3259,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff = io_begin;                          /* get */
                 put = io_begin;
                 /* Count it as the walker taking the JUMP to begin. The title's
-                 * own callback can be recycling at the same moment: it writes
-                 * its JUMP and `put`, and only then marks itself waiting, so a
-                 * pass that read the mark clear can still land here. It then
-                 * waits for a backward JUMP that never comes, because `get` is
+                 * own callback can be recycling at the same moment: a pass that read
+                 * the mark clear before the callback set it can still land here.
+                 * Otherwise the callback waits for a backward JUMP when GET is
                  * already at begin == put. God of War HD stopped for 2-4 s at
                  * random points in gameplay this way. */
                 s_fifo_back_jumps++;
@@ -3382,6 +3381,8 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      * for the guest to write from begin (that region was consumed long ago). */
     u32 io_begin = gcm_ea2io(begin);
     const u32 back_jumps0 = s_fifo_back_jumps;
+    u32 tail_put = 0xFFFFFFFFu;
+    s_fifo_recycle_waiting = 1;
     if (io_begin != 0xFFFFFFFFu) {
         vm_write32(current, 0x20000000u | io_begin);            /* JUMP begin  */
         /* The jump has to be in guest memory before `put` moves behind the
@@ -3389,7 +3390,13 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
          * may observe the new `put`, find `get` != `put`, and read the old
          * word at `current` before the jump lands there. */
         atomic_thread_fence(memory_order_release);
-        vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */
+        /* If GET is already at begin, publishing begin would describe an
+         * empty queue. Publish the filled tail first; once GET reaches the
+         * jump, publish its destination to let the walker consume it. */
+        if (vm_read32(GCM_CONTROL_GUEST_ADDR + 4) == io_begin)
+            tail_put = gcm_ea2io(current);
+        vm_write32(GCM_CONTROL_GUEST_ADDR + 0,
+                   tail_put == 0xFFFFFFFFu ? io_begin : tail_put);
     }
 
     /* Wait (bounded ~2s) for the walker to consume the tail + take the jump so
@@ -3406,9 +3413,12 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      * 60 s caps the whole thing. */
     int spins = 0, idle = 0;
     u32 last_get = s_fifo_getoff;
-    s_fifo_recycle_waiting = 1;
     while (io_begin != 0xFFFFFFFFu && s_fifo_back_jumps == back_jumps0 &&
            idle < 2000 && spins < 60000) {
+        if (tail_put != 0xFFFFFFFFu && vm_read32(GCM_CONTROL_GUEST_ADDR + 4) == tail_put) {
+            vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);
+            tail_put = 0xFFFFFFFFu;
+        }
         Sleep(1); spins++;
         if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; }
         else idle++;
@@ -3424,6 +3434,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
                    g_gcm_fifo_drained_ea, begin, spins);
     }
 
+    if (tail_put != 0xFFFFFFFFu) vm_write32(GCM_CONTROL_GUEST_ADDR, io_begin);
     vm_write32(ctx_ea + 0x8, begin);                    /* recycle ring to base */
     s_fifo_recycle_waiting = 0;                          /* current no longer reads end */
 
