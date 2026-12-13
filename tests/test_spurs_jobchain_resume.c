@@ -14,6 +14,8 @@
  * binary dispatch (to count which jobs ran) and the completion-event push (to
  * hold the walker still at a chosen point) are observed; nothing in the walker
  * is replaced. */
+/* This fixture deliberately binds two owners to the same numeric port. */
+#define PS3RECOMP_SPURS_OWNER_PORTS 1
 #define spu_workload_dispatch_job_owned fixture_dispatch_job
 #include "../libs/spurs/cellSpurs.c"
 #undef spu_workload_dispatch_job_owned
