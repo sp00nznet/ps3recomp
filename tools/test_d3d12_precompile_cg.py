@@ -31,13 +31,18 @@ def check(tmp):
     fp = program(7004, struct.pack(">4I", *[((w >> 16) | (w << 16)) & 0xffffffff for w in words]))
     (tmp / "input.bin").write_bytes(vp + fp + vp[:-4])
     variants = (VIDEO / "rsx_d3d12_pull_shader.h").is_file()
+    has_b1 = "RSX_FP_LEGACY_SLOTS" in (VIDEO / "rsx_fp_decompiler.h").read_text(encoding="utf-8")
     outputs = []
     for mode in ("off", "on", "repeat"):
-        env = dict(os.environ, PS3RECOMP_D3D12_VERTEX_PULL=str(int(mode != "off")))
+        flag = str(int(mode != "off"))
+        env = dict(os.environ, PS3RECOMP_D3D12_VERTEX_PULL=flag,
+                   PS3RECOMP_D3D12_PREPARED_PSO=flag, FP_CONSTBUF="1")
         result = subprocess.run([tmp / "prepare.exe", "input.bin", mode], cwd=tmp, check=True,
                                 env=env, stdout=subprocess.PIPE, text=True)
         files = {f.name: f.read_bytes() for f in (tmp / mode).glob("dxbc-*.bin")}
-        count = 3 if variants and mode != "off" else 2
+        count = 2 + (int(variants) + int(has_b1) if mode != "off" else 0)
+        if has_b1 and mode != "off" and not any(b"fp_constants[128]" in b for b in files.values()):
+            raise RuntimeError("missing legacy b1 shader")
         if len(files) != count or "discovered=2 programs=2" not in result.stdout:
             raise RuntimeError(result.stdout)
         outputs.append(files)

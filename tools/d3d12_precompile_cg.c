@@ -161,6 +161,25 @@ int main(int argc, char **argv)
                 continue;
             }
             prepare(text, "ps_5_0");
+#ifdef RSX_FP_LEGACY_SLOTS
+            /* Keep the literal record. Also seed the optional legacy
+             * per-draw b1 layout when both paths are built together. */
+            const char *pre = getenv("PS3RECOMP_D3D12_PREPARED_PSO");
+            const char *constants = getenv("FP_CONSTBUF");
+            if (pre && !strcmp(pre, "1") && (!constants || constants[0] != '0')) {
+                const u32 bytes = rsx_fp_program_size(p + ucode, size);
+                if (!bytes) continue;
+                int buffered;
+                rsx_fp_b1_hash(p + ucode, bytes, &buffered);
+                if (buffered) {
+                    if (rsx_fp_decompile_b1(p + ucode, bytes, ctrl, text, sizeof text) <= 0) {
+                        ++failed;
+                        continue;
+                    }
+                    prepare(text, "ps_5_0");
+                }
+            }
+#endif
         }
         if (handled % 5 == 0) {
             printf("[precompile worker %u] programs=%u prepared=%u failures=%u elapsed=%.1fs\n", worker,

@@ -22,7 +22,7 @@ set PS3RECOMP_D3D12_SHADER_CACHE=%CD%\local
 set PS3RECOMP_D3D12_DXBC_PRELOAD=1
 ```
 
-The scanner accepts inputs up to 512 MiB. It bounds program size, checks offsets and limits VP branch expansion to eight distinct bits. Other variants still compile at runtime. When the optional vertex pulling header is present, `PS3RECOMP_D3D12_VERTEX_PULL=1` also generates its indexed vertex shader. A nonzero exit means the invocation failed or found no matching programs.
+The scanner accepts inputs up to 512 MiB. It bounds program size, checks offsets and limits VP branch expansion to eight distinct bits. Other variants still compile at runtime. When the optional vertex pulling header is present, `PS3RECOMP_D3D12_VERTEX_PULL=1` also generates its indexed vertex shader. When the legacy b1 decompiler is available, set `PS3RECOMP_D3D12_PREPARED_PSO=1` at build time to also generate compatible per-draw constant variants. `FP_CONSTBUF=0` keeps literal-only output. A nonzero exit means the invocation failed or found no matching programs.
 
 ## Local regression test
 
