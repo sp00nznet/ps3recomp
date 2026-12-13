@@ -84,6 +84,11 @@ with tempfile.TemporaryDirectory(prefix='spurs-task2-') as tmp:
     if args.sanitize:
         assert os.name != 'nt', 'sanitizer mode requires POSIX'
         command += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
+    if not args.negative_control:
+        subprocess.run(command, cwd=temp, env=environ(), check=True)
+        subprocess.run([str(binary)], cwd=temp, env=environ(), check=True, timeout=15)
+        print('PASS: compatibility Taskset2 footprint, exit code and disabled entry points')
+    command.insert(1, '-DPS3RECOMP_SPURS_TASK2=1')
     subprocess.run(command, cwd=temp, env=environ(), check=True)
     if args.negative_control:
         try:

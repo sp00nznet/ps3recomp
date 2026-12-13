@@ -641,6 +641,7 @@ int spu_taskset2_known(uint32_t ea)
     spu_taskset2_lock(); int found = task2_find(ea) != NULL;
     spu_taskset2_unlock(); return found;
 }
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
 int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
 {
     spu_taskset2_lock();
@@ -649,6 +650,32 @@ int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
     if (s) { s->ea = ea; s->notify_flag = notify; s->next = s_task2_sets; s_task2_sets = s; }
     spu_taskset2_unlock(); return s != NULL;
 }
+#else
+/* Legacy sets use the existing SPU exit array and ordinary task dispatch.
+ * Do not publish them in the transactional scheduler's task2_find registry. */
+static uint32_t legacy_sets[16];
+static unsigned legacy_count;
+
+static int legacy_taskset2(uint32_t ea)
+{
+    for (unsigned i = 0; i < legacy_count; ++i)
+        if (legacy_sets[i] == ea) return 1;
+    return 0;
+}
+
+int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+{
+    (void)notify;
+    spu_taskset2_lock();
+    int ok = legacy_taskset2(ea);
+    if (!ok && legacy_count < 16) {
+        legacy_sets[legacy_count++] = ea;
+        ok = 1;
+    }
+    spu_taskset2_unlock();
+    return ok;
+}
+#endif
 int spu_taskset2_busy(uint32_t ea, uint32_t task)
 {
     spu_taskset2_lock(); task2_set* s = task2_find(ea); int busy = 0;
@@ -686,6 +713,7 @@ static void task2_notify_waiter(uint32_t ea, uint32_t kind,
             spu_taskset_signal_task(ts, target & 127u);
     }
 }
+#if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
 void spu_taskset2_set_exit(uint32_t ea, uint32_t task, int exited, uint32_t code)
 {
     extern uint8_t* vm_base;
@@ -707,6 +735,28 @@ void spu_taskset2_set_exit(uint32_t ea, uint32_t task, int exited, uint32_t code
     }
     spu_taskset2_unlock();
 }
+#else
+void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+{
+    extern uint8_t* vm_base;
+    spu_taskset2_lock();
+    int known = legacy_taskset2(taskset_ea);
+    spu_taskset2_unlock();
+    if (task >= 128 || !known) return;
+    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
+    extern void spu_coh_notify_write(uint32_t);
+    const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
+    uint8_t* e = vm_base + ea;
+    spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
+    memset(e, 0, 16);
+    if (exited) {
+        e[8] = (uint8_t)(code >> 24); e[9] = (uint8_t)(code >> 16); e[10] = (uint8_t)(code >> 8); e[11] = (uint8_t)code;
+        e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
+    }
+    spu_coh_notify_write(ea);
+    spu_lockline_unlock();
+}
+#endif
 /* The guest can consume and recycle a completed record before its old host
  * worker returns. Observe coherent state transitions without acquiring the
  * lifetime mutex (callbacks already hold the lock-line lock). */
