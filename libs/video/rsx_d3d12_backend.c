@@ -7293,6 +7293,16 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
     s_total++;
 
     if (!s_d3d.pipeline_ready || !s_d3d.vb_mapped) D3D12_DROP(D3D12_DROP_NOT_READY);
+    /* The fixed-function fallback reads guest arrays directly. It cannot
+     * service FIFO vertices. Keep streams separate across BEGINs. */
+    if (s_d3d.current_rsx_state && s_d3d.current_rsx_state->inline_stride) {
+        s_d3d.merge_prev_draw = 0;
+        if (!s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig ||
+            (primitive != RSX_PRIMITIVE_QUADS && s_d3d.current_rsx_state->vp_ucode_bytes < 16))
+            D3D12_DROP(D3D12_DROP_NO_VP_RESOURCES);
+        if (primitive < RSX_PRIMITIVE_TRIANGLES || primitive > RSX_PRIMITIVE_POLYGON)
+            D3D12_DROP(D3D12_DROP_PRIM_UNWIRED);
+    }
     if (count == 0 || count > MAX_VERTICES) D3D12_DROP(D3D12_DROP_BAD_COUNT);
     vs_arrays(s_d3d.current_rsx_state, primitive, count);
 
@@ -7503,7 +7513,8 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
             s_d3d.draw_count++;
             /* Anchor for merging the next DRAW_ARRAYS batch of this stream. */
-            s_d3d.merge_prev_draw  = (primitive == RSX_PRIMITIVE_TRIANGLES);
+            s_d3d.merge_prev_draw  = (primitive == RSX_PRIMITIVE_TRIANGLES) &&
+                                     !s_d3d.current_rsx_state->inline_stride;
             s_d3d.merge_first_end  = first + count;
         }
         return;
@@ -7999,6 +8010,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d12_backend.set_depth_stencil = d3d12_set_depth_stencil;
     s_d3d12_backend.set_shader        = d3d12_set_shader;
     s_d3d12_backend.set_vertex_attribs = d3d12_set_vertex_attribs;
+    s_d3d12_backend.supports_inline_arrays = 1;
     s_d3d12_backend.draw_arrays       = d3d12_draw_arrays;
     s_d3d12_backend.draw_indexed      = d3d12_draw_indexed;
     s_d3d12_backend.bind_texture      = d3d12_bind_texture;

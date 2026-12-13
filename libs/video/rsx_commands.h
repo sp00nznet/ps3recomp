@@ -103,6 +103,7 @@ extern "C" {
 #define NV4097_SET_BEGIN_END                    0x00001808
 #define NV4097_DRAW_ARRAYS                     0x00001814
 #define NV4097_SET_INDEX_ARRAY_ADDRESS         0x0000181C
+#define NV4097_INLINE_ARRAY                    0x00001818
 #define NV4097_SET_INDEX_ARRAY_DMA             0x00001820
 #define NV4097_DRAW_INDEX_ARRAY                0x00001824
 
@@ -395,6 +396,11 @@ typedef struct rsx_state {
     int stencil_dirty;
     int texture_dirty;
     int vertex_dirty;
+
+    /* Legacy INLINE_ARRAY is consumed synchronously at END. An oversized
+     * packet is discarded as a whole. No guest address backs these bytes. */
+    u8 inline_data[65536];
+    u32 inline_bytes, inline_stride, inline_offset[RSX_MAX_VERTEX_ATTRIBS];
 } rsx_state;
 
 /* ---------------------------------------------------------------------------
@@ -457,6 +463,8 @@ typedef struct rsx_backend {
 
     /* Texture */
     void (*bind_texture)(void* userdata, u32 unit, const rsx_texture_state* tex);
+
+    int supports_inline_arrays;
 } rsx_backend;
 
 /* Register a backend. Call before any RSX processing. */
