@@ -19,7 +19,7 @@ SOURCES = ["libs/video/tests/test_d3d12_drop_stats.c"] + ["libs/video/" + n + ".
     "rsx_vp_decompiler", "rsx_fp_decompiler", "rsx_tiling")]
 
 
-def main():
+def run_test(large):
     if os.name != "nt":
         print("SKIP: D3D12 needs Windows")
         return 0
@@ -33,6 +33,8 @@ def main():
                "/Iinclude", "/Ilibs/video", "/Ilibs", "/Iruntime", "/I.", f"/Fo{tmp}\\",
                *SOURCES, f"/Fe{exe}", "/link", "d3d12.lib", "dxgi.lib", "dxguid.lib", "d3dcompiler.lib",
                "user32.lib", "gdi32.lib", "ole32.lib"]
+        if large:
+            cmd.insert(1, '/DPS3RECOMP_D3D12_LARGE_DRAW_BUFFER=1')
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if r.returncode:
             print("FAIL: fixture did not build")
@@ -57,4 +59,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_test(False) or run_test(True))

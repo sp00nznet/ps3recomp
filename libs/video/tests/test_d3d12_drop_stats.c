@@ -52,6 +52,31 @@ int main(void)
     CHECK(s_d3d12_stats.calls == 5, "every call is counted once");
     s_d3d.pipeline_ready = 0; s_d3d.vb_mapped = NULL;
 
+    /* Depth-only clears are ordered records, not frame boundaries. Exercise
+     * the actual append path, including the first record beyond the old cap. */
+#if defined(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER) && PS3RECOMP_D3D12_LARGE_DRAW_BUFFER
+    const u32 limit = 8192;
+#else
+    const u32 limit = 2048;
+#endif
+    for (u32 i = 0; i < 3879; ++i)
+        d3d12_clear(NULL, 1, 0, 0.5f, (u8)i);
+    CHECK(s_d3d.draw_count == (limit < 3879 ? limit : 3879), "ordered clears share the record budget");
+    CHECK(s_d3d.draws[s_d3d.draw_count - 1].clear_s == (u8)(s_d3d.draw_count - 1),
+          "the last retained record is intact");
+    d3d12_count_record(3);
+    CHECK(s_d3d12_stats.drop[D3D12_DROP_RECORDS_FULL] == (limit == 2048),
+          "the next emitted draw sees the correct remaining capacity");
+    for (u32 i = s_d3d.draw_count; i < limit; ++i)
+        d3d12_clear(NULL, 1, 0, 0.5f, 9);
+    d3d12_clear(NULL, 1, 0, 0.5f, 10);
+    CHECK(s_d3d.draw_count == limit && s_d3d.draw_count == MAX_DRAWS,
+          "the next clear never overruns the configured limit");
+    CHECK(SRV_HEAP_SIZE == DRAW_SRV_BASE + limit * 16, "all draw SRV windows fit");
+    fprintf(stderr, "draw capacity %u, record bytes %zu, SRVs %u, constant bytes %llu\n",
+            limit, sizeof(s_d3d.draws), (unsigned)SRV_HEAP_SIZE,
+            2ull * limit * (VP_CB_STRIDE + VP_FPCB_STRIDE));
+
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
     d3d12_print_stats();
