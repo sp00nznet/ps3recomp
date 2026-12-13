@@ -17,7 +17,7 @@ u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); retu
 unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
 int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
 u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
-u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; (void)offset; no_guest("located offset"); return 0; }
+u32 cellGcmResolveLocated(int location, u32 offset) { (void)location; if (vm_base && offset < 8192) return offset; no_guest("located offset"); return 0; }
 u32 cellGcmResolveIO(u32 offset) { (void)offset; no_guest("IO offset"); return 0; }
 int cellGcmOffsetIsDisplay(u32 offset) { (void)offset; no_guest("display offset"); return 0; }
 u32 rsx_find_vram_upload(u32 size) { (void)size; no_guest("vram upload"); return 0; }
@@ -37,8 +37,70 @@ static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
                             else fprintf(stderr, "ok   %s\n", name); } while (0)
 
+static void test_pull(void)
+{
+    static rsx_state state;
+    static u8 guest[8192], vb[2048], cb[8960];
+    static u32 ib[8];
+    static char hlsl[262144];
+    extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
+    const u32 vp[4] = {0, 0, 0, 1};
+    CHECK(rsx_vp_decompile((const u8*)vp, sizeof vp, hlsl, sizeof hlsl)>0, "test VP");
+    CHECK(pull_patch(hlsl,sizeof hlsl), "transform indexed shader");
+    ID3DBlob* result = NULL;
+    ID3DBlob* error = NULL;
+    HRESULT hr = D3DCompile(hlsl,strlen(hlsl),"fixture",NULL,NULL,"main","vs_5_0",0,0,&result,&error);
+    CHECK(SUCCEEDED(hr) && result, "compile pulling VS");
+    if (result) result->lpVtbl->Release(result);
+    if (error) error->lpVtbl->Release(error);
+
+    vm_base = guest;
+    s_d3d.vp_cb_mapped = cb;
+    s_d3d.vp_vb_mapped = vb;
+    s_d3d.vp_ib_mapped = ib;
+    state.shader_program = 1;
+    state.index_array_dma = 16;
+    guest[1] = 2; guest[3] = 1; guest[5] = 2;
+    guest[7] = 2; guest[9] = 0; guest[11] = 1;
+    for (unsigned i = 256; i < 512; i++) guest[i] = (u8)(i*37);
+    state.vertex_data4f[8][1] = 0.75f;
+    for (unsigned i = 0; i < 7; i++) {
+        rsx_vertex_attrib* a = &state.vertex_attribs[i];
+        a->enabled = 1; a->stride = 64; a->size = 3;
+        a->type = i+1; a->offset = 256+i*8;
+    }
+    float ref[3][16][4];
+    for (int i = 0; i < 3; ++i)
+        for (int a = 0; a < 16; ++a) rsx_fetch_attrib(&state,a,2-i,ref[i][a]);
+    CHECK(upload_tris_vp_ix(&state,0,3,0)==3 && s_ix_packed && s_ix_nverts==2,"remap");
+    D3D12DrawRecord* dr = &s_d3d.draws[0];
+    dr->indexed = dr->packed = 1;
+    s_d3d.draw_count = 1;
+    *pull_meta(0) = s_ix_meta;
+    guest[384] ^= 1;
+    CHECK(upload_tris_vp_ix(&state,3,3,1)==3 && s_ix_packed && s_ix_nverts==3,"extend run");
+    CHECK(ib[0]==0 && ib[1]==1 && ib[2]==0 && ib[3]==0 && ib[4]==2 && ib[5]==1,"index order");
+    dr->vertex_count = 3;
+    pull_restore(dr);
+    CHECK(!dr->packed && !memcmp(vb,ref,sizeof ref),"expand original snapshot in place");
+    PullPlan plan;
+    state.vertex_attribs[1].frequency = 2;
+    CHECK(!pull_make_plan(&state,0,3,&plan),"instancing fallback");
+    CHECK(!pull_make_plan(&state,UINT32_MAX,3,&plan),"index overflow");
+    state.vertex_attribs[1].frequency = 0;
+    state.index_array_dma = 0;
+    guest[0] = 1;
+    CHECK(!pull_make_plan(&state,0,3,&plan),"index outside remap");
+    vm_base = NULL;
+    memset(&s_d3d,0,sizeof s_d3d);
+    s_ix_run_valid = 0;
+}
+
 int main(void)
 {
+    _putenv_s("PS3RECOMP_D3D12_PREPARED_PSO","1");
+    _putenv_s("PS3RECOMP_D3D12_VERTEX_PULL","1");
+    test_pull();
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);

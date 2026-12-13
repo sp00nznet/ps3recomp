@@ -73,7 +73,10 @@
  * Constants are snapshotted at RECORD time -- wave's passes each set their
  * own texScale/offset uniforms, so one per-frame snapshot ran every pass
  * with the LAST pass's constants. */
-#define VP_CB_STRIDE      8448
+#include "rsx_d3d12_pull_shader.h"
+static int prepared_enabled(void);
+static int pull_enabled(void) { return pull_on() && prepared_enabled(); }
+#define VP_CB_STRIDE      (pull_enabled() ? 8960u : 8448u)
 /* b1 per-draw FP slot: rsx_texscale[4] + rsx_alphatest + fp_k[64]
  * = 69 float4 = 1104 B, rounded to D3D12's 256-byte CBV alignment. */
 #define VP_FPCB_STRIDE    1280
@@ -157,6 +160,7 @@ typedef struct {
      * indices into vp_ib, relative to the vertex at vb_byte_offset. */
     int   indexed;
     u32   ib_first, index_count;
+    u32   packed, packed_hash;
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -233,6 +237,7 @@ typedef struct {
     u32 hash;               /* FNV-1a of the ucode */
     ID3DBlob* vs;
     int uses_c03;
+    ID3DBlob* pull_vs;
 } VPVSEntry;
 #define VP_VS_CACHE 512 /* wave uses 5+ distinct VPs; at 4 the cache
                          * thrashed every frame and eviction shifted slots
@@ -1303,7 +1308,7 @@ static int init_d3d12(u32 width, u32 height)
         srv_range.BaseShaderRegister = 0;
         srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER rp[19] = {0};
+        D3D12_ROOT_PARAMETER rp[21] = {0};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;   /* b0 = vp_c bank */
         rp[0].Descriptor.ShaderRegister = 0;
         rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -1329,7 +1334,13 @@ static int init_d3d12(u32 width, u32 height)
         }
 
         D3D12_ROOT_SIGNATURE_DESC rd = {0};
-        rd.NumParameters = 19; rd.pParameters = rp;
+        rp[19].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rp[19].Descriptor.ShaderRegister = 20;
+        rp[19].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        rp[20].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        rp[20].Descriptor.ShaderRegister = 2;
+        rp[20].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        rd.NumParameters = pull_enabled() ? 21 : 19; rd.pParameters = rp;
         rd.NumStaticSamplers = 0; rd.pStaticSamplers = NULL;
         rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
@@ -2016,6 +2027,8 @@ static int vp_get_vs(const rsx_state* st)
     int slot;
     if (s_d3d.vp_vs_n < VP_VS_CACHE) slot = s_d3d.vp_vs_n++;
     else {  /* evict slot 0 */
+        if (s_d3d.vp_vs[0].pull_vs)
+            s_d3d.vp_vs[0].pull_vs->lpVtbl->Release(s_d3d.vp_vs[0].pull_vs);
         if (s_d3d.vp_vs[0].vs) s_d3d.vp_vs[0].vs->lpVtbl->Release(s_d3d.vp_vs[0].vs);
         memmove(&s_d3d.vp_vs[0], &s_d3d.vp_vs[1], sizeof(VPVSEntry)*(VP_VS_CACHE-1));
         slot = VP_VS_CACHE - 1;
@@ -2026,6 +2039,20 @@ static int vp_get_vs(const rsx_state* st)
         (strstr(hlsl, "vp_c[0]") || strstr(hlsl, "vp_c[1]") ||
          strstr(hlsl, "vp_c[2]") || strstr(hlsl, "vp_c[3]")) ? 1 : 0;
     { static int _n=0; if (PS3_LOG_FIRST(_n, 6)) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
+    s_d3d.vp_vs[slot].pull_vs = NULL;
+    if (pull_enabled() && pull_patch(hlsl, sizeof hlsl)) {
+        ID3DBlob* packed = NULL;
+        e = NULL;
+#ifdef RSX_D3D12_SHADER_CACHE_H
+        hr = rsx_d3d12_compile_cached(hlsl, strlen(hlsl), "guest_pull", NULL, NULL,
+#else
+        hr = D3DCompile(hlsl, strlen(hlsl), "guest_pull", NULL, NULL,
+#endif
+                                      "main", "vs_5_0", 0, 0, &packed, &e);
+        if (e) e->lpVtbl->Release(e);
+        if (SUCCEEDED(hr)) s_d3d.vp_vs[slot].pull_vs = packed;
+        else if (packed) packed->lpVtbl->Release(packed);
+    }
     /* Build the base VP pipeline here if it does not exist yet. render_frame's
      * trigger reads s_d3d.current_rsx_state, which by frame end no longer has
      * the microcode -- so for a title that only ever compiles per-draw VS the
@@ -2321,6 +2348,7 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
 
 #include "rsx_d3d12_fp_size.h"
 #include "rsx_d3d12_prepared.h"
+#include "rsx_d3d12_pull_upload.h"
 
 static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
                                           int vs_idx, u32 fp_addr, u32 blend, int nrt,
@@ -2335,7 +2363,14 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
     { static int _off=-1; if(_off<0)_off=getenv("FP_OFF")?1:0; if(_off) return NULL; }
     /* Resolve the VS: the draw's cached per-VP blob, else the primary. */
     ID3DBlob* vsb = NULL; u32 vs_hash = 0;
-    if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+    /* Keep the variant tag in the PSO key. */
+    const int packed = vs_idx >= VP_VS_CACHE;
+    if (packed) {
+        int slot = vs_idx - VP_VS_CACHE;
+        if (slot >= s_d3d.vp_vs_n || !s_d3d.vp_vs[slot].pull_vs) return NULL;
+        vsb = s_d3d.vp_vs[slot].pull_vs;
+        vs_hash = s_d3d.vp_vs[slot].hash;
+    } else if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
         vsb = s_d3d.vp_vs[vs_idx].vs; vs_hash = s_d3d.vp_vs[vs_idx].hash;
     }
     if (!vsb) { vsb = s_d3d.vp_vs_blob; vs_idx = -1; }
@@ -2699,7 +2734,7 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
     pd.VS.BytecodeLength  = vsb->lpVtbl->GetBufferSize(vsb);
     pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
     pd.PS.BytecodeLength  = pb->lpVtbl->GetBufferSize(pb);
-    pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = 16;
+    pd.InputLayout.pInputElementDescs = il; pd.InputLayout.NumElements = packed ? 0 : 16;
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     /* Guest face culling. CULL_OFF=1 forces double-sided, the old
      * unconditional behaviour -- geometry that vanishes under culling is a
@@ -5116,7 +5151,7 @@ static void render_frame(void)
         double _ps0 = perf_on() ? perf_now() : 0.0;
         u32 unnorm_dim[16][3];
         u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
-        if (dr->fp_addr) vp_get_fp_pso(prepared_at(_d, 1), 1, dr->vs_idx, dr->fp_addr, dr->blend_key,
+        if (dr->fp_addr) vp_get_fp_pso(prepared_at(_d, 1), 1, pull_slot(dr), dr->fp_addr, dr->blend_key,
                                        dr_num_rts(dr),
                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -5501,13 +5536,14 @@ static void render_frame(void)
                 u32 unnorm_dim[16][3];
                 u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
                 ID3D12PipelineState* dpso =
-                    dr->fp_addr ? vp_get_fp_pso(prepared_at(d, 0), 0, dr->vs_idx, dr->fp_addr, dr->blend_key,
+                    dr->fp_addr ? vp_get_fp_pso(prepared_at(d, 0), 0, pull_slot(dr), dr->fp_addr, dr->blend_key,
                                                 dr_num_rts(dr),
                                                 dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
                                                 dr->fp_ctrl, dr->cmask, dr->cull,
                                                 dr_cube_mask(dr),
                                                 unnorm_mask, unnorm_dim, dr->zs_key) : NULL;
+                if (!dpso) pull_restore(dr);
                 if (dpso) s_d3d12_stats.vp_guest_fp++;
                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
@@ -5617,8 +5653,15 @@ static void render_frame(void)
                         s_d3d.cmd_list->lpVtbl->IASetIndexBuffer(s_d3d.cmd_list, &ibv);
                         ib_bound = 1;
                     }
+                    if (dr->packed) {
+                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootShaderResourceView(s_d3d.cmd_list, 19,
+                            vbv.BufferLocation + dr->vb_byte_offset);
+                        s_d3d.cmd_list->lpVtbl->SetGraphicsRootConstantBufferView(s_d3d.cmd_list, 20,
+                            s_d3d.vp_cb->lpVtbl->GetGPUVirtualAddress(s_d3d.vp_cb)
+                            + ((u64)s_d3d.vp_parity * MAX_DRAWS + dr->cb_slot) * VP_CB_STRIDE + 8448);
+                    }
                     s_d3d.cmd_list->lpVtbl->DrawIndexedInstanced(s_d3d.cmd_list,
-                        dr->index_count, 1, dr->ib_first, (INT)(dr->vb_byte_offset / 256), 0);
+                        dr->index_count, 1, dr->ib_first, dr->packed ? 0 : (INT)(dr->vb_byte_offset / 256), 0);
                 } else
                 s_d3d.cmd_list->lpVtbl->DrawInstanced(s_d3d.cmd_list,
                     dr->vertex_count, 1, dr->vb_byte_offset / 256, 0);
@@ -6952,6 +6995,8 @@ static u32 upload_quads_vp_indexed(const rsx_state* state, u32 first, u32 count)
  * VTX_LIST=1 goes back to the expansion. */
 static u32* s_ix_stamp;   /* guest index -> generation that converted it */
 static u32* s_ix_slot;    /* guest index -> vertex within the run        */
+static PullMeta s_ix_meta;
+static int s_ix_packed;
 static u32  s_ix_gen, s_ix_vbase, s_ix_nverts;
 
 static int ix_on(void)
@@ -6999,6 +7044,17 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
     const int local = ((state->index_array_dma & 0xF) == 0);
     const u8* ip = vm_base + cellGcmResolveLocated(local, state->index_array_offset);
     const int sixteen = (((state->index_array_dma >> 4) & 0xF) == 1);
+    PullPlan plan;
+    D3D12DrawRecord* prev = cont ? &s_d3d.draws[s_d3d.draw_count - 1] : NULL;
+    s_ix_packed = pull_enabled() && s_d3d.vp_cb_mapped && state->shader_program &&
+        (!prev || prev->packed) && pull_make_plan(state, first, count, &plan);
+    if (prev && prev->packed && (!s_ix_packed ||
+        memcmp(&plan.meta, pull_meta(prev->cb_slot), sizeof plan.meta))) {
+        pull_restore(prev);
+        s_ix_packed = 0;
+    }
+    if (s_ix_packed) s_ix_meta = plan.meta;
+    u8* packed_base = (u8*)vb + (u64)s_ix_vbase * VP_VERT_STRIDE;
     u32 n = s_ix_nverts;
     for (u32 k = 0; k < count; k++) {
         const u32 kk = first + k;
@@ -7015,12 +7071,15 @@ static u32 upload_tris_vp_ix(const rsx_state* state, u32 first, u32 count, int c
         if (s_ix_stamp[ix] != s_ix_gen) {
             s_ix_stamp[ix] = s_ix_gen;
             s_ix_slot[ix] = n;
-            read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
+            if (s_ix_packed) pull_pack(&plan, ix, packed_base + (u64)n * plan.stride);
+            else read_vp_vertex(state, ix, &vb[(u64)(s_ix_vbase + n) * 16]);
             n++;
         }
         ib[k] = s_ix_slot[ix];
     }
     s_d3d.vp_vb_offset += (n - s_ix_nverts) * VP_VERT_STRIDE;
+    /* Last unaligned Load can touch one extra dword inside the reservation. */
+    if (s_ix_packed && n) memset(packed_base + (u64)n * plan.stride, 0, 4);
     s_ix_nverts = n;
     s_d3d.vp_ib_offset += count;
     s_ix_run_valid = 1;
@@ -7709,6 +7768,13 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         dr->cb_slot = s_d3d.draw_count;
                 vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
         s_d3d.draw_count++;
+        dr->packed = ix_used && s_ix_packed;
+        if (dr->packed) {
+            *pull_meta(dr->cb_slot) = s_ix_meta;
+            if (dr->vs_idx < 0 || !s_d3d.vp_vs[dr->vs_idx].pull_vs)
+                pull_restore(dr);
+            else dr->packed_hash = s_d3d.vp_vs[dr->vs_idx].hash;
+        }
         /* Anchor for merging the next batch of this indexed stream. */
         s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);
         s_d3d.merge_first_end = first + count;
@@ -8050,6 +8116,11 @@ void rsx_d3d12_backend_shutdown(void)
     wait_for_gpu();
 
     prepared_release(1);
+    for (int i = 0; i < s_d3d.vp_vs_n; i++) {
+        ID3DBlob* vs = s_d3d.vp_vs[i].pull_vs;
+        if (vs) vs->lpVtbl->Release(vs);
+        s_d3d.vp_vs[i].pull_vs = NULL;
+    }
 
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
