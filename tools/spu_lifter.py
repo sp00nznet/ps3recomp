@@ -519,6 +519,8 @@ class SPULifter:
         self.call_targets: set[int] = set()
         self.branch_targets: set[int] = set()
         self.unsupported: dict[str, int] = {}
+        self.fall_off_exits: list = []      # (start, end) of functions given the dispatcher exit
+        self.image_name = prefix.rstrip("_") or "image"   # names the image in fall-off warnings
         self.trace = trace
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
@@ -605,6 +607,8 @@ class SPULifter:
                 and end in getattr(self, "func_starts", set())):
             func.body_lines.append(
                 f"    {{ SPU_DIRECT(ctx, {self._pc(end)}, {self.prefix}spu_func_{end:08X}); }}")
+        else:
+            self._fall_off_exit(func, insns, start, end, _TERMINATORS)
 
         # Infinite no-op self-loop (the SPU `br .` halt idiom): a function whose
         # whole body is nops + an unconditional branch back into itself does
@@ -626,6 +630,52 @@ class SPULifter:
 
         self.functions.append(func)
         return func
+
+    def _fall_off_exit(self, func, insns, start: int, end: int, terminators) -> None:
+        """A function that runs off the end of its lifted range into an address that is
+        no function start (a --code-end or the image end cut its block)
+        leaves through the dispatcher at `end`.
+
+        Without an exit the C function just returned. The dispatch loop around it then
+        found ctx->pc unchanged -- still this function's own start, set by the branch
+        that entered it -- looked it up and ran the same block again, for ever: a
+        silent host loop with the SPU status still "running".
+
+        The exit is the one iret and every computed branch take: ctx->pc = end,
+        trampoline = spu_indirect_branch, return. It cannot re-enter this function:
+        dispatch looks a pc up by exact registered start (spu_lookup compares the
+        address, never a containing range), this function is registered at
+        start < end, and end is no function start of this lift (tested below). So the
+        dispatch at end finds another image's code there, the interpreter fallback
+        where the context has one, or the unresolved-branch path; never a silent loop.
+
+        Trailing nop/lnop are skipped when testing the last instruction: after a
+        br/bi they are unreachable, so a range that ends in padding after its
+        transfer gets no exit and its output stays as before. One warning line per
+        function so every lift log shows where a range cuts code. lift_function called without
+        the lift's function layout (func_starts, set by main; unit fixtures lifting a lone
+        instruction) keeps the old ending: it cannot tell a cut from a fixture's end."""
+        last = None
+        for insn in insns:
+            if start <= insn.addr < end and insn.mnemonic not in ("nop", "lnop"):
+                last = insn
+        starts = getattr(self, "func_starts", None)
+        if starts is None:   # lift_function used without the lift's function layout (a unit fixture): as before
+            return
+        if last is None or end in starts:
+            return
+        if last.mnemonic in terminators and not (
+                last.mnemonic == "stop" and (last.raw & 0x3FFF) in LV2_RESUMING_STOPS):
+            return
+        func.body_lines.append(f"    /* falls off its lifted range at 0x{end:X} (no function "
+                               f"start there): exit to the dispatcher */")
+        func.body_lines.append(f"    {{ ctx->pc = {self._pc(end)}; "
+                               f"g_spu_trampoline_fn = spu_indirect_branch; return; }}")
+        self.fall_off_exits.append((start, end))
+        sys.stderr.write(f"[spu_lifter] warning: {self.image_name}: function 0x{start:X} falls off "
+                         f"its lifted range at 0x{end:X} (last instruction 0x{last.addr:X} "
+                         f"`{last.mnemonic}` is no transfer, 0x{end:X} is no function start): "
+                         f"it exits to the dispatcher there\n")
 
     def _pc(self, a: int) -> str:
         """A local-store address derived from the code's own placement: a constant, or
@@ -1394,6 +1444,8 @@ def main() -> None:
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     lifter.reloc = args.reloc
+    if not args.symbol_prefix and args.input:   # name the image in the fall-off warnings
+        lifter.image_name = os.path.basename(args.input)
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
     if lifter.bi_r0_jump:
         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
@@ -1440,12 +1492,16 @@ def main() -> None:
             json.dump({"functions": [[f.start_addr, f.end_addr] for f in lifter.functions],
                        "unsupported": lifter.unsupported,
                        "call_targets": sorted(lifter.call_targets),
-                       "branch_targets": sorted(lifter.branch_targets)}, report, indent=2)
+                       "branch_targets": sorted(lifter.branch_targets),
+                       "fall_off_exits": [list(x) for x in lifter.fall_off_exits]}, report, indent=2)
 
     print(f"Wrote {hp}")
     print(f"Wrote {sp}")
     print(f"  {len(lifter.functions)} function(s) lifted")
     print(f"  {len(lifter.call_targets)} call target(s)")
+    if lifter.fall_off_exits:
+        print(f"  {len(lifter.fall_off_exits)} function(s) fall off their lifted range (dispatcher exit): "
+              f"{', '.join(f'0x{s:X}->0x{e:X}' for s, e in lifter.fall_off_exits)}")
     if lifter.unsupported:
         total = sum(lifter.unsupported.values())
         print(f"  {total} unsupported instruction(s) across "
