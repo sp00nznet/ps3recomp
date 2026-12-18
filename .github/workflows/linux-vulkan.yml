@@ -131,6 +131,27 @@ jobs:
           cmp frame-0-0.bin frame-1-0.bin || { echo "::error::batched and unbatched frames differ"; fail=1; }
           exit $fail
 
+      # PS3RECOMP_VK_POST_AA=fxaa smooths the shown picture and nothing else.
+      - name: Post-process anti-aliasing of the display image
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_post_aa
+          fail=0
+          for aa in off fxaa; do
+            for mode in 0 1 thread; do
+              rc=0; direct=0; thread=0
+              [ "$mode" = 1 ] && direct=1
+              [ "$mode" = thread ] && thread=1
+              PS3RECOMP_VK_POST_AA=$aa PS3RECOMP_VK_DIRECT_PRESENT=$direct PS3RECOMP_RSX_PRESENT_THREAD=$thread \
+                ./build/test_vulkan_post_aa > run.log 2>&1 || rc=$?
+              echo "::group::aa=$aa mode=$mode -> exit $rc"; cat run.log; echo "::endgroup::"
+              [ "$rc" -eq 0 ] || { echo "::error::aa=$aa mode=$mode: exit $rc"; fail=1; }
+              if grep -qE "VUID|SYNC-HAZARD|SKIP" run.log; then echo "::error::aa=$aa mode=$mode: validation messages or skipped"; fail=1; fi
+            done
+          done
+          exit $fail
+
       - name: Fixed-function path (no guest programs)
         run: |
           fail=0
