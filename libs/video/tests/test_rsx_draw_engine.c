@@ -3363,6 +3363,55 @@ static void test_shown_lines(void)
     rsx_draw_engine_set_video_mode(0, 0);
 }
 
+/* ---- a surface clip origin ----------------------------------------------- */
+
+/* A level of a blur pyramid: drawn into a part of a wide surface through the
+ * clip origin, then sampled at that part's own address. */
+static void test_clip_origin(void)
+{
+    printf("-- surface clip origin\n");
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);               /* A8R8G8B8, no zeta, linear */
+    m(M_COLOR_A_PITCH, 2048u);
+    draw_triangle();
+    const u32 whole = stub.bound_surface;
+    const int made = stub.n_color_create;
+
+    m(M_SURFACE_CLIP_H, (128u << 16) | 64u);
+    m(M_SURFACE_CLIP_V, (64u << 16) | 32u);
+    m(0x02B8, (32u << 16) | 64u);              /* SET_WINDOW_OFFSET: the same origin */
+    draw_triangle();
+    const u32 level = stub.bound_surface;
+    CHECK(level != whole && stub.alive[whole] && stub.n_color_create == made + 1 &&
+          stub.color_w == 128 && stub.color_h == 64,
+          "a clip origin draws into a target of its own (%ux%u)", stub.color_w, stub.color_h);
+
+    /* Back to another target, and sample the level where it lies. */
+    m(M_SURFACE_CLIP_H, 256u << 16); m(M_SURFACE_CLIP_V, 256u << 16); m(0x02B8, 0);
+    m(M_COLOR_A_OFFSET, 0xC0000u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u + 32u * 2048u + 64u * 4u);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | (0xA5u << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
+    m(0x1840, 2048u);
+    const int uploads = stub.n_texture_upload;
+    draw_triangle();
+    CHECK(stub.bound_tex[0] == level && stub.n_texture_upload == uploads,
+          "a texture at the clipped part's address is that target");
+    engine_down();
+
+    /* A window offset that says something else: the surface's own origin. */
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);
+    m(M_COLOR_A_PITCH, 2048u);
+    draw_triangle();
+    const u32 before = stub.bound_surface;
+    m(M_SURFACE_CLIP_H, (256u << 16) | 64u);
+    m(M_SURFACE_CLIP_V, (256u << 16) | 32u);
+    draw_triangle();
+    CHECK(stub.bound_surface == before, "another window offset keeps the surface's origin");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3382,6 +3431,7 @@ int main(int argc, char** argv)
         return g_failures ? 1 : 0;
     }
     test_surface_set();
+    test_clip_origin();
     test_surface_aliasing();
     test_mrt_set();
     test_texture_cache();
