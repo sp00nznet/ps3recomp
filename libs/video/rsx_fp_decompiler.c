@@ -374,7 +374,7 @@ static const char* input_expr(u32 input_src)
      * Texture coordinates and the vertex output registers remain unbounded. */
     case 0x1: return "saturate(input.col0)"; /* COL0 */
     case 0x2: return "saturate(input.col1)"; /* COL1 */
-    case 0x3: return "input.fog";      /* FOGC */
+    case 0x3: return "_fogc";         /* fixed-function FOGC */
     case 0xC: return "input.tc8";      /* TC8 (VP o15) */
     case 0xD: return "input.tc9";      /* TC9 (VP o6) */
     /* FACING: +1 on a front face, -1 on a back face (RPCS3's `ssa`). Two-sided
@@ -711,6 +711,21 @@ static int rsx_fp_decompile_internal(
         /* Condition-code registers for exec_if predication / set_cond. Reset
          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
+    /* Same RSX fixed fog control as the patched Windows decompiler.
+     * Parameters remain dynamic uniforms; they do not split pipelines. */
+    if (buffered)
+        out_puts(&o,
+        "    float4 _fogc = float4(input.fog.x, 0.0, 0.0, 0.0);\n"
+        "    { float _fx = input.fog.x; int _fm = (int)fp_fog.z;\n"
+        "      if (_fm == 1) _fogc.y = fp_fog.y * _fx + (fp_fog.x - 1.0);\n"
+        "      else if (_fm == 2) _fogc.y = exp(11.084 * (fp_fog.y * _fx + fp_fog.x - 1.5));\n"
+        "      else if (_fm == 3) { float _q = 4.709 * (fp_fog.y * _fx + fp_fog.x - 1.5); _fogc.y = exp(-_q * _q); }\n"
+        "      else if (_fm == 4) _fogc.y = exp(11.084 * (fp_fog.y * abs(_fx) + fp_fog.x - 1.5));\n"
+        "      else if (_fm == 5) { float _q = 4.709 * (fp_fog.y * abs(_fx) + fp_fog.x - 1.5); _fogc.y = exp(-_q * _q); }\n"
+        "      else if (_fm == 6) _fogc.y = fp_fog.y * abs(_fx) + (fp_fog.x - 1.0);\n"
+        "      if (_fm != 0) _fogc.y = saturate(_fogc.y); }\n");
+    else
+        out_puts(&o, "    float4 _fogc = input.fog;\n");
     /* RSX_FP_DEBUG=<structural hash hex>:<n>:<reg[.swz]>: in the program
      * with that structural hash (rsx_fp_structural_hash with the FNV offset
      * basis as seed, the "fp" the engine's pipeline log and shader dump
@@ -1398,6 +1413,7 @@ static int rsx_fp_decompile_internal(
             "cbuffer PSConstants : register(b1) {\n"
             "    float4 fp_constants[%u];\n"
             "    float4 fp_alpha;\n"
+            "    float4 fp_fog;\n"
             "};\n",
             buffered_constant_count ? buffered_constant_count : 1u);
         out_puts(&p, constants_decl);

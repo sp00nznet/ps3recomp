@@ -113,6 +113,7 @@ extern u32 ppu_vm_size;
 
 typedef struct {
     u32 location, offset;
+    int dummy_colour_target; /* invalid pitch: private depth-only attachment */
     u32 w, h;
     u32 pitch;              /* guest bytes per row, from SET_SURFACE_PITCH */
     u32 aa_grid;            /* samples per pixel, aa_sx | aa_sy << 8          */
@@ -890,12 +891,18 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
 {
     if (!want_w) want_w = g.width;
     if (!want_h) want_h = g.height;
+    const u32 key_bpp = want_fmt == RSX_BE_FMT_R16G16B16A16F ? 8u
+                       : want_fmt == RSX_BE_FMT_R32G32B32A32F ? 16u
+                       : want_fmt == RSX_BE_FMT_R8 ? 1u
+                       : want_fmt == RSX_BE_FMT_R8G8 ? 2u : 4u;
+    const int dummy = pitch && (u64)pitch < (u64)want_w * key_bpp;
 
     bridge_observe(VKB_OBS_COLOUR_RESOURCE, location, offset,
                    (u64)want_h * (pitch ? pitch : (u64)want_w * 4));
     u32 slot = ENG_MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
+        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
+            g.surfaces[i].dummy_colour_target == dummy) {
             const eng_surface* s = &g.surfaces[i];
             if (s->fmt == want_fmt &&
                 ((s->w == want_w && s->h == want_h) ||
@@ -931,7 +938,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
 
     u32 seed_row = 0;
-    const void* seed = eng_surface_seed(location, offset, want_w, want_h,
+    const void* seed = dummy ? NULL : eng_surface_seed(location, offset, want_w, want_h,
                                         want_fmt, &seed_row);
     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
                                                  want_w, want_h, seed, seed_row);
@@ -949,7 +956,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
-    s->location = location; s->offset = offset;
+    s->location = location; s->offset = offset; s->dummy_colour_target = dummy;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
@@ -1037,7 +1044,7 @@ static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
     u32 best = ENG_INVALID;
     for (u32 i = 0; i < g.n_surfaces; i++) {
         const eng_surface* s = &g.surfaces[i];
-        if (!s->handle || s->location != location || offset < s->offset) continue;
+        if (!s->handle || s->dummy_colour_target || s->location != location || offset < s->offset) continue;
         const u32 bpp = eng_transfer_bpp(s->fmt);
         if (!bpp || s->pitch != pitch) continue;
         const u32 d = offset - s->offset;
@@ -3092,7 +3099,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                base_fmt == RSX_TEX_FMT_DXT23 ||
                                base_fmt == RSX_TEX_FMT_DXT45;
         for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+            if (!g.surfaces[i].handle || g.surfaces[i].dummy_colour_target || g.surfaces[i].location != t.location ||
                 g.surfaces[i].offset != t.offset)
                 continue;
             surface_at = (int)i;
@@ -3800,7 +3807,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
      * rsx_fp_decompile_buffered_ex compiled the shader against. */
     const u32 nslots = g.fp_constants.count ? g.fp_constants.count : 1u;
     /* + fp_dbounds after fp_alpha for a depth-bounded draw. */
-    const u32 fp_bytes = (nslots + (s_dbz.unit ? 2u : 1u)) * 16u;
+    const u32 fp_bytes = (nslots + (s_dbz.unit ? 3u : 2u)) * 16u; /* alpha, optional bounds, fog */
     if (g.fp_cb_cap < fp_bytes) {
         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
         if (!n) return;
@@ -3819,7 +3826,19 @@ static void sink_end(void* user, const rsx_dispatch* r)
       alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
       alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
       alpha[3] = 0.0f;
-      if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
+      if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; }
+      /* fp_dbounds is injected immediately after fp_alpha by the decompiler;
+       * fp_fog follows it, or follows alpha when bounds are not emulated. */
+      float* fog = alpha + (s_dbz.unit ? 8 : 4);
+      const u32 p0 = rsx_dsp_reg(&g.rsx, 0x08D4), p1 = rsx_dsp_reg(&g.rsx, 0x08D8);
+      memcpy(&fog[0], &p0, 4); memcpy(&fog[1], &p1, 4);
+      switch (rsx_dsp_reg(&g.rsx, 0x08CC)) {
+      case 0x2601u: fog[2] = 1; break; case 0x0800u: fog[2] = 2; break;
+      case 0x0801u: fog[2] = 3; break; case 0x0802u: fog[2] = 4; break;
+      case 0x0803u: fog[2] = 5; break; case 0x0804u: fog[2] = 6; break;
+      default: fog[2] = 0; break;
+      }
+      fog[3] = 0; }
 
     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
 
@@ -4049,7 +4068,7 @@ static u32 eng_present_surface(u32 buffer_id)
     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
         const eng_display_buffer* d = &g.display_buffers[buffer_id];
         for (u32 i = 0; i < g.n_surfaces; i++)
-            if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
+            if (g.surfaces[i].handle && !g.surfaces[i].dummy_colour_target && g.surfaces[i].location == d->location &&
                 g.surfaces[i].offset == d->offset)
                 return i;
     }
@@ -4344,7 +4363,7 @@ int rsx_draw_engine_bridge_presentable(u32 id)
     const eng_display_buffer* d = &g.display_buffers[id];
     for (u32 i = 0; i < g.n_surfaces; i++) {
         const eng_surface* s = &g.surfaces[i];
-        if (s->handle && s->location == d->location && s->offset == d->offset &&
+        if (s->handle && !s->dummy_colour_target && s->location == d->location && s->offset == d->offset &&
             s->pitch == d->pitch && s->w == d->width && s->h == d->height) return 1;
     }
     return 0;
