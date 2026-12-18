@@ -3879,8 +3879,10 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
  * `src` to (dx, dy) of `dst`, w x h, in command order (batched like a depth
  * snapshot). At a render scale each side copies its own scaled pixels; equal
  * scales copy, different ones blit. Returns 1 when recorded. */
-int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
+static int vk_eng_copy_region(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy,
+                              u32 w, u32 h)
 {
+    (void)user;
     static int enabled = -1;
     if (enabled < 0) {
         const char* e = getenv("PS3RECOMP_VK_GPU_COPY");
@@ -5237,6 +5239,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .depth_target_release = vk_eng_depth_target_release,
     .depth_snapshot       = vk_eng_depth_snapshot,
     .depth_as_color       = vk_eng_depth_as_color,
+    .copy_region          = vk_eng_copy_region,
     .color_snapshot       = vk_eng_color_snapshot,
     .pipeline_create      = vk_eng_pipeline_create,
     .pipeline_release     = vk_eng_pipeline_release,

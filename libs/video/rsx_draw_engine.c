@@ -1259,7 +1259,6 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
  * written: what lands outside the destination surface is only in guest memory
  * on the CPU path, and the destination surface is marked as rendered so a
  * later CPU read of it is read back. Returns 1 when done. */
-extern int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h);
 int rsx_draw_engine_gpu_copy(u32 src_loc, u32 src_off, u32 src_pitch,
                              u32 dst_loc, u32 dst_off, u32 dst_pitch, u32 w, u32 h)
 {
@@ -1281,7 +1280,8 @@ int rsx_draw_engine_gpu_copy(u32 src_loc, u32 src_off, u32 src_pitch,
     const u32 ch = h < d->h - dy ? h : d->h - dy;
     /* ... must all come from the source surface. */
     if (cw > s->w - sx || ch > s->h - sy) return 0;
-    if (!rsx_vk_eng_copy_region(s->handle, sx, sy, d->handle, dx, dy, cw, ch)) return 0;
+    if (!g.be->copy_region || !g.be->copy_region(g.be->user, s->handle, sx, sy, d->handle, dx, dy, cw, ch))
+        return 0;
     eng_surface* dm = &g.surfaces[ds];
     dm->color_serial = ++g.write_serial;
     dm->guest_dirty = 1;
