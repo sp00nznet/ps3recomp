@@ -528,6 +528,7 @@ static void vk_destroy_image(vk_image* im);
  * -------------------------------------------------------------------------*/
 #include "rsx_vk_post_aa.spv.h"
 #include "rsx_vk_depth_argb.spv.h"
+#include "rsx_vk_box_down.spv.h"
 static struct {
     int on;
     vk_image img;
@@ -657,6 +658,93 @@ static void vk_post_aa_record(VkCommandBuffer cb)
     };
     pvkCmdCopyImage(cb, s_paa.img.img, VK_IMAGE_LAYOUT_GENERAL, vk_disp_img(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+}
+
+/* ---- render scale: box downsample ------------------------------------------
+ * s_hi (S x the guest size) averaged S x S into s_vk.color, the guest-size
+ * copy the read-back, the frame dump and a window near the guest size show.
+ * A linear blit takes only 2 x 2 of the S x S samples: fine at 2x, aliasing at
+ * 3x and 4x. Failure falls back to that blit. */
+static struct {
+    int on;
+    VkSampler smp;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+} s_box;
+
+static void vk_box_shutdown(void)
+{
+    if (!s_vk.device) return;
+    if (s_box.pipe) pvkDestroyPipeline(s_vk.device, s_box.pipe, NULL);
+    if (s_box.pl)   pvkDestroyPipelineLayout(s_vk.device, s_box.pl, NULL);
+    if (s_box.pool) pvkDestroyDescriptorPool(s_vk.device, s_box.pool, NULL);
+    if (s_box.dsl)  pvkDestroyDescriptorSetLayout(s_vk.device, s_box.dsl, NULL);
+    if (s_box.smp)  pvkDestroySampler(s_vk.device, s_box.smp, NULL);
+    memset(&s_box, 0, sizeof s_box);
+}
+
+/* After s_hi and s_vk.color exist. */
+static void vk_box_init(void)
+{
+    if (!s_hi.img) return;
+    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
+    VkDescriptorSetLayoutBinding bind[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 2, .pBindings = bind };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 } };
+    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps };
+    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                     .codeSize = sizeof rsx_vk_box_down_spv, .pCode = rsx_vk_box_down_spv };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (pvkCreateSampler(s_vk.device, &sci, NULL, &s_box.smp) != VK_SUCCESS ||
+        pvkCreateDescriptorSetLayout(s_vk.device, &dci, NULL, &s_box.dsl) != VK_SUCCESS)
+        goto fail;
+    VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &s_box.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    if (pvkCreatePipelineLayout(s_vk.device, &lci, NULL, &s_box.pl) != VK_SUCCESS ||
+        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_box.pool) != VK_SUCCESS ||
+        pvkCreateShaderModule(s_vk.device, &mci, NULL, &mod) != VK_SUCCESS)
+        goto fail;
+    VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
+        .layout = s_box.pl };
+    VkResult pr = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_box.pipe);
+    pvkDestroyShaderModule(s_vk.device, mod, NULL);
+    mod = VK_NULL_HANDLE;
+    if (pr != VK_SUCCESS) goto fail;
+    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = s_box.pool, .descriptorSetCount = 1, .pSetLayouts = &s_box.dsl };
+    if (pvkAllocateDescriptorSets(s_vk.device, &ai, &s_box.set) != VK_SUCCESS) goto fail;
+    VkDescriptorImageInfo src = { s_box.smp, s_hi.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo dst = { VK_NULL_HANDLE, s_vk.color.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_box.set, .dstBinding = 0,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_box.set, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dst },
+    };
+    pvkUpdateDescriptorSets(s_vk.device, 2, w, 0, NULL);
+    s_box.on = 1;
+    return;
+fail:
+    if (mod) pvkDestroyShaderModule(s_vk.device, mod, NULL);
+    VK_LOG("render scale: box downsample setup failed, using a linear blit\n");
+    vk_box_shutdown();
 }
 
 static void vk_destroy_image(vk_image* im)
@@ -2273,7 +2361,14 @@ static vk_rect vk_window_fit(void)
  * (letterboxed to the frame's aspect ratio), leaving it in PRESENT_SRC. */
 static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
 {
-    vk_barrier_image_on(cb, vk_disp_img(), VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    const vk_rect fit = vk_window_fit();
+    /* At a render scale, a window not much larger than the guest frame shows
+     * the box-filtered guest-size copy (the Steam Deck's 1280x720 of 800 is
+     * exactly it); a larger one shows the full display image. */
+    const int small = s_box.on && fit.w * 4u <= s_vk.width * 5u;
+    const VkImage src_img = small ? s_vk.color.img : vk_disp_img();
+    const u32 src_w = small ? s_vk.width : vk_disp_w(), src_h = small ? s_vk.height : vk_disp_h();
+    vk_barrier_image_on(cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -2283,7 +2378,6 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           0, 0, NULL, 0, NULL, 1, &b);
-    const vk_rect fit = vk_window_fit();
     if (fit.w != s_vk.sc_extent.width || fit.h != s_vk.sc_extent.height) {
         /* The bars. The clear and the blit write disjoint pixels, so they need no barrier between them. */
         static const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
@@ -2292,14 +2386,14 @@ static void vk_record_window_blit(VkCommandBuffer cb, u32 idx)
     }
     VkImageBlit blit = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .srcOffsets = { { 0, 0, 0 }, { (int32_t)vk_disp_w(), (int32_t)vk_disp_h(), 1 } },
+        .srcOffsets = { { 0, 0, 0 }, { (int32_t)src_w, (int32_t)src_h, 1 } },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .dstOffsets = { { (int32_t)fit.x, (int32_t)fit.y, 0 },
                         { (int32_t)(fit.x + fit.w), (int32_t)(fit.y + fit.h), 1 } },
     };
-    pvkCmdBlitImage(cb, vk_disp_img(), VK_IMAGE_LAYOUT_GENERAL,
+    pvkCmdBlitImage(cb, src_img, VK_IMAGE_LAYOUT_GENERAL,
                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    1, &blit, VK_FILTER_LINEAR);
+                    1, &blit, (fit.w == src_w && fit.h == src_h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -2942,6 +3036,7 @@ static void vk_rs_shutdown(void)
 {
     for (int i = 0; i < VK_RS_SCRATCH; i++) vk_destroy_image(&s_rs_scratch[i].im);
     memset(s_rs_scratch, 0, sizeof s_rs_scratch);
+    vk_box_shutdown();
     vk_destroy_image(&s_hi);
 }
 /* Float formats without guaranteed linear filtering copy down by point sampling. */
@@ -3427,7 +3522,16 @@ static void vk_eng_present(void* user, u32 surface)
                             vk_disp_img(), VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                             (sw == dw && sh == dh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
             vk_post_aa_record(cb);
-            if (s_hi.img) {   /* the guest-size copy the read-back and the dump use */
+            if (s_hi.img && s_box.on) {   /* the guest-size copy: read-back, dump, small window */
+                vk_barrier_image_on(cb, s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+                pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_box.pipe);
+                pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_box.pl, 0, 1, &s_box.set, 0, NULL);
+                const int32_t pc[3] = { (int32_t)s_vk.width, (int32_t)s_vk.height, (int32_t)s_rs };
+                pvkCmdPushConstants(cb, s_box.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+                pvkCmdDispatch(cb, (s_vk.width + 7u) / 8u, (s_vk.height + 7u) / 8u, 1);
+                vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+            } else if (s_hi.img) {   /* the guest-size copy the read-back and the dump use */
                 vk_barrier_image_on(cb, s_hi.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
                 vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
                 VkImageBlit down = {
@@ -5242,7 +5346,8 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (vk_pick_depth_format()) return -1;
     if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
     if (s_rs > 1) {
         s_hi_w = s_vk.width * s_rs; s_hi_h = s_vk.height * s_rs;
@@ -5264,6 +5369,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         vk_guest_shutdown();
     }
     vk_post_aa_init();
+    vk_box_init();
 
     /* Both targets UNDEFINED -> GENERAL once. Colour starts opaque black so a
      * present before the first clear reads defined memory; depth starts at

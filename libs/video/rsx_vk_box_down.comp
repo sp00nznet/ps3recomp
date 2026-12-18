@@ -1,0 +1,20 @@
+#version 450
+// Render scale: the display image (S times the guest size) shrunk to the guest
+// size by averaging every S x S block, so all of the extra samples count. A
+// single linear blit reads only 2 x 2 of them, which at 3x and 4x aliases.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { ivec2 size; int scale; } pc;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    vec4 sum = vec4(0.0);
+    ivec2 base = p * pc.scale;
+    for (int y = 0; y < pc.scale; y++)
+        for (int x = 0; x < pc.scale; x++)
+            sum += texelFetch(src, base + ivec2(x, y), 0);
+    imageStore(dst, p, sum / float(pc.scale * pc.scale));
+}
