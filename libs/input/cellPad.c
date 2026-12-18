@@ -109,6 +109,16 @@ static SDL_JoystickGUID    s_sdl_last_guid[PAD_MAX_HOST_PORTS];
 static int                 s_sdl_had[PAD_MAX_HOST_PORTS];
 static unsigned long long  s_sdl_scan_ms;   /* last device-list scan (pad_now_ms) */
 static int s_sdl_inited = 0;
+
+/* SDL's joystick and event code is not safe against two threads at once.
+ * The pads are polled from guest threads while the host pumps the window's
+ * events (rsx_vulkan_backend_pump_messages) on its own thread; on a Steam
+ * Deck in Game Mode (sdl2-compat over SDL3, Steam's virtual pad present)
+ * the two raced and corrupted the heap inside cellPadInit. Every SDL call
+ * here, and the Vulkan backend's pump, run under this lock. */
+static SDL_SpinLock s_sdl_lock;
+void ps3recomp_sdl_lock(void)   { SDL_AtomicLock(&s_sdl_lock); }
+void ps3recomp_sdl_unlock(void) { SDL_AtomicUnlock(&s_sdl_lock); }
 #endif
 
 /* A port with no device behind it: nothing pressed and both sticks CENTRED.
@@ -804,9 +814,13 @@ static void pad_poll_backend(void)
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
 #elif PAD_BACKEND_SDL2
+    ps3recomp_sdl_lock();
     pad_poll_sdl2();
 #endif
     if (!s_host_state[0].connected) pad_poll_keyboard();
+#if PAD_BACKEND_SDL2
+    ps3recomp_sdl_unlock();
+#endif
     pad_track_assign();
     pad_unlock();
 }
@@ -836,7 +850,13 @@ s32 cellPadInit(u32 max_connect)
         pad_host_release(&s_host_state[i]);
 
     pad_lock();
+#if PAD_BACKEND_SDL2
+    ps3recomp_sdl_lock();
+#endif
     pad_init_backend();
+#if PAD_BACKEND_SDL2
+    ps3recomp_sdl_unlock();
+#endif
     pad_unlock();
 
     /* Do an initial poll to detect connected controllers */
@@ -859,7 +879,13 @@ s32 cellPadEnd(void)
         return CELL_PAD_ERROR_NOT_OPENED;
 
     pad_lock();
+#if PAD_BACKEND_SDL2
+    ps3recomp_sdl_lock();
+#endif
     pad_shutdown_backend();
+#if PAD_BACKEND_SDL2
+    ps3recomp_sdl_unlock();
+#endif
     pad_unlock();
 
     s_pad_initialized = 0;
@@ -1517,7 +1543,9 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 
 #if PAD_BACKEND_SDL2
     pad_lock();
+    ps3recomp_sdl_lock();
     pad_sdl_rumble_send((int)port_no);
+    ps3recomp_sdl_unlock();
     pad_unlock();
 #endif
 
