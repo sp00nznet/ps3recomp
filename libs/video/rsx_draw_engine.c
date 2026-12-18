@@ -886,6 +886,48 @@ static void eng_churn_note(u32 kind, u32 location, u32 offset, u32 ofmt, u32 ow,
  * sample resolution, so the same memory declared without antialiasing is a
  * different layout, and drawing it into the larger target would squeeze the
  * frame into its left part. */
+/* Surface clip origin (Tokyo Jungle Linux port). RSX renders a target whose
+ * SET_SURFACE_CLIP origin is non-zero into that sub-rectangle of the surface.
+ * TJ builds its bloom/depth-of-field pyramid that way: every level lives in one
+ * 2560-wide atlas, with the clip origin equal to the window offset and the
+ * viewport at 0,0, and is sampled back as a texture at
+ * base + y * pitch + x * bpp. Rebase such targets to that byte address with
+ * the clip's size, so the sub-surface drawn is the one later sampled. Without
+ * this, every level lands at the atlas origin and the composite blends stale
+ * memory: a seam at x = 1024 and ghosts of old frames. Evidence:
+ * experiments/claude-parity/README.md "Clip origin". */
+static u32 eng_color_bpp(u32 f)
+{
+    switch (f) {
+    case 1: case 2: case 3: case 10: return 2u;   /* X1R5G5B5 x2, R5G6B5, G8B8 */
+    case 9: return 1u;                            /* B8 */
+    case 0xB: return 8u;                          /* FP16 RGBA */
+    case 0xC: return 16u;                         /* FP32 RGBA */
+    default: return 4u;                           /* 32-bit formats, X32 */
+    }
+}
+static void eng_get_surface_rebased(const rsx_dispatch* rsx, rsx_dsp_surface* sf)
+{
+    rsx_dsp_get_surface(rsx, sf);
+    if (!(sf->clip_x | sf->clip_y) || sf->aa_sx != 1 || sf->aa_sy != 1) return;
+    const u32 woff = rsx_dsp_reg(rsx, 0x02B8);   /* SET_WINDOW_OFFSET */
+    if ((woff & 0xFFFFu) != sf->clip_x || (woff >> 16) != sf->clip_y) {
+        static u32 logs = 0;
+        if (logs++ < 8)
+            fprintf(stderr, "[rsx engine] clip origin %u,%u with window offset %u,%u: not rebased\n",
+                    sf->clip_x, sf->clip_y, woff & 0xFFFFu, woff >> 16);
+        return;
+    }
+    const u32 bpp = eng_color_bpp(sf->color_format);
+    for (u32 i = 0; i < 4; i++)
+        if (sf->color_pitch[i] >= 64u)
+            sf->color_offset[i] += sf->clip_y * sf->color_pitch[i] + sf->clip_x * bpp;
+    if (sf->zeta_pitch >= 64u)
+        sf->zeta_offset += sf->clip_y * sf->zeta_pitch + sf->clip_x * (sf->depth_format == 1 ? 2u : 4u);
+    sf->clip_x = sf->clip_y = 0;
+}
+#define rsx_dsp_get_surface(r, s) eng_get_surface_rebased((r), (s))
+
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
 {
