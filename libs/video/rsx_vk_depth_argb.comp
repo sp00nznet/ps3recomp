@@ -1,0 +1,37 @@
+#version 450
+// A D32_SFLOAT depth target (copied into `depth`, one float per pixel, rows
+// of `size.x`) as the texels a linear A8R8G8B8 texture decode gives for its
+// Z24S8 bytes in guest memory: big-endian word d24 << 8 | stencil (0), read
+// as A = d[23:16], R = d[15:8], G = d[7:0], B = 0. The 24-bit value is
+// round(d * 0xFFFFFF) taken exactly, as the engine's double-precision store
+// takes it (see the Metal backend's eng_depth_round), in 32-bit integers.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Depth { float depth[]; };
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { uvec2 size; } pc;
+
+uint depth_round24(float d)
+{
+    if (d >= 1.0) return 0xFFFFFFu;
+    if (!(d > 0.0)) return 0u;
+    uint b = floatBitsToUint(d);
+    uint e = (b >> 23) & 0xFFu;
+    uint m = (b & 0x7FFFFFu) | (e != 0u ? 0x800000u : 0u);
+    uint s = 150u - max(e, 1u);                 // d = m * 2^-s, s > 23 here
+    if (s >= 64u) return 0u;
+    uint hi, lo;
+    umulExtended(m, 0xFFFFFFu, hi, lo);         // m * (2^24 - 1)
+    uint carry;
+    if (s - 1u < 32u) { lo = uaddCarry(lo, 1u << (s - 1u), carry); hi += carry; }
+    else hi += 1u << (s - 33u);
+    return s >= 32u ? hi >> (s - 32u) : (lo >> s) | (hi << (32u - s));
+}
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.size.x || p.y >= pc.size.y) return;
+    uint v = depth_round24(depth[p.y * pc.size.x + p.x]);
+    imageStore(dst, ivec2(p), vec4(float((v >> 8) & 0xFFu), float(v & 0xFFu), 0.0,
+                                   float(v >> 16)) / 255.0);
+}

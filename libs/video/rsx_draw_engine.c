@@ -113,6 +113,7 @@ extern u32 ppu_vm_size;
 
 typedef struct {
     u32 location, offset;
+    int dummy_colour_target; /* invalid pitch: private depth-only attachment */
     u32 w, h;
     u32 pitch;              /* guest bytes per row, from SET_SURFACE_PITCH */
     u32 aa_grid;            /* samples per pixel, aa_sx | aa_sy << 8          */
@@ -123,6 +124,7 @@ typedef struct {
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
+    u8  transfer_dirty;     /* content last replaced by a guest transfer      */
 } eng_surface;
 
 typedef struct {
@@ -136,6 +138,7 @@ typedef struct {
     int snapshot_valid;
     u64 depth_serial;      /* g.write_serial of the last depth write or clear */
     int guest_dirty;       /* written since guest memory last got a copy     */
+    int bridge_safe_clear; /* bounded adapter: full clear, zero stencil, no draw */
     u32 zfmt, pitch;       /* SURFACE_FORMAT depth field and zeta pitch then */
     u32 used_w, used_h;    /* the clip that write went through              */
     u32 conv;              /* depth_as_color of the depth at conv_serial, or 0 */
@@ -284,6 +287,14 @@ static struct {
 /* rsx_dsp_* locations are RSX_LOCATION_LOCAL = 0 / _MAIN = 1;
  * cellGcmResolveLocated's argument is the opposite sense (1 = local), and
  * getting that backwards resolves every VRAM object through the IO table. */
+#include "rsx_vk_engine_observer.h"
+static rsx_vkb_engine_observer_fn s_bridge_observer;
+void rsx_draw_engine_bridge_set_access_observer(rsx_vkb_engine_observer_fn fn)
+{ s_bridge_observer = fn; }
+static void bridge_observe(u32 op, u32 loc, u32 off, u64 span)
+{ if (s_bridge_observer) s_bridge_observer(op, loc, off, span ? span : 1); }
+static void bridge_observe_z(u32 op, const eng_zdepth* z)
+{ bridge_observe(op, z->location, z->offset, (u64)z->h * (z->pitch ? z->pitch : (u64)z->w * 4)); }
 static rsx_vertex_guest_ptr_fn s_guest_reader;
 static void* s_guest_user;
 
@@ -297,6 +308,7 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
                                u32 min_bytes)
 {
     (void)user;
+    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, min_bytes);
     if (!min_bytes || min_bytes > (256u << 20)) return NULL;
     if (s_guest_reader) return s_guest_reader(s_guest_user, location, offset, min_bytes);
     if (!vm_base) return NULL;
@@ -875,15 +887,65 @@ static void eng_churn_note(u32 kind, u32 location, u32 offset, u32 ofmt, u32 ow,
  * sample resolution, so the same memory declared without antialiasing is a
  * different layout, and drawing it into the larger target would squeeze the
  * frame into its left part. */
+/* Surface clip origin (Tokyo Jungle Linux port). RSX renders a target whose
+ * SET_SURFACE_CLIP origin is non-zero into that sub-rectangle of the surface.
+ * TJ builds its bloom/depth-of-field pyramid that way: every level lives in one
+ * 2560-wide atlas, with the clip origin equal to the window offset and the
+ * viewport at 0,0, and is sampled back as a texture at
+ * base + y * pitch + x * bpp. Rebase such targets to that byte address with
+ * the clip's size, so the sub-surface drawn is the one later sampled. Without
+ * this, every level lands at the atlas origin and the composite blends stale
+ * memory: a seam at x = 1024 and ghosts of old frames. Evidence:
+ * experiments/claude-parity/README.md "Clip origin". */
+static u32 eng_color_bpp(u32 f)
+{
+    switch (f) {
+    case 1: case 2: case 3: case 10: return 2u;   /* X1R5G5B5 x2, R5G6B5, G8B8 */
+    case 9: return 1u;                            /* B8 */
+    case 0xB: return 8u;                          /* FP16 RGBA */
+    case 0xC: return 16u;                         /* FP32 RGBA */
+    default: return 4u;                           /* 32-bit formats, X32 */
+    }
+}
+static void eng_get_surface_rebased(const rsx_dispatch* rsx, rsx_dsp_surface* sf)
+{
+    rsx_dsp_get_surface(rsx, sf);
+    if (!(sf->clip_x | sf->clip_y) || sf->aa_sx != 1 || sf->aa_sy != 1) return;
+    const u32 woff = rsx_dsp_reg(rsx, 0x02B8);   /* SET_WINDOW_OFFSET */
+    if ((woff & 0xFFFFu) != sf->clip_x || (woff >> 16) != sf->clip_y) {
+        static u32 logs = 0;
+        if (logs++ < 8)
+            fprintf(stderr, "[rsx engine] clip origin %u,%u with window offset %u,%u: not rebased\n",
+                    sf->clip_x, sf->clip_y, woff & 0xFFFFu, woff >> 16);
+        return;
+    }
+    const u32 bpp = eng_color_bpp(sf->color_format);
+    for (u32 i = 0; i < 4; i++)
+        if (sf->color_pitch[i] >= 64u)
+            sf->color_offset[i] += sf->clip_y * sf->color_pitch[i] + sf->clip_x * bpp;
+    if (sf->zeta_pitch >= 64u)
+        sf->zeta_offset += sf->clip_y * sf->zeta_pitch + sf->clip_x * (sf->depth_format == 1 ? 2u : 4u);
+    sf->clip_x = sf->clip_y = 0;
+}
+#define rsx_dsp_get_surface(r, s) eng_get_surface_rebased((r), (s))
+
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
 {
     if (!want_w) want_w = g.width;
     if (!want_h) want_h = g.height;
+    const u32 key_bpp = want_fmt == RSX_BE_FMT_R16G16B16A16F ? 8u
+                       : want_fmt == RSX_BE_FMT_R32G32B32A32F ? 16u
+                       : want_fmt == RSX_BE_FMT_R8 ? 1u
+                       : want_fmt == RSX_BE_FMT_R8G8 ? 2u : 4u;
+    const int dummy = pitch && (u64)pitch < (u64)want_w * key_bpp;
 
+    bridge_observe(VKB_OBS_COLOUR_RESOURCE, location, offset,
+                   (u64)want_h * (pitch ? pitch : (u64)want_w * 4));
     u32 slot = ENG_MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
+        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
+            g.surfaces[i].dummy_colour_target == dummy) {
             const eng_surface* s = &g.surfaces[i];
             if (s->fmt == want_fmt &&
                 ((s->w == want_w && s->h == want_h) ||
@@ -919,7 +981,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
 
     u32 seed_row = 0;
-    const void* seed = eng_surface_seed(location, offset, want_w, want_h,
+    const void* seed = dummy ? NULL : eng_surface_seed(location, offset, want_w, want_h,
                                         want_fmt, &seed_row);
     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
                                                  want_w, want_h, seed, seed_row);
@@ -936,8 +998,9 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
+    s->transfer_dirty = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
-    s->location = location; s->offset = offset;
+    s->location = location; s->offset = offset; s->dummy_colour_target = dummy;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
@@ -1021,10 +1084,11 @@ static u32 eng_transfer_bpp(rsx_be_format fmt)
  * it did). */
 static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
 {
+    bridge_observe(VKB_OBS_COLOUR_RESOURCE, location, offset, 1);
     u32 best = ENG_INVALID;
     for (u32 i = 0; i < g.n_surfaces; i++) {
         const eng_surface* s = &g.surfaces[i];
-        if (!s->handle || s->location != location || offset < s->offset) continue;
+        if (!s->handle || s->dummy_colour_target || s->location != location || offset < s->offset) continue;
         const u32 bpp = eng_transfer_bpp(s->fmt);
         if (!bpp || s->pitch != pitch) continue;
         const u32 d = offset - s->offset;
@@ -1093,8 +1157,13 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
     }
 }
 
+static int s_bridge_readback_ok;
+static unsigned long long s_bridge_guest_draws;
+
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
+    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, (u64)pitch * h);
+    s_bridge_readback_ok = 0;
     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
     u32 xb = 0, y = 0;
     const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y);
@@ -1139,10 +1208,12 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
         if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, location, offset + r * pitch, src + skip, bytes);
         else                     memcpy(dst, src + skip, bytes);
     }
+    s_bridge_readback_ok = 1;
 }
 
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
+    bridge_observe(VKB_OBS_GUEST_POINTER, location, offset, (u64)pitch * h);
     if (!g.ready || !g.be->color_target_write || !pitch || !w || !h) return;
     u32 x = 0, y = 0;
     const u32 slot = eng_surface_at(location, offset, pitch, &x, &y);
@@ -1170,7 +1241,56 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
                 eng_nonzero_pixels(rows, w * h, 4u));
     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+    g.surfaces[slot].transfer_dirty = 1;
     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
+}
+
+/* An exact 1:1 copy of 32-bit pixels between two A8R8G8B8 colour surfaces
+ * (NV3089 SRCCOPY at unit scale), done on the GPU in command order instead of
+ * guest_read -> CPU copy -> guest_wrote. Tokyo Jungle copies each finished
+ * frame into its blur atlas that way, four times a frame: every one a wait for
+ * the GPU, a read-back, a CPU copy and an upload.
+ *
+ * The rectangles resolve exactly as the CPU path's do: each start address to
+ * the one surface holding it, clipped to that surface. The copy is taken only
+ * when the source surface covers everything the destination surface gets;
+ * otherwise (and for anything but two distinct A8R8G8B8 surfaces) it returns 0
+ * and the caller copies on the CPU. Guest memory at the destination is not
+ * written: what lands outside the destination surface is only in guest memory
+ * on the CPU path, and the destination surface is marked as rendered so a
+ * later CPU read of it is read back. Returns 1 when done. */
+int rsx_draw_engine_gpu_copy(u32 src_loc, u32 src_off, u32 src_pitch,
+                             u32 dst_loc, u32 dst_off, u32 dst_pitch, u32 w, u32 h)
+{
+    if (!g.ready || !src_pitch || !dst_pitch || !w || !h) return 0;
+    u32 sxb = 0, sy = 0, dxb = 0, dy = 0;
+    const u32 ss = eng_surface_at(src_loc, src_off, src_pitch, &sxb, &sy);
+    const u32 ds = eng_surface_at(dst_loc, dst_off, dst_pitch, &dxb, &dy);
+    if (ss == ENG_INVALID || ds == ENG_INVALID || ss == ds) return 0;
+    const eng_surface* s = &g.surfaces[ss];
+    const eng_surface* d = &g.surfaces[ds];
+    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || d->fmt != RSX_BE_FMT_R8G8B8A8 ||
+        !s->handle || !d->handle || s->dummy_colour_target || d->dummy_colour_target ||
+        (sxb & 3u) || (dxb & 3u))
+        return 0;
+    const u32 sx = sxb / 4u, dx = dxb / 4u;
+    if (sx >= s->w || sy >= s->h || dx >= d->w || dy >= d->h) return 0;
+    /* What the destination surface receives on the CPU path ... */
+    const u32 cw = w < d->w - dx ? w : d->w - dx;
+    const u32 ch = h < d->h - dy ? h : d->h - dy;
+    /* ... must all come from the source surface. */
+    if (cw > s->w - sx || ch > s->h - sy) return 0;
+    if (!g.be->copy_region || !g.be->copy_region(g.be->user, s->handle, sx, sy, d->handle, dx, dy, cw, ch))
+        return 0;
+    eng_surface* dm = &g.surfaces[ds];
+    dm->color_serial = ++g.write_serial;
+    dm->guest_dirty = 1;
+    dm->transfer_dirty = 1;
+    dm->feedback_pass = 0;
+    if (eng_coherence_log())
+        fprintf(stderr, "[rsx engine] gpu_copy surface 0x%08X %u,%u -> surface 0x%08X %u,%u: %ux%u\n",
+                s->offset, sx, sy, d->offset, dx, dy, cw, ch);
+    return 1;
 }
 
 static u32 eng_current_surface(void)
@@ -1202,6 +1322,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     if (want_w > ENG_MAX_SURFACE_DIM || want_h > ENG_MAX_SURFACE_DIM)
         return ENG_INVALID;
 
+    bridge_observe(VKB_OBS_DEPTH_RESOURCE, location, offset, (u64)want_w * want_h * 4);
     u32 slot = ENG_MAX_ZDEPTHS;
     for (u32 i = 0; i < g.n_zdepths; i++) {
         eng_zdepth* z = &g.zdepths[i];
@@ -1229,6 +1350,9 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
         }
     }
 
+    /* A fresh/recreated/evicted handle never inherits a prior clear proof,
+     * including backend allocation failure returning the older handle. */
+    if (slot < g.n_zdepths) g.zdepths[slot].bridge_safe_clear = 0;
     const u32 handle = g.be->depth_target_create(g.be->user, want_w, want_h);
     if (!handle)
         return (!evicted && slot < g.n_zdepths && g.zdepths[slot].handle) ? slot : ENG_INVALID;
@@ -1257,6 +1381,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     z->snapshot_valid = 0;
     z->depth_serial = 0;
     z->guest_dirty = 0;
+    z->bridge_safe_clear = 0;
     z->last_use = g.frames;
     z->ext_w = z->ext_h = 0;
     eng_zdepth_extend(z, rt_w, rt_h);
@@ -1272,6 +1397,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
 static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
 {
     eng_zdepth* z = &g.zdepths[slot];
+    bridge_observe_z(VKB_OBS_DEPTH_SNAPSHOT, z);
     if (!z->handle || !z->had_write) return 0;
     /* The texture covers the top-left tex_w x tex_h of the zeta. The host
      * depth target is at least canvas-sized (eng_zdepth_get), so a 128x160
@@ -1326,6 +1452,7 @@ static int s_depth_via_guest;
 static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
 {
     eng_zdepth* z = &g.zdepths[slot];
+    bridge_observe_z(VKB_OBS_DEPTH_AS_COLOUR, z);
     const u32 base_fmt = t->format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
     const int z16 = z->zfmt == 1u;      /* SURFACE_FORMAT Z16 */
     const int bytes = base_fmt == RSX_TEX_FMT_A8R8G8B8 && !z16 && !rsx_texture_argb_is_rgba();
@@ -1610,6 +1737,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     const u32 span = depth > 1 ? eng_texture_span_3d(fmt, w, h, depth, levels, pitch)
                                : eng_texture_span(fmt, w, h, levels, pitch, cube);
     if (!span) return 0;
+    bridge_observe(VKB_OBS_TEXTURE_CACHE, location, offset, span);
 
     /* A scene binds the same few hundred textures every frame, and a linear
      * scan of the whole cache per bind averaged several hundred entries.
@@ -1811,6 +1939,7 @@ static void eng_depth_row_to_guest(u8* dst, const float* src, u32 w, u32 bpp)
 static int eng_zdepth_to_guest(u32 slot)
 {
     eng_zdepth* z = &g.zdepths[slot];
+    bridge_observe_z(VKB_OBS_DEPTH_TO_GUEST, z);
     if (!z->guest_dirty) return 1;
     if (!g.be->depth_readback || !z->handle) return 0;
     const u32 bpp = (z->zfmt == 1u) ? 2u : 4u;      /* SURFACE_FORMAT Z16 = 1 */
@@ -2354,6 +2483,7 @@ static void eng_dbz_stats_frame(void)
 static void eng_depth_bounds_prepare(u32 zslot, const rsx_be_render_state* rs,
                                      const u32* targets, u32 n_targets)
 {
+    if (zslot < g.n_zdepths) bridge_observe_z(VKB_OBS_DEPTH_BOUNDS, &g.zdepths[zslot]);
     eng_dbz_pass_note(targets, n_targets, zslot);
     s_dbz.unit = 0; s_dbz.copy = 0;
     if (g.be->set_depth_bounds || !g.be->depth_snapshot || !rs->depth_bounds_test ||
@@ -3042,6 +3172,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          * program is skipped: resolving it would cost a cache check, and an
          * aliased surface a store to guest memory, for nothing. */
         if (!t.enabled || !((tex_used >> u) & 1u)) continue;
+        /* Initial logical-clear diagnostics reject views before ANY cache lookup.
+         * Complex view footprints are unproved, so conservatively cover all bytes. */
+        bridge_observe(VKB_OBS_FRAGMENT_VIEW, t.location, t.offset, UINT64_MAX);
         mask |= 1u << u;
         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
         samplers[u].border = eng_border_class(t.format, t.border_color);
@@ -3059,7 +3192,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                base_fmt == RSX_TEX_FMT_DXT23 ||
                                base_fmt == RSX_TEX_FMT_DXT45;
         for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+            if (!g.surfaces[i].handle || g.surfaces[i].dummy_colour_target || g.surfaces[i].location != t.location ||
                 g.surfaces[i].offset != t.offset)
                 continue;
             surface_at = (int)i;
@@ -3175,6 +3308,7 @@ static u32 sink_bind_vertex_textures(
         if (!((vtex_mask >> u) & 1u)) continue;
         rsx_dsp_vertex_texture vt;
         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
+        bridge_observe(VKB_OBS_VERTEX_VIEW, vt.location, vt.offset, UINT64_MAX);
         eng_decode_sampler(vt.filter, vt.wrap, vt.control0, &samplers[u]);
         samplers[u].border = eng_border_class(vt.format, vt.border_color);
         /* A vertex unit has no crossbar, so its remap is the identity. */
@@ -3333,6 +3467,7 @@ static void pd_write_surface(u32 slot, const char* path)
 static void pd_write_depth(u32 zslot, const char* path, float* lo_out, float* hi_out)
 {
     const eng_zdepth* z = &g.zdepths[zslot];
+    bridge_observe_z(VKB_OBS_DEPTH_DUMP, z);
     *lo_out = *hi_out = -1.0f;
     if (!g.be->depth_readback || !z->handle) return;
     const u32 w = z->used_w && z->used_w < z->w ? z->used_w : z->w;
@@ -3613,6 +3748,7 @@ static void eng_point_row(float row[RSX_VP_POINT_SIZE_ROW_FLOATS])
 
 static void sink_end(void* user, const rsx_dispatch* r)
 {
+    bridge_observe(VKB_OBS_DRAW, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
     /* Reproduce the measured fork's existing within-draw-only memo as a
      * second baseline, without changing normal builds. */
@@ -3694,6 +3830,47 @@ static void sink_end(void* user, const rsx_dispatch* r)
     int pipeline_is_fixed = 1;
     u32 tex_used = 0;
     u64 fp_hash = 0;
+    /* Feedback draws (Tokyo Jungle Linux port): a fragment program that
+     * samples one of the colour targets it renders into is drawn without
+     * guest blending. TJ's colour grade, final composite and one bloom step
+     * sample their own target with SRC_ALPHA,ONE blending and a frame alpha of
+     * ~1; blending them adds a second graded copy of the frame and washes the
+     * image out (the same washout RPCS3 shows on Vulkan only). Drawn as
+     * overwrites they match PS3 captures. Evidence:
+     * experiments/claude-parity/README.md "Washout". */
+    if (rs.blend_enable) {
+        const u8* fvp; u32 fvi; const u8* ffp; u32 ffs;
+        if (eng_guest_programs(&fvp, &fvi, &ffp, &ffs)) {
+            const u32 units = rsx_fp_texture_units(ffp, ffs);
+            for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES && rs.blend_enable; u++) {
+                if (!(units & (1u << u))) continue;
+                rsx_dsp_texture t;
+                eng_get_texture(u, &t);
+                for (u32 k = 0; k < n_targets; k++) {
+                    const eng_surface* s = &g.surfaces[targets[k]];
+                    if (s->location == t.location && s->offset == t.offset) {
+                        rs.blend_enable = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    /* Transfer-dirty additive draws (Tokyo Jungle Linux port). TJ copies each
+     * finished frame 1:1 into its blur atlas with NV3089 and, next frame,
+     * draws its bloom-extract and depth-of-field passes into that atlas with
+     * an inherited SRC_ALPHA,ONE blend and no clear. Adding onto the copied
+     * frame puts a 2x/4x enlarged piece of the previous frame into the blur:
+     * a moving ghost and a seam at x = 1024 that the PS3 does not show.
+     * An additive draw onto a target whose content last came from a guest
+     * transfer is therefore drawn without blending. A clear or any draw into
+     * the target ends the state. Evidence: experiments/claude-parity/README.md
+     * "Transfer-dirty blend". */
+    if (rs.blend_enable && rs.df_rgb == 1u) {
+        for (u32 k = 0; k < n_targets; k++)
+            if (g.surfaces[targets[k]].transfer_dirty) { rs.blend_enable = 0; break; }
+    }
+    for (u32 k = 0; k < n_targets; k++) g.surfaces[targets[k]].transfer_dirty = 0;
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
@@ -3764,7 +3941,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
      * rsx_fp_decompile_buffered_ex compiled the shader against. */
     const u32 nslots = g.fp_constants.count ? g.fp_constants.count : 1u;
     /* + fp_dbounds after fp_alpha for a depth-bounded draw. */
-    const u32 fp_bytes = (nslots + (s_dbz.unit ? 2u : 1u)) * 16u;
+    const u32 fp_bytes = (nslots + (s_dbz.unit ? 3u : 2u)) * 16u; /* alpha, optional bounds, fog */
     if (g.fp_cb_cap < fp_bytes) {
         u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
         if (!n) return;
@@ -3783,7 +3960,19 @@ static void sink_end(void* user, const rsx_dispatch* r)
       alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
       alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
       alpha[3] = 0.0f;
-      if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; } }
+      if (s_dbz.unit) { alpha[4] = s_dbz.mn; alpha[5] = s_dbz.mx; alpha[6] = alpha[7] = 0.0f; }
+      /* fp_dbounds is injected immediately after fp_alpha by the decompiler;
+       * fp_fog follows it, or follows alpha when bounds are not emulated. */
+      float* fog = alpha + (s_dbz.unit ? 8 : 4);
+      const u32 p0 = rsx_dsp_reg(&g.rsx, 0x08D4), p1 = rsx_dsp_reg(&g.rsx, 0x08D8);
+      memcpy(&fog[0], &p0, 4); memcpy(&fog[1], &p1, 4);
+      switch (rsx_dsp_reg(&g.rsx, 0x08CC)) {
+      case 0x2601u: fog[2] = 1; break; case 0x0800u: fog[2] = 2; break;
+      case 0x0801u: fog[2] = 3; break; case 0x0802u: fog[2] = 4; break;
+      case 0x0803u: fog[2] = 5; break; case 0x0804u: fog[2] = 6; break;
+      default: fog[2] = 0; break;
+      }
+      fog[3] = 0; }
 
     pd_note(targets, n_targets, zslot, &rs, pipeline, tex_mask);
 
@@ -3870,8 +4059,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
     /* Counted only when the draw ran the guest's OWN programs, which is what
      * the test hook means: a draw through the built-in pair is a draw, not
      * evidence that the decompile-translate-compile path worked. */
-    if (!pipeline_is_fixed) g.guest_draws++;
+    if (!pipeline_is_fixed) { g.guest_draws++; s_bridge_guest_draws++; }
 
+    if (zslot != ENG_INVALID) g.zdepths[zslot].bridge_safe_clear = 0;
     if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
         g.zdepths[zslot].had_write = 1;
@@ -3881,6 +4071,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
 
 static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 {
+    rsx_dsp_surface bridge_sf; rsx_dsp_get_surface(&g.rsx, &bridge_sf);
+    bridge_observe(VKB_OBS_CLEAR, bridge_sf.zeta_location, bridge_sf.zeta_offset,
+                   (u64)bridge_sf.clip_h * bridge_sf.zeta_pitch);
     (void)user; (void)r;
     if (!g.ready) return;
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
@@ -3924,6 +4117,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                 g.be->clear_color(g.be->user, s->handle, rgba);
             wrote = 1;
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
+            g.surfaces[targets[i]].transfer_dirty = 0;
         }
         if (wrote) eng_surfaces_wrote(targets, n_targets);
     }
@@ -3974,6 +4168,20 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             g.be->clear_depth_stencil(g.be->user, handle, flags,
                                       depth, z16 ? 0 : (u8)(zs & 0xFFu));
         }
+        /* Admission provenance follows guest registers, independently of the
+         * backend rectangular-clear callback and rendering override knobs. */
+        const u32 bridge_sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+        const u32 bridge_sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+        const char* bridge_rect_override = getenv("PS3RECOMP_ENG_RECT_CLEAR");
+        g.zdepths[zslot].bridge_safe_clear =
+            (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) == (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL) &&
+            zs == 0xFFFFFF00u && (rsx_dsp_reg(&g.rsx, M_STENCIL_MASK) & 0xFFu) == 0xFFu &&
+            sf.depth_format == 2 && sf.raster_type == 1 && sf.antialias == 0 &&
+            sf.zeta_location == 0 && sf.zeta_pitch == (u64)sf.clip_w * 4 &&
+            sf.clip_x == 0 && sf.clip_y == 0 && sf.clip_w == z->w && sf.clip_h == z->h &&
+            (bridge_sh & 0xFFFFu) == 0 && (bridge_sv & 0xFFFFu) == 0 &&
+            (bridge_sh >> 16) >= sf.clip_w && (bridge_sv >> 16) >= sf.clip_h &&
+            !(bridge_rect_override && *bridge_rect_override && atoi(bridge_rect_override) == 0);
         g.zdepths[zslot].cleared = 1;
         if (mask & RSX_CLEAR_DEPTH) {
             /* A clear invalidates the older published depth image; the next
@@ -3995,7 +4203,7 @@ static u32 eng_present_surface(u32 buffer_id)
     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
         const eng_display_buffer* d = &g.display_buffers[buffer_id];
         for (u32 i = 0; i < g.n_surfaces; i++)
-            if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
+            if (g.surfaces[i].handle && !g.surfaces[i].dummy_colour_target && g.surfaces[i].location == d->location &&
                 g.surfaces[i].offset == d->offset)
                 return i;
     }
@@ -4019,6 +4227,10 @@ static void eng_frame_hooks(void)
 static void eng_present(u32 buffer_id)
 {
     if (!g.ready) return;
+    if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
+        const eng_display_buffer* d = &g.display_buffers[buffer_id];
+        bridge_observe(VKB_OBS_PRESENT, d->location, d->offset, (u64)d->pitch * d->height);
+    } else bridge_observe(VKB_OBS_PRESENT, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
     const u32 target = eng_present_surface(buffer_id);
     if (target == ENG_INVALID) return;
     g.surfaces[target].last_use = g.frames;
@@ -4256,4 +4468,183 @@ u32 rsx_draw_engine_readback_center(void)
      * a host comparing the two wants them in the same order. */
     return ((u32)px[3] << 24) | ((u32)px[0] << 16) |
            ((u32)px[1] << 8)  |  (u32)px[2];
+}
+
+/* Bounded adapter evidence API; no upstream ABI structs cross the boundary. */
+unsigned long long rsx_draw_engine_bridge_guest_draws(void) { return s_bridge_guest_draws; }
+int rsx_draw_engine_bridge_readback(u32 loc, u32 off, u32 pitch, u32 w, u32 h)
+{
+    if (!g.ready || !g.be->readback || !pitch || !w || !h) return -1;
+    u32 xb = 0, y = 0;
+    u32 slot = eng_surface_at(loc, off, pitch, &xb, &y);
+    if (slot == ENG_INVALID) return -1;
+    const eng_surface* s = &g.surfaces[slot];
+    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || xb || y || s->w != w || s->h != h || s->pitch != pitch) return -1;
+    for (u32 r = 0; r < h; r++) {
+        unsigned long long row = (unsigned long long)off + (unsigned long long)r * pitch;
+        if (row + (unsigned long long)w * 4 > 0x100000000ull ||
+            !eng_guest_ptr(NULL, loc, (u32)row, w * 4)) return -1;
+    }
+    rsx_draw_engine_guest_read(loc, off, pitch, w, h);
+    return s_bridge_readback_ok ? 0 : -1;
+}
+int rsx_draw_engine_bridge_presentable(u32 id)
+{
+    if (id < 8 && g.display_buffers[id].valid) {
+        const eng_display_buffer* d = &g.display_buffers[id];
+        bridge_observe(VKB_OBS_PRESENT, d->location, d->offset, (u64)d->pitch * d->height);
+    }
+    if (!g.ready || id >= 8 || !g.display_buffers[id].valid) return 0;
+    const eng_display_buffer* d = &g.display_buffers[id];
+    for (u32 i = 0; i < g.n_surfaces; i++) {
+        const eng_surface* s = &g.surfaces[i];
+        if (s->handle && !s->dummy_colour_target && s->location == d->location && s->offset == d->offset &&
+            s->pitch == d->pitch && s->w == d->width && s->h == d->height) return 1;
+    }
+    return 0;
+}
+
+/* Reuse the existing real Vulkan depth_readback -> PS3 depth conversion.
+ * General draw/stencil ownership and nonzero stencil remain unsupported. */
+int rsx_draw_engine_bridge_depth_clear_writeback(void)
+{
+    int count = 0;
+    for (u32 i = 0; i < g.n_zdepths; i++) {
+        eng_zdepth* z = &g.zdepths[i];
+        if (!z->guest_dirty) continue;
+        if (!z->bridge_safe_clear || z->location != 0 ||
+            (z->zfmt != 1 && z->zfmt != 2) || z->used_w != z->w || z->used_h != z->h) return -1;
+        u32 bpp = z->zfmt == 1 ? 2 : 4;
+        if (!z->w || !z->h || z->w > 0x10000000u / bpp || z->pitch < z->w * bpp) return -1;
+        for (u32 r = 0; r < z->h; r++) {
+            unsigned long long row = (unsigned long long)z->offset + (unsigned long long)r * z->pitch;
+            if (row + (unsigned long long)z->w * bpp > 0x100000000ull ||
+                !eng_guest_ptr(NULL, z->location, (u32)row, z->w * bpp)) return -1;
+        }
+        if (!eng_zdepth_to_guest(i)) return -1;
+        count++;
+    }
+    return count;
+}
+
+/* Debug host colour readback only: no note_flip, present, frame hooks,
+ * guest writeback, labels or tickets. Adapter permits only zero-draw traces. */
+int rsx_draw_engine_bridge_dump_clear(u32 id, const char* path)
+{
+    if (!path || !*path || !rsx_draw_engine_bridge_presentable(id) || !g.be->readback) return -1;
+    u32 slot = eng_present_surface(id);
+    if (slot == ENG_INVALID) return -1;
+    const eng_surface* s = &g.surfaces[slot];
+    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || !s->w || !s->h ||
+        (unsigned long long)s->w * s->h > (256ull << 20) / 4) return -1;
+    u8* pixels = (u8*)malloc((size_t)s->w * s->h * 4);
+    if (!pixels) return -1;
+    memset(pixels, 0, (size_t)s->w * s->h * 4);
+    g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+    g.be->readback(g.be->user, s->handle, 0, 0, s->w, s->h, pixels, s->w * 4);
+    FILE* f = fopen(path, "wb");
+    int ok = f && fprintf(f, "P6\n%u %u\n255\n", s->w, s->h) > 0;
+    if (ok) for (size_t p = 0; p < (size_t)s->w * s->h; p++)
+        if (fwrite(pixels + p * 4, 1, 3, f) != 3) { ok = 0; break; }
+    if (f && fclose(f)) ok = 0;
+    free(pixels);
+    return ok ? 0 : -1;
+}
+
+/* Metadata lifecycle regression with the original allocation/reuse function.
+ * Temporary no-allocation backend avoids allocating 64 large Vulkan images;
+ * the actual attachment table/backend are restored before returning. */
+static int bridge_test_create_fails;
+static u32 bridge_test_create(void* user, u32 w, u32 h)
+{ (void)user; (void)w; (void)h; return bridge_test_create_fails ? 0 : 0xF0000000u; }
+static void bridge_test_release(void* user, u32 handle) { (void)user; (void)handle; }
+static u32 bridge_test_provenance_lifecycle(void)
+{
+    eng_zdepth saved[ENG_MAX_ZDEPTHS]; memcpy(saved, g.zdepths, sizeof saved);
+    u32 saved_n = g.n_zdepths, saved_frames = g.frames, result = 0;
+    const rsx_draw_backend* saved_backend = g.be;
+    rsx_draw_backend mock = *g.be;
+    mock.depth_target_create = bridge_test_create;
+    mock.depth_target_release = bridge_test_release;
+    mock.texture_release = bridge_test_release;
+    g.be = &mock;
+    for (u32 failure = 0; failure < 2; failure++) {
+        memcpy(g.zdepths, saved, sizeof saved); g.n_zdepths = 1;
+        g.zdepths[0].location = 0; g.zdepths[0].offset = 0x740000;
+        g.zdepths[0].w = 1280; g.zdepths[0].h = 720; g.zdepths[0].bridge_safe_clear = 1;
+        bridge_test_create_fails = failure;
+        (void)eng_zdepth_get(0, 0x740000, 1281, 720);
+        if (!g.zdepths[0].bridge_safe_clear) result |= 1u << failure;
+    }
+    bridge_test_create_fails = 0;
+    memset(g.zdepths, 0, sizeof g.zdepths); g.n_zdepths = ENG_MAX_ZDEPTHS;
+    g.frames = ENG_EVICT_MIN_AGE + 1;
+    for (u32 i = 0; i < ENG_MAX_ZDEPTHS; i++) {
+        g.zdepths[i].location = 0; g.zdepths[i].offset = i << 20;
+        g.zdepths[i].w = 1280; g.zdepths[i].h = 720;
+        g.zdepths[i].handle = 0xF0000000; g.zdepths[i].bridge_safe_clear = 1;
+    }
+    u32 slot = eng_zdepth_get(0, 0xF000000, 1280, 720);
+    if (slot < ENG_MAX_ZDEPTHS && !g.zdepths[slot].bridge_safe_clear) result |= 4;
+    memset(g.zdepths, 0, sizeof g.zdepths); g.n_zdepths = 0;
+    g.zdepths[0].bridge_safe_clear = 1;
+    slot = eng_zdepth_get(0, 0x740000, 1280, 720);
+    if (slot == 0 && !g.zdepths[0].bridge_safe_clear) result |= 8;
+    memcpy(g.zdepths, saved, sizeof saved); g.n_zdepths = saved_n;
+    g.frames = saved_frames; g.be = saved_backend;
+    return result;
+}
+/* Synthetic audit entry: drive the real private entry points against an actual
+ * attachment/cache. No logical completion policy is enabled by this helper. */
+u32 rsx_draw_engine_bridge_exercise_observer(u32 op)
+{
+    const u32 off = 0x740000, w = 1280, h = 720, pitch = 5120;
+    const u32 fmt = RSX_TEX_FMT_A8R8G8B8 | RSX_TEX_FMT_LINEAR;
+    u32 zslot = ENG_INVALID;
+    for (u32 i = 0; i < g.n_zdepths; i++)
+        if (g.zdepths[i].location == 0 && g.zdepths[i].offset == off) zslot = i;
+    if (!g.ready || zslot == ENG_INVALID) return 0;
+    switch (op) {
+    case 0: return g.zdepths[zslot].bridge_safe_clear != 0;
+    case 15: return bridge_test_provenance_lifecycle();
+    case 16: {
+        const rsx_draw_backend* saved = g.be; rsx_draw_backend no_rect = *g.be;
+        no_rect.clear_depth_stencil_rect = NULL; g.be = &no_rect;
+        rsx_draw_engine_method(0x08C0, (w / 2) << 16);
+        sink_clear(NULL, &g.rsx, 3); g.be = saved;
+        return g.zdepths[zslot].bridge_safe_clear != 0;
+    }
+    case VKB_OBS_GUEST_POINTER: return eng_guest_ptr(NULL, 0, off, 1) != NULL;
+    case VKB_OBS_COLOUR_RESOURCE: return eng_surface_get(0, off, w, h, RSX_BE_FMT_R8G8B8A8, pitch, 1);
+    case VKB_OBS_DEPTH_RESOURCE: return eng_zdepth_get(0, off, w + 1, h);
+    case VKB_OBS_DEPTH_SNAPSHOT: return eng_zdepth_snapshot(zslot, w, h);
+    case VKB_OBS_DEPTH_AS_COLOUR: {
+        rsx_dsp_texture t = {0}; t.location = 0; t.offset = off; t.width = w;
+        t.height = h; t.pitch = pitch; t.format = fmt; t.mipmaps = 1; t.dimension = 2;
+        return eng_zdepth_as_color(zslot, &t);
+    }
+    case VKB_OBS_DEPTH_TO_GUEST: return eng_zdepth_to_guest(zslot);
+    case VKB_OBS_DEPTH_BOUNDS: {
+        rsx_be_render_state rs = {0}; rs.depth_bounds_test = 1;
+        eng_depth_bounds_prepare(zslot, &rs, NULL, 0); return 1;
+    }
+    case VKB_OBS_FRAGMENT_VIEW: case VKB_OBS_VERTEX_VIEW: {
+        u32 base = op == VKB_OBS_FRAGMENT_VIEW ? 0x1A00 : 0x0900;
+        rsx_draw_engine_method(base, off);
+        rsx_draw_engine_method(base + 4, (1u << 16) | (fmt << 8) | (2u << 4) | 1u);
+        rsx_draw_engine_method(base + 12, 0x80000000u);
+        rsx_draw_engine_method(base + 24, (w << 16) | h);
+        rsx_draw_engine_method(op == VKB_OBS_FRAGMENT_VIEW ? 0x1840 : base + 16, pitch);
+        u32 textures[RSX_BE_MAX_TEXTURES] = {0}; rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES] = {{0}};
+        return op == VKB_OBS_FRAGMENT_VIEW ? sink_bind_textures(NULL, 0, ENG_INVALID, 1, textures, samplers)
+             : sink_bind_vertex_textures(1, textures, samplers);
+    }
+    case VKB_OBS_TEXTURE_CACHE: return eng_texture_slot(0, off, fmt, w, h, 1, pitch, 0, 0xAAE4, 1);
+    case VKB_OBS_DEPTH_DUMP: { float lo, hi; pd_write_depth(zslot, NULL, &lo, &hi); return 1; }
+    case VKB_OBS_DRAW: sink_end(NULL, &g.rsx); return 1;
+    case VKB_OBS_CLEAR: sink_clear(NULL, &g.rsx, 3); return 1;
+    case VKB_OBS_PRESENT:
+        rsx_draw_engine_set_display_buffer(1, 0, off, pitch, w, h); eng_present(1); return 1;
+    default: return 0;
+    }
 }

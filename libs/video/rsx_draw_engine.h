@@ -322,6 +322,14 @@ typedef struct rsx_draw_backend {
      * Returns dst, or 0 when the backend cannot (the engine then takes a new
      * snapshot). */
     u32  (*depth_snapshot_into)(void* user, u32 depth, u32 dst);
+
+    /* Optional. Copy the w x h rectangle at (sx, sy) of colour surface `src`
+     * to (dx, dy) of colour surface `dst`, in guest pixels (a backend that
+     * renders at a higher scale scales both). Ordered after the draws already
+     * handed over. Returns 1, or 0 when it cannot (nothing done). NULL: the
+     * engine's rsx_draw_engine_gpu_copy always returns 0. */
+    int  (*copy_region)(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy,
+                        u32 w, u32 h);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -384,6 +392,15 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
  * out with the same pitch take part; anything else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+
+/* Copy a w x h rectangle between two RGBA8 colour surfaces the engine owns,
+ * on the GPU (an image copy, or a blit across render scales). Both sides are
+ * (location, byte offset of the first pixel, pitch). Returns 1 when done: the
+ * destination surface holds the result and guest memory is not written, as
+ * after a draw. Returns 0, changing nothing, when either side is not wholly
+ * inside one such surface; the caller then copies in guest memory. */
+int rsx_draw_engine_gpu_copy(u32 src_location, u32 src_offset, u32 src_pitch,
+                             u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 w, u32 h);
 
 /* --- test hooks ---------------------------------------------------------- */
 

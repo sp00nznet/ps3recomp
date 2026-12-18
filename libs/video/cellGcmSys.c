@@ -1510,6 +1510,29 @@ static void nv3089_blit(void)
     u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
              : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
     u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
+    /* An exact 1:1 copy between two engine surfaces in local memory (a title
+     * copying its frame into a blur or post-process atlas each frame) runs on
+     * the GPU: no readback of the source, no CPU copy, no re-upload. Guest
+     * memory at the destination is then as stale as after a draw, which is
+     * why main memory (an SPU may read it) and tiled regions keep the CPU
+     * copy, as does anything scaled, filtered or off the texel grid. The
+     * engine returns 0 when either side is not one of its surfaces.
+     * PS3RECOMP_VK_GPU_COPY=0 turns it off. */
+    if (bpp == 4 && f == 3u /* A8R8G8B8 */ && s_gcm2d.color_fmt == 0xAu /* A8R8G8B8 */ &&
+        src_local && dst_local && s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
+        !(u0 & 0xFu) && !(v0 & 0xFu) && rsx_draw_engine_enabled() &&
+        !gcm_rect_tiled(1, s_nv3089.in_off, in_pitch, s_nv3089.in_sz >> 16) &&
+        !gcm_rect_tiled(1, s_gcm2d.dst_offset, dst_pitch, out_y + out_h)) {
+        const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
+        const u32 x1 = ((u64)out_x + out_w < cx1) ? out_x + out_w : cx1;
+        const u32 y1 = ((u64)out_y + out_h < cy1) ? out_y + out_h : cy1;
+        if (x1 <= x0 || y1 <= y0) return;           /* clipped away */
+        const u32 sx = (u0 >> 4) + (x0 - out_x), sy = (v0 >> 4) + (y0 - out_y);
+        if (rsx_draw_engine_gpu_copy(RSX_LOCATION_LOCAL, s_nv3089.in_off + sy * in_pitch + sx * 4u, in_pitch,
+                                     RSX_LOCATION_LOCAL, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u,
+                                     dst_pitch, x1 - x0, y1 - y0))
+            return;
+    }
     if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
     /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
      * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
