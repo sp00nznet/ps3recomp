@@ -3737,6 +3737,32 @@ static void sink_end(void* user, const rsx_dispatch* r)
     int pipeline_is_fixed = 1;
     u32 tex_used = 0;
     u64 fp_hash = 0;
+    /* Feedback draws (Tokyo Jungle Linux port): a fragment program that
+     * samples one of the colour targets it renders into is drawn without
+     * guest blending. TJ's colour grade, final composite and one bloom step
+     * sample their own target with SRC_ALPHA,ONE blending and a frame alpha of
+     * ~1; blending them adds a second graded copy of the frame and washes the
+     * image out (the same washout RPCS3 shows on Vulkan only). Drawn as
+     * overwrites they match PS3 captures. Evidence:
+     * experiments/claude-parity/README.md "Washout". */
+    if (rs.blend_enable) {
+        const u8* fvp; u32 fvi; const u8* ffp; u32 ffs;
+        if (eng_guest_programs(&fvp, &fvi, &ffp, &ffs)) {
+            const u32 units = rsx_fp_texture_units(ffp, ffs);
+            for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES && rs.blend_enable; u++) {
+                if (!(units & (1u << u))) continue;
+                rsx_dsp_texture t;
+                eng_get_texture(u, &t);
+                for (u32 k = 0; k < n_targets; k++) {
+                    const eng_surface* s = &g.surfaces[targets[k]];
+                    if (s->location == t.location && s->offset == t.offset) {
+                        rs.blend_enable = 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
