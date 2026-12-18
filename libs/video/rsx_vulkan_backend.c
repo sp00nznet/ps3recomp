@@ -114,7 +114,8 @@
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
-    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
+    X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage) \
+    X(vkCreateComputePipelines) X(vkCmdDispatch)
 /* Window-system entry points, loaded only when a window was requested, so a
  * headless run never depends on a driver that can present. */
 #define VK_WSI_INSTANCE_FNS(X) \
@@ -516,6 +517,130 @@ static void vk_eb_recorded(void);   /* one more command in the open batch */
 static void vk_eb_release(void);    /* engine shutdown: rings and pool */
 static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src, size_t tight,
                         u32 rows, u32 row_bytes);   /* -2: not batched, do it the old way */
+
+static void vk_destroy_image(vk_image* im);
+
+/* ---------------------------------------------------------------------------
+ * Host post-process anti-aliasing (PS3RECOMP_VK_POST_AA=fxaa). A compute
+ * pass over the display image after the flip surface lands in it, so the
+ * window, the read-back and the PPM dump all see the filtered frame. For
+ * titles whose own anti-aliasing (SPU MLAA) is switched off for speed.
+ * -------------------------------------------------------------------------*/
+#include "rsx_vk_post_aa.spv.h"
+static struct {
+    int on;
+    vk_image img;
+    VkSampler smp;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+} s_paa;
+
+static void vk_post_aa_shutdown(void)
+{
+    if (!s_vk.device) return;
+    if (s_paa.pipe) pvkDestroyPipeline(s_vk.device, s_paa.pipe, NULL);
+    if (s_paa.pl)   pvkDestroyPipelineLayout(s_vk.device, s_paa.pl, NULL);
+    if (s_paa.pool) pvkDestroyDescriptorPool(s_vk.device, s_paa.pool, NULL);
+    if (s_paa.dsl)  pvkDestroyDescriptorSetLayout(s_vk.device, s_paa.dsl, NULL);
+    if (s_paa.smp)  pvkDestroySampler(s_vk.device, s_paa.smp, NULL);
+    if (s_paa.img.img) vk_destroy_image(&s_paa.img);
+    memset(&s_paa, 0, sizeof s_paa);
+}
+
+/* After s_vk.color exists. Failure leaves the pass off, never the backend. */
+static void vk_post_aa_init(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_POST_AA");
+    if (!e || strcmp(e, "fxaa")) return;
+    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
+    VkDescriptorSetLayoutBinding bind[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 2, .pBindings = bind };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 } };
+    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps };
+    VkShaderModuleCreateInfo mci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                     .codeSize = sizeof rsx_vk_post_aa_spv, .pCode = rsx_vk_post_aa_spv };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vk_create_image(&s_paa.img, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT) ||
+        pvkCreateSampler(s_vk.device, &sci, NULL, &s_paa.smp) != VK_SUCCESS ||
+        pvkCreateDescriptorSetLayout(s_vk.device, &dci, NULL, &s_paa.dsl) != VK_SUCCESS)
+        goto fail;
+    VkPipelineLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &s_paa.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
+    if (pvkCreatePipelineLayout(s_vk.device, &lci, NULL, &s_paa.pl) != VK_SUCCESS ||
+        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_paa.pool) != VK_SUCCESS ||
+        pvkCreateShaderModule(s_vk.device, &mci, NULL, &mod) != VK_SUCCESS)
+        goto fail;
+    VkComputePipelineCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main" },
+        .layout = s_paa.pl };
+    VkResult pr = pvkCreateComputePipelines(s_vk.device, VK_NULL_HANDLE, 1, &cpi, NULL, &s_paa.pipe);
+    pvkDestroyShaderModule(s_vk.device, mod, NULL);
+    mod = VK_NULL_HANDLE;
+    if (pr != VK_SUCCESS) goto fail;
+    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                       .descriptorPool = s_paa.pool, .descriptorSetCount = 1, .pSetLayouts = &s_paa.dsl };
+    if (pvkAllocateDescriptorSets(s_vk.device, &ai, &s_paa.set) != VK_SUCCESS) goto fail;
+    VkDescriptorImageInfo src = { s_paa.smp, s_vk.color.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo dst = { VK_NULL_HANDLE, s_paa.img.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_paa.set, .dstBinding = 0,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &src },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_paa.set, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dst },
+    };
+    pvkUpdateDescriptorSets(s_vk.device, 2, w, 0, NULL);
+    s_paa.on = 1;
+    VK_LOG("post-process anti-aliasing: fxaa on the %ux%u display image\n", s_vk.width, s_vk.height);
+    return;
+fail:
+    if (mod) pvkDestroyShaderModule(s_vk.device, mod, NULL);
+    VK_LOG("post-process anti-aliasing: setup failed, presenting unfiltered\n");
+    vk_post_aa_shutdown();
+}
+
+/* Filter s_vk.color in place on `cb`: color -> s_paa.img -> color. */
+static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                                VkImageLayout old_layout);
+static void vk_post_aa_record(VkCommandBuffer cb)
+{
+    if (!s_paa.on) return;
+    vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier_image_on(cb, s_paa.img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+    pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_paa.pipe);
+    pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s_paa.pl, 0, 1, &s_paa.set, 0, NULL);
+    struct { float rcp[2]; int32_t size[2]; } pc = {
+        { 1.0f / (float)s_vk.width, 1.0f / (float)s_vk.height },
+        { (int32_t)s_vk.width, (int32_t)s_vk.height } };
+    pvkCmdPushConstants(cb, s_paa.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    pvkCmdDispatch(cb, (s_vk.width + 7u) / 8u, (s_vk.height + 7u) / 8u, 1);
+    vk_barrier_image_on(cb, s_paa.img.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    VkImageCopy region = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .extent = { s_vk.width, s_vk.height, 1 },
+    };
+    pvkCmdCopyImage(cb, s_paa.img.img, VK_IMAGE_LAYOUT_GENERAL, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+}
 
 static void vk_destroy_image(vk_image* im)
 {
@@ -3214,6 +3339,7 @@ static void vk_eng_present(void* user, u32 surface)
                             s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                             (o->w == s_vk.width && o->h == s_vk.height) ? VK_FILTER_NEAREST
                                                                         : VK_FILTER_LINEAR);
+            vk_post_aa_record(cb);
         }
         vk_present_record_end(cb);
     }
@@ -4767,7 +4893,8 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (vk_pick_depth_format()) return -1;
     if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
     if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
@@ -4779,6 +4906,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
         VK_LOG("guest programs: setup failed, fixed-function path only\n");
         vk_guest_shutdown();
     }
+    vk_post_aa_init();
 
     /* Both targets UNDEFINED -> GENERAL once. Colour starts opaque black so a
      * present before the first clear reads defined memory; depth starts at
@@ -4884,6 +5012,7 @@ void rsx_vulkan_backend_shutdown(void)
         for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) vk_destroy_image(&s_vk.tex[u]);
         vk_destroy_image(&s_vk.dummy);
         vk_destroy_image(&s_vk.depth);
+        vk_post_aa_shutdown();
         vk_destroy_image(&s_vk.color);
         vk_destroy_buffer(&s_vk.vertices);
         vk_destroy_buffer(&s_vk.readback);

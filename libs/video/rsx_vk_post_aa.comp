@@ -1,0 +1,96 @@
+#version 450
+// Host post-process anti-aliasing for the Vulkan present (PS3RECOMP_VK_POST_AA=fxaa).
+// A compact FXAA-style edge filter written for this port: local luma contrast
+// picks edge pixels, a short search along the edge finds its ends, and the
+// pixel is resampled across the edge by its distance to the nearer end, with
+// a sub-pixel term for single-pixel features. Replaces the guest's SPU MLAA,
+// which is too slow when lifted to the Deck's CPU.
+//
+// Rebuild the embedded SPIR-V after editing:
+//   glslangValidator -V --target-env vulkan1.0 --vn rsx_vk_post_aa_spv
+//     -o rsx_vk_post_aa.spv.h rsx_vk_post_aa.comp
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform PC { vec2 rcp; ivec2 size; } pc;
+
+const float EDGE_MIN = 0.0312;    // ignore contrast below this (dark areas)
+const float EDGE_REL = 0.125;     // ... or below this fraction of the local max
+const float SUBPIX   = 0.75;      // sub-pixel aliasing removal strength
+const int   STEPS    = 10;
+const float QUALITY[STEPS] = float[](1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 4.0, 8.0);
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+float lumaAt(vec2 uv) { return luma(textureLod(src, uv, 0.0).rgb); }
+#define lumaOff(uv, o) luma(textureLodOffset(src, uv, 0.0, o).rgb)
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size))) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.rcp;
+    vec4 cC = textureLod(src, uv, 0.0);
+    float lC = luma(cC.rgb);
+    float lS = lumaOff(uv, ivec2( 0,  1));
+    float lN = lumaOff(uv, ivec2( 0, -1));
+    float lW = lumaOff(uv, ivec2(-1,  0));
+    float lE = lumaOff(uv, ivec2( 1,  0));
+    float lMin = min(lC, min(min(lS, lN), min(lW, lE)));
+    float lMax = max(lC, max(max(lS, lN), max(lW, lE)));
+    float range = lMax - lMin;
+    if (range < max(EDGE_MIN, lMax * EDGE_REL)) { imageStore(dst, p, cC); return; }
+
+    float lSW = lumaOff(uv, ivec2(-1,  1));
+    float lNE = lumaOff(uv, ivec2( 1, -1));
+    float lNW = lumaOff(uv, ivec2(-1, -1));
+    float lSE = lumaOff(uv, ivec2( 1,  1));
+    float lNS = lN + lS, lWE = lW + lE;
+    float lWc = lSW + lNW, lSc = lSW + lSE, lEc = lSE + lNE, lNc = lNE + lNW;
+    float edgeH = abs(-2.0 * lW + lWc) + 2.0 * abs(-2.0 * lC + lNS) + abs(-2.0 * lE + lEc);
+    float edgeV = abs(-2.0 * lN + lNc) + 2.0 * abs(-2.0 * lC + lWE) + abs(-2.0 * lS + lSc);
+    bool horz = edgeH >= edgeV;
+
+    // Which side of the edge the centre pixel borders.
+    float l1 = horz ? lN : lW, l2 = horz ? lS : lE;
+    float g1 = l1 - lC, g2 = l2 - lC;
+    bool steep1 = abs(g1) >= abs(g2);
+    float gScaled = 0.25 * max(abs(g1), abs(g2));
+    float stepLen = horz ? pc.rcp.y : pc.rcp.x;
+    float lLocal;
+    if (steep1) { stepLen = -stepLen; lLocal = 0.5 * (l1 + lC); }
+    else        { lLocal = 0.5 * (l2 + lC); }
+
+    // Walk both ways along the edge (on its midline) until the luma leaves it.
+    vec2 cuv = uv;
+    if (horz) cuv.y += 0.5 * stepLen; else cuv.x += 0.5 * stepLen;
+    vec2 off = horz ? vec2(pc.rcp.x, 0.0) : vec2(0.0, pc.rcp.y);
+    vec2 uv1 = cuv - off, uv2 = cuv + off;
+    float e1 = lumaAt(uv1) - lLocal, e2 = lumaAt(uv2) - lLocal;
+    bool r1 = abs(e1) >= gScaled, r2 = abs(e2) >= gScaled;
+    if (!r1) uv1 -= off;
+    if (!r2) uv2 += off;
+    for (int i = 2; i < STEPS && !(r1 && r2); i++) {
+        if (!r1) e1 = lumaAt(uv1) - lLocal;
+        if (!r2) e2 = lumaAt(uv2) - lLocal;
+        r1 = abs(e1) >= gScaled; r2 = abs(e2) >= gScaled;
+        if (!r1) uv1 -= off * QUALITY[i];
+        if (!r2) uv2 += off * QUALITY[i];
+    }
+    float d1 = horz ? uv.x - uv1.x : uv.y - uv1.y;
+    float d2 = horz ? uv2.x - uv.x : uv2.y - uv.y;
+    bool nearer1 = d1 < d2;
+    float edgeOff = -min(d1, d2) / (d1 + d2) + 0.5;
+    bool centreSmaller = lC < lLocal;
+    bool goodEnd = ((nearer1 ? e1 : e2) < 0.0) != centreSmaller;
+    float finalOff = goodEnd ? edgeOff : 0.0;
+
+    // Sub-pixel: blend toward the neighbourhood when the centre stands alone.
+    float lAvg = (1.0 / 12.0) * (2.0 * (lNS + lWE) + lWc + lEc);
+    float s1 = clamp(abs(lAvg - lC) / range, 0.0, 1.0);
+    float s2 = (-2.0 * s1 + 3.0) * s1 * s1;
+    finalOff = max(finalOff, s2 * s2 * SUBPIX);
+
+    vec2 fuv = uv;
+    if (horz) fuv.y += finalOff * stepLen; else fuv.x += finalOff * stepLen;
+    imageStore(dst, p, vec4(textureLod(src, fuv, 0.0).rgb, cC.a));
+}
