@@ -4927,6 +4927,12 @@ int rsx_vulkan_backend_pump_messages(void)
     if (!s_vk.windowed) return 0;
     int quit = 0;
     SDL_Event e;
+    /* cellPad's SDL lock: the pads are polled on guest threads, and SDL's
+     * joystick code must not run on two threads at once (see cellPad.c).
+     * Weak, so a build without cellPad still links. */
+    extern void ps3recomp_sdl_lock(void) __attribute__((weak));
+    extern void ps3recomp_sdl_unlock(void) __attribute__((weak));
+    if (ps3recomp_sdl_lock) ps3recomp_sdl_lock();
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) quit = 1;
         else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) quit = 1;
@@ -4944,6 +4950,7 @@ int rsx_vulkan_backend_pump_messages(void)
             s_vk_resized = 1;
         }
     }
+    if (ps3recomp_sdl_unlock) ps3recomp_sdl_unlock();
     return quit ? -1 : 0;
 #endif
 }
