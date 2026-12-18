@@ -3875,6 +3875,63 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
     }
     return rc ? 0 : snap;
 }
+/* rsx_draw_engine_gpu_copy's copy: guest pixels (sx, sy) of colour target
+ * `src` to (dx, dy) of `dst`, w x h, in command order (batched like a depth
+ * snapshot). At a render scale each side copies its own scaled pixels; equal
+ * scales copy, different ones blit. Returns 1 when recorded. */
+int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("PS3RECOMP_VK_GPU_COPY");
+        enabled = !(e && !strcmp(e, "0"));
+    }
+    if (!enabled || !s_vk.device) return 0;
+    const vk_eng_obj* a = vk_eng_get(src, VK_ENG_COLOR);
+    const vk_eng_obj* b = vk_eng_get(dst, VK_ENG_COLOR);
+    if (!a || !b || a == b || a->snapshot || b->snapshot || a->fmt != b->fmt ||
+        sx + w > a->w || sy + h > a->h || dx + w > b->w || dy + h > b->h)
+        return 0;
+    const u32 S = vk_osc(a), T = vk_osc(b);
+    const int batch = vk_eb_active();
+    int rc = (batch && s_eb_pending) ? 0 : vk_begin();
+    if (rc) return 0;
+    if (batch) vk_cmd_after_everything(s_vk.cmd);
+    vk_barrier_image(a->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier_image(b->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    if (S == T) {
+        VkImageCopy c = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffset = { (int32_t)(sx * S), (int32_t)(sy * S), 0 },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffset = { (int32_t)(dx * S), (int32_t)(dy * S), 0 },
+            .extent = { w * S, h * S, 1 },
+        };
+        pvkCmdCopyImage(s_vk.cmd, a->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                        b->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    } else {
+        VkImageBlit bl = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffsets = { { (int32_t)(sx * S), (int32_t)(sy * S), 0 },
+                            { (int32_t)((sx + w) * S), (int32_t)((sy + h) * S), 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffsets = { { (int32_t)(dx * T), (int32_t)(dy * T), 0 },
+                            { (int32_t)((dx + w) * T), (int32_t)((dy + h) * T), 1 } },
+        };
+        pvkCmdBlitImage(s_vk.cmd, a->im.img, VK_IMAGE_LAYOUT_GENERAL,
+                        b->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+                        S > T ? vk_rs_down_filter(a->fmt) : VK_FILTER_NEAREST);
+    }
+    /* The copy, visible to whatever draws into or samples the target next. */
+    vk_barrier_image(b->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    if (batch) {
+        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+    } else if (vk_submit_and_wait()) {
+        return 0;
+    }
+    return 1;
+}
+
 /* ---- depth as colour --------------------------------------------------------
  * A Z24S8 depth target the title samples as a linear A8R8G8B8 texture of its
  * own pitch (Tokyo Jungle reads its shadow map and its scene depth that way,

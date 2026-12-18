@@ -1245,6 +1245,54 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
 }
 
+/* An exact 1:1 copy of 32-bit pixels between two A8R8G8B8 colour surfaces
+ * (NV3089 SRCCOPY at unit scale), done on the GPU in command order instead of
+ * guest_read -> CPU copy -> guest_wrote. Tokyo Jungle copies each finished
+ * frame into its blur atlas that way, four times a frame: every one a wait for
+ * the GPU, a read-back, a CPU copy and an upload.
+ *
+ * The rectangles resolve exactly as the CPU path's do: each start address to
+ * the one surface holding it, clipped to that surface. The copy is taken only
+ * when the source surface covers everything the destination surface gets;
+ * otherwise (and for anything but two distinct A8R8G8B8 surfaces) it returns 0
+ * and the caller copies on the CPU. Guest memory at the destination is not
+ * written: what lands outside the destination surface is only in guest memory
+ * on the CPU path, and the destination surface is marked as rendered so a
+ * later CPU read of it is read back. Returns 1 when done. */
+extern int rsx_vk_eng_copy_region(u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h);
+int rsx_draw_engine_gpu_copy(u32 src_loc, u32 src_off, u32 src_pitch,
+                             u32 dst_loc, u32 dst_off, u32 dst_pitch, u32 w, u32 h)
+{
+    if (!g.ready || !src_pitch || !dst_pitch || !w || !h) return 0;
+    u32 sxb = 0, sy = 0, dxb = 0, dy = 0;
+    const u32 ss = eng_surface_at(src_loc, src_off, src_pitch, &sxb, &sy);
+    const u32 ds = eng_surface_at(dst_loc, dst_off, dst_pitch, &dxb, &dy);
+    if (ss == ENG_INVALID || ds == ENG_INVALID || ss == ds) return 0;
+    const eng_surface* s = &g.surfaces[ss];
+    const eng_surface* d = &g.surfaces[ds];
+    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || d->fmt != RSX_BE_FMT_R8G8B8A8 ||
+        !s->handle || !d->handle || s->dummy_colour_target || d->dummy_colour_target ||
+        (sxb & 3u) || (dxb & 3u))
+        return 0;
+    const u32 sx = sxb / 4u, dx = dxb / 4u;
+    if (sx >= s->w || sy >= s->h || dx >= d->w || dy >= d->h) return 0;
+    /* What the destination surface receives on the CPU path ... */
+    const u32 cw = w < d->w - dx ? w : d->w - dx;
+    const u32 ch = h < d->h - dy ? h : d->h - dy;
+    /* ... must all come from the source surface. */
+    if (cw > s->w - sx || ch > s->h - sy) return 0;
+    if (!rsx_vk_eng_copy_region(s->handle, sx, sy, d->handle, dx, dy, cw, ch)) return 0;
+    eng_surface* dm = &g.surfaces[ds];
+    dm->color_serial = ++g.write_serial;
+    dm->guest_dirty = 1;
+    dm->transfer_dirty = 1;
+    dm->feedback_pass = 0;
+    if (eng_coherence_log())
+        fprintf(stderr, "[rsx engine] gpu_copy surface 0x%08X %u,%u -> surface 0x%08X %u,%u: %ux%u\n",
+                s->offset, sx, sy, d->offset, dx, dy, cw, ch);
+    return 1;
+}
+
 static u32 eng_current_surface(void)
 {
     u32 slots[RSX_BE_MAX_COLOR_TARGETS];
