@@ -124,6 +124,7 @@ typedef struct {
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
+    u8  transfer_dirty;     /* content last replaced by a guest transfer      */
 } eng_surface;
 
 typedef struct {
@@ -997,6 +998,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
+    s->transfer_dirty = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset; s->dummy_colour_target = dummy;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
@@ -1239,6 +1241,7 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
                         " %u non-zero pixels\n", location, offset, w, h, s->offset, x, y,
                 eng_nonzero_pixels(rows, w * h, 4u));
     g.be->color_target_write(g.be->user, s->handle, x, y, w, h, rows, w * 4u);
+    g.surfaces[slot].transfer_dirty = 1;
     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
 }
 
@@ -3805,6 +3808,21 @@ static void sink_end(void* user, const rsx_dispatch* r)
             }
         }
     }
+    /* Transfer-dirty additive draws (Tokyo Jungle Linux port). TJ copies each
+     * finished frame 1:1 into its blur atlas with NV3089 and, next frame,
+     * draws its bloom-extract and depth-of-field passes into that atlas with
+     * an inherited SRC_ALPHA,ONE blend and no clear. Adding onto the copied
+     * frame puts a 2x/4x enlarged piece of the previous frame into the blur:
+     * a moving ghost and a seam at x = 1024 that the PS3 does not show.
+     * An additive draw onto a target whose content last came from a guest
+     * transfer is therefore drawn without blending. A clear or any draw into
+     * the target ends the state. Evidence: experiments/claude-parity/README.md
+     * "Transfer-dirty blend". */
+    if (rs.blend_enable && rs.df_rgb == 1u) {
+        for (u32 k = 0; k < n_targets; k++)
+            if (g.surfaces[targets[k]].transfer_dirty) { rs.blend_enable = 0; break; }
+    }
+    for (u32 k = 0; k < n_targets; k++) g.surfaces[targets[k]].transfer_dirty = 0;
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
     const u32 pipeline = eng_pipeline_get(&layout, &rs,
                                           eng_surface_format(sf.color_format),
@@ -4051,6 +4069,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                 g.be->clear_color(g.be->user, s->handle, rgba);
             wrote = 1;
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
+            g.surfaces[targets[i]].transfer_dirty = 0;
         }
         if (wrote) eng_surfaces_wrote(targets, n_targets);
     }
