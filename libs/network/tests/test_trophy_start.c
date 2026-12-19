@@ -36,6 +36,32 @@ int main(void)
     assert(sceNpTrophyInit(NULL, 0, 0, 0) == SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED);
     assert(sceNpTrophyGetRequiredDiskSpace(1, 1, (void*)0x208, 0) == CELL_OK);
     assert(vm_read64(0x208) == 1024 * 1024);
+
+    /* GetGameInfo and GetTrophyInfo must write integer fields big-endian. */
+    s_contexts[1].registered = 1;
+    s_contexts[1].unlocked[3] = 1;
+    s_contexts[1].unlock_time[3] = 0x0102030405060708ULL;
+    assert(sceNpTrophyGetGameInfo(1, 1, (void*)0x1000, (void*)0x2000) == CELL_OK);
+    assert(vm_read32(0x1000 + offsetof(SceNpTrophyGameDetails, numTrophies)) == 32);
+    assert(vm_read32(0x1000 + offsetof(SceNpTrophyGameDetails, numPlatinum)) == 1);
+    assert(vm_read32(0x1000 + offsetof(SceNpTrophyGameDetails, numGold))     == 2);
+    assert(vm_read32(0x1000 + offsetof(SceNpTrophyGameDetails, numSilver))   == 8);
+    assert(vm_read32(0x1000 + offsetof(SceNpTrophyGameDetails, numBronze))   == 21);
+    assert(vm_read32(0x2000 + offsetof(SceNpTrophyGameData, unlockedTrophies)) == 1);
+    assert(vm_read32(0x2000 + offsetof(SceNpTrophyGameData, unlockedPlatinum)) == 0);
+    assert(vm_read32(0x2000 + offsetof(SceNpTrophyGameData, unlockedGold))     == 0);
+    assert(vm_read32(0x2000 + offsetof(SceNpTrophyGameData, unlockedSilver))   == 0);
+    assert(vm_read32(0x2000 + offsetof(SceNpTrophyGameData, unlockedBronze))   == 1);
+
+    assert(sceNpTrophyGetTrophyInfo(1, 1, 3, (void*)0x3000, (void*)0x4000) == CELL_OK);
+    assert(vm_read32(0x3000 + offsetof(SceNpTrophyDetails, trophyId))    == 3);
+    assert(vm_read32(0x3000 + offsetof(SceNpTrophyDetails, trophyGrade)) == SCE_NP_TROPHY_GRADE_BRONZE);
+    assert(vm_read8(0x3000  + offsetof(SceNpTrophyDetails, hidden))      == 0);
+    assert(vm_read64(0x4000 + offsetof(SceNpTrophyData, timestamp))      == 0x0102030405060708ULL);
+    assert(vm_read32(0x4000 + offsetof(SceNpTrophyData, trophyId))       == 3);
+    assert(vm_read8(0x4000  + offsetof(SceNpTrophyData, unlocked))       == 1);
+    s_contexts[1].registered = 0;
+
     assert(sceNpTrophyDestroyContext(SCE_NP_TROPHY_MAX_CONTEXTS) == CELL_OK);
     assert(sceNpTrophyDestroyHandle(SCE_NP_TROPHY_MAX_HANDLES) == CELL_OK);
     assert(s_contexts[1].in_use && s_handles[1].in_use);
