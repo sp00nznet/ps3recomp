@@ -5384,11 +5384,12 @@ int rsx_metal_backend_pump_messages(void)
 #if !TARGET_OS_IPHONE
     if ([NSThread isMainThread])
         return pump_messages_impl();
-    __block int result = 0;
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        result = pump_messages_impl();
-    });
-    return result;
+    /* Calling [NSApp nextEventMatchingMask:] inside a dispatch_sync block on
+     * the main queue (or a CFRunLoopPerformBlock callback) trips AppKit's
+     * _NSAssertMainEventQueueIsCurrentEventQueue assertion (SIGTRAP) on
+     * macOS 27+. The main thread's run loop pumps directly on the main thread;
+     * worker threads only observe window closure. */
+    return atomic_load(&s_closed) ? -1 : 0;
 #else
     return pump_messages_impl();
 #endif
