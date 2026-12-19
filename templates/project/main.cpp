@@ -407,9 +407,14 @@ static int run_guest(uint32_t entry, uint32_t stack_top)
         fprintf(stderr, "[boot] could not start the guest thread (%d)\n", err);
         return -1;
     }
-    /* Short slices: CFRunLoopStop only ends a run that is already going. */
-    while (!__atomic_load_n(&g.done, __ATOMIC_ACQUIRE))
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    /* Short slices: CFRunLoopStop only ends a run that is already going.
+     * Pump AppKit events directly on the main thread (outside any GCD or
+     * CFRunLoop block callback) so macOS 27's main-event-queue assertion
+     * stays satisfied while Cmd+Q, window close, and Retina resize work. */
+    while (!__atomic_load_n(&g.done, __ATOMIC_ACQUIRE)) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, false);
+        rsx_backend_pump();
+    }
     pthread_join(th, nullptr);
     return g.rc;
 }
