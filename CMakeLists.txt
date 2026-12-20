@@ -588,6 +588,10 @@ if(PS3RECOMP_BUILD_TESTS)
         set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
 
     endif()
+    add_executable(test_ppu_store_filter tests/test_ppu_store_filter.c)
+    target_compile_definitions(test_ppu_store_filter PRIVATE PS3RECOMP_PPU_STORE_OBSERVER)
+    add_test(NAME ppu_store_filter COMMAND test_ppu_store_filter)
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
