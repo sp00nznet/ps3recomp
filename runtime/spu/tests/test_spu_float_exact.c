@@ -217,5 +217,32 @@ int main(int argc, char** argv)
     printf("test_spu_float_exact: double precision under SPU_FLOAT_RZ: %ld mismatches\n", dbad);
     rc |= dbad != 0;
 #endif
+#if defined(PS3RECOMP_SPU_NATIVE_RZ) && defined(PS3RECOMP_SPU_WIDE_REPAIR) && \
+    defined(__AVX512F__) && defined(__AVX512VL__) && !defined(SPU_SCALAR_HELPERS)
+    /* Embedded truncation must not inherit the caller's rounding direction.
+     * Mix ordinary and extended values, with and without FTZ and DAZ. */
+    const unsigned saved = _mm_getcsr();
+    const long before = s_lanes;
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        unsigned control = (saved & ~(0x6000u | 0x8040u)) | ((mode & 3) << 13);
+        if (mode & 4) control |= 0x8040u;
+        _mm_setcsr(control);
+        for (int j = 0; j < 4096; ++j) {
+            u128 a, b, c;
+            for (int i = 0; i < 4; ++i) {
+                a._u32[i] = rnd32();
+                b._u32[i] = rnd32();
+                c._u32[i] = rnd32();
+            }
+            if (j & 1) a._u32[0] |= 0x7f800000u;
+            if (j & 2) b._u32[1] &= 0x807fffffu;
+            for (int op = 0; op < 6; ++op) run(op, a, b, c);
+        }
+        if ((_mm_getcsr() & 0xffc0u) != (control & 0xffc0u)) rc = 1;
+    }
+    _mm_setcsr(saved);
+    printf("MXCSR variants: %ld lanes, %ld total mismatches\n", s_lanes - before, s_bad);
+    rc |= s_bad != 0;
+#endif
     return rc;
 }
