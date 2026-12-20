@@ -227,6 +227,19 @@ static void test_shift_rotate_boundaries(void) {
         EXPECT_EQ(spu_shlqbyi(from_bytes(v), 4), from_bytes(exp));
     }
 
+    TEST("rotqby uses only the low four bits of the preferred word");
+    {
+        uint8_t v[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+        for (unsigned shift = 0; shift < 16; ++shift) {
+            uint8_t expected[16];
+            u128 count = {0};
+            count._u32[0] = 0xfffffff0u | shift;
+            for (unsigned i = 0; i < 16; ++i)
+                expected[i] = v[(i + shift) & 15];
+            EXPECT_EQ(spu_rotqby(from_bytes(v), count), from_bytes(expected));
+        }
+    }
+
     TEST("rotqbyi rotates whole quadword by 4 bytes (no zero fill)");
     {
         uint8_t v[16]   = {1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16};

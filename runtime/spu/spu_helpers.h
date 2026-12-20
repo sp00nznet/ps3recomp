@@ -467,6 +467,15 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, 
  * as the byte loop). SPU byte P lives at host byte SPU_W(P), i.e. the bytes
  * of each 32-bit word reversed, so swap into SPU order, select, swap back. */
 static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+#if defined(PS3RECOMP_SPU_VECTOR_LOOKUP) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VL__)
+    const __m128i A=spu__xl(a),B=spu__xl(b),C=spu__xl(c);
+    /* SPU bytes are reversed inside each host word. The selector already
+       occupies its destination byte, only the source index needs XOR 3. */
+    const __m128i r=_mm_permutex2var_epi8(A,_mm_xor_si128(C,_mm_set1_epi8(3)),B);
+    const __m128i top=_mm_and_si128(_mm_srli_epi16(C,5),_mm_set1_epi8(7));
+    const __m128i table=_mm_setr_epi8(0,0,0,0,0,0,-1,-128,0,0,0,0,0,0,0,0);
+    return spu__xs(_mm_mask_shuffle_epi8(r,_mm_movepi8_mask(C),table,top));
+#else
     const __m128i sw = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
     A = _mm_shuffle_epi8(A, sw); B = _mm_shuffle_epi8(B, sw); C = _mm_shuffle_epi8(C, sw);
@@ -480,6 +489,7 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
     const __m128i special = _mm_blendv_epi8(mC0, _mm_set1_epi8((char)0x80), mE0);
     r = _mm_shuffle_epi8(_mm_blendv_epi8(r, special, m80), sw);
     u128 out; memcpy(&out, &r, 16); return out;
+#endif
 }
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -1581,9 +1591,32 @@ static inline u128 spu_rotqby(u128 a, u128 b) {
     return spu__perm(a, vandq_u8(vaddq_u8(spu__iota(), vdupq_n_u8((uint8_t)b._u32[0])), vdupq_n_u8(15)));
 }
 #elif SPU_X86
+#if defined(PS3RECOMP_SPU_VECTOR_LOOKUP)
+static inline u128 spu_rotqby(u128 a, u128 b) {
+    static const unsigned char indices[16][16]={
+        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},
+        {7,0,1,2,11,4,5,6,15,8,9,10,3,12,13,14},
+        {6,7,0,1,10,11,4,5,14,15,8,9,2,3,12,13},
+        {5,6,7,0,9,10,11,4,13,14,15,8,1,2,3,12},
+        {4,5,6,7,8,9,10,11,12,13,14,15,0,1,2,3},
+        {11,4,5,6,15,8,9,10,3,12,13,14,7,0,1,2},
+        {10,11,4,5,14,15,8,9,2,3,12,13,6,7,0,1},
+        {9,10,11,4,13,14,15,8,1,2,3,12,5,6,7,0},
+        {8,9,10,11,12,13,14,15,0,1,2,3,4,5,6,7},
+        {15,8,9,10,3,12,13,14,7,0,1,2,11,4,5,6},
+        {14,15,8,9,2,3,12,13,6,7,0,1,10,11,4,5},
+        {13,14,15,8,1,2,3,12,5,6,7,0,9,10,11,4},
+        {12,13,14,15,0,1,2,3,4,5,6,7,8,9,10,11},
+        {3,12,13,14,7,0,1,2,11,4,5,6,15,8,9,10},
+        {2,3,12,13,6,7,0,1,10,11,4,5,14,15,8,9},
+        {1,2,3,12,5,6,7,0,9,10,11,4,13,14,15,8}};
+    return spu__xs(_mm_shuffle_epi8(spu__xl(a),_mm_loadu_si128((const __m128i*)indices[b._u32[0]&15])));
+}
+#else
 static inline u128 spu_rotqby(u128 a, u128 b) {
     return spu__xperm(a, spu__xrot((int)b._u32[0]));
 }
+#endif
 #else
 static inline u128 spu_rotqby(u128 a, u128 b) { return spu_rotqby_ref(a, b); }
 #endif
@@ -1748,6 +1781,16 @@ SPU__XE_INLINE u128 spu_fi(u128 a, u128 b) {
 /* tbl[idx] for idx < 8 * n, n eight-entry rows: one cross-lane permute per row, then a select
  * on the row number (a gather is slow on several x86 cores for four lanes). */
 SPU__XE_INLINE __m128i spu__xe_lut(const uint32_t* tbl, int n, __m128i idx) {
+#if defined(PS3RECOMP_SPU_VECTOR_LOOKUP) && defined(__AVX512F__) && defined(__AVX512VL__)
+    if(n==4 || n==8){
+        __m512i ix=_mm512_castsi128_si512(idx);
+        __m512i low=_mm512_permutex2var_epi32(_mm512_loadu_si512(tbl),ix,_mm512_loadu_si512(tbl+16));
+        if(n==4)return _mm512_castsi512_si128(low);
+        __m512i high=_mm512_permutex2var_epi32(_mm512_loadu_si512(tbl+32),ix,_mm512_loadu_si512(tbl+48));
+        return _mm_mask_blend_epi32(_mm_test_epi32_mask(idx,_mm_set1_epi32(32)),_mm512_castsi512_si128(low),_mm512_castsi512_si128(high));
+    }
+#endif
+
     const __m256i i8 = _mm256_castsi128_si256(idx);
     const __m128i row = _mm_srli_epi32(idx, 3);
     __m128i r = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)tbl), i8));
