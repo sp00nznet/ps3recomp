@@ -1267,7 +1267,7 @@ static int init_d3d12(u32 width, u32 height)
         /* Also bounds both parity uploads (2 * 256 bytes per vertex). */
         const char *limit = getenv("RSX_VERTEX_CAPACITY");
         s_vertex_budget = 393216u;
-        if (limit && *limit) {
+        if (limit && *limit >= '0' && *limit <= '9') {
             char *end = NULL;
             unsigned long n = strtoul(limit, &end, 10);
             if (!*end && n >= 393216u && n <= 2097152u)
