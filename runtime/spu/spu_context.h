@@ -760,6 +760,10 @@ static SPU_NOINLINE_COLD void spu_ls_write_diag(spu_context* ctx, uint32_t lsa, 
 static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
 {
     lsa &= SPU_LS_MASK & ~0xFu;
+#if defined(PS3RECOMP_SPURS_ORDERED) && defined(PS3RECOMP_SPURS_TRACK_LS)
+    extern __declspec(thread) uint64_t spurs_dirty_pages;
+    spurs_dirty_pages |= 1ull << (lsa >> 12);
+#endif
     uint8_t* p = &ctx->ls[lsa];
 #if defined(__ARM_NEON)
     vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));   /* rev32; str q */

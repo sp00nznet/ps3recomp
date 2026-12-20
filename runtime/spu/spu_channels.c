@@ -223,6 +223,10 @@ void spu_dbg_e60(spu_context* ctx)
  * service. Env YDKJ_STOP_NOHALT restores the old (looping) behavior for A/B. */
 void spu_stop(spu_context* ctx)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_ordered_channel(spu_context *, unsigned);
+    spurs_ordered_channel(ctx, 0xffffffffu);
+#endif
     /* A lifted `stop` sets status and RETURNS to its caller -- for a SPURS
      * policy this is stop-and-signal: it returns up into the kernel/policy
      * service loop, which continues (i.e. the SPU "resumes" past the stop). That
@@ -989,6 +993,17 @@ static int channel_is_mfc(uint32_t ch)
  * ===========================================================================*/
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_ordered_channel(spu_context *, unsigned);
+    extern void spurs_inspect_command(spu_context *, uint32_t);
+    extern int spurs_stage_channel(spu_context *, unsigned, unsigned);
+    extern __declspec(thread) spu_context *spurs_deferred_context;
+    if (ctx == spurs_deferred_context && spurs_stage_channel(ctx, channel, value._u32[0]))
+        return;
+    spurs_ordered_channel(ctx, channel);
+    if (channel == MFC_Cmd)
+        spurs_inspect_command(ctx, value._u32[0]);
+#endif
     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
      * worker that never issues an MFC command is either not being handed its
      * work descriptor or is waiting on a channel we never satisfy; the channel
@@ -1260,6 +1275,10 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_ordered_channel(spu_context *, unsigned);
+    spurs_ordered_channel(ctx, channel);
+#endif
     spu_honour_stop_request(ctx);
     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
@@ -1357,6 +1376,10 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  * ===========================================================================*/
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_ordered_channel(spu_context *, unsigned);
+    spurs_ordered_channel(ctx, channel);
+#endif
     spu_honour_stop_request(ctx);
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.

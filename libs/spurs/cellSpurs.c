@@ -2754,6 +2754,9 @@ static struct {
     volatile long from_entry;/* Join/Shutdown: the next walk starts at entry  */
     u8  spu_mask;     /* SPUs the priority table lets run the chain (0 = no table) */
 } s_jobchains[MAX_JOBCHAINS];
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "spurs_input_watch.inc"
+#endif
 
 static void jc_dump_commands(const char* tag, u32 ea, int max_words)
 {
@@ -2819,6 +2822,9 @@ static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
             s_jobchains[i].size_desc = size_desc;
             s_jobchains[i].max_grab  = max_grab;
             s_jobchains[i].run_count = 0;
+#ifdef PS3RECOMP_SPURS_ORDERED
+            jc_watch_init(i, entry_ea);
+#endif
             /* A new chain starts at its entry. The Simpsons Arcade Game creates
              * its chain again every frame, and each one must run from the top. */
             s_jobchains[i].pc         = entry_ea;
@@ -3241,6 +3247,10 @@ static void jc_stop(int slot, u32 pc, u32 ret_pc, int halted, u64 cmd)
  * frame -- and then the Run for the next list was coalesced into a walk that
  * had already read its END (see jc_thread), the list never ran, and the
  * render thread waited for those jobs' results forever. */
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "../../runtime/spu/spurs_pending.h"
+#include "spurs_dispatch.inc"
+#endif
 static void jc_execute(int slot)
 {
     const u32 jc_ea = s_jobchains[slot].jc_ea, size_desc = s_jobchains[slot].size_desc;
@@ -3262,9 +3272,39 @@ static void jc_execute(int slot)
         u32 ext = (u32)(cmd & 127);
 
         if (cmd != 0 && op == 0) {                    /* JOB */
+#ifdef PS3RECOMP_SPURS_ORDERED
+            {
+                extern u32 g_spurs_job_ls_handle;
+                __atomic_store_n(&g_spurs_job_ls_handle, jc_ea, __ATOMIC_RELEASE);
+            }
+#else
             { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+#endif
             int idx = jobs++;
+#ifdef PS3RECOMP_SPURS_ORDERED
+            jc_input_watch *watch = jc_watches[slot];
+            copy_target = NULL;
+            if (watch) {
+                u32 index = (pc >> 3) & 4095;
+                copy_tag = __atomic_load_n(&watch->published[index], __ATOMIC_ACQUIRE);
+                if ((copy_tag >> 32) == pc)
+                    copy_target = &watch->copied[index];
+            }
+            current_timing = NULL;
+            int running_ahead = start_ahead(slot, pc, (u32)cmd, idx, size_desc, watch);
+            jc_timing *timing = current_timing;
+            long long start_ticks = timing ? jc_now() : 0;
+#endif
             jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
+#ifdef PS3RECOMP_SPURS_ORDERED
+            if (timing)
+                jc_record_cost(timing, jc_now() - start_ticks);
+            if (running_ahead) {
+                spurs_plan_leader = NULL;
+                spurs_leader_profile = NULL;
+            }
+            jc_dma_copied();
+#endif
             idle = 0;                    /* real work: the chain is healthy */
             /* Signal per JOB, not per lap. The application waits once for each
              * unit of work it queued -- this title notified the guard 7 times
@@ -3272,6 +3312,13 @@ static void jc_execute(int slot)
              * completion into one event per pass leaves it waiting for
              * completions that, from its point of view, never arrive. */
             jc_signal_done(jc_ea, idx);
+#ifdef PS3RECOMP_SPURS_ORDERED
+            if (running_ahead) {
+                int extra = finish_ahead(running_ahead);
+                jobs += extra;
+                pc += 8 * extra;
+            }
+#endif
             pc += 8; idle_pc = pc; continue;
         }
         if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
@@ -3383,6 +3430,9 @@ static DWORD WINAPI jc_thread(LPVOID p)
  * Verified against the guest: Create takes the chain in r4 (r3 is the CellSpurs)
  * and passes 0x02932A80; Run then arrives with r3=0x02932A80. Join and Shutdown
  * are the same one-argument shape. */
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "spurs_walkers.inc"
+#endif
 static s32 jc_start(u64 jc_ea, const char* who)
 {
     static int s_off = -1;
@@ -3397,10 +3447,17 @@ static s32 jc_start(u64 jc_ea, const char* who)
             jc_dump_commands(who, s_jobchains[i].entry_ea, 16);
         }
         if (s_off || !s_jobchains[i].entry_ea) return CELL_OK;
+#ifdef PS3RECOMP_SPURS_ORDERED
+        jc_watch_run(i);
+#endif
         /* A chain is never walked twice at once: a Run that finds it busy is
          * taken up by the walk in progress (jc_thread), not dropped. */
         _InterlockedExchange(&s_jobchains[i].kicked, 1);
         if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
+#ifdef PS3RECOMP_SPURS_ORDERED
+            if (jc_schedule(i))
+                return CELL_OK;
+#endif
             HANDLE th = CreateThread(NULL, 1u << 20, jc_thread, (LPVOID)(intptr_t)i, 0, NULL);
             if (th) CloseHandle(th);
             else s_jobchains[i].running = 0;

@@ -4591,6 +4591,11 @@ static void d3d12_print_stats(void)
 
 static void render_frame(void)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_frame_begin(void);
+    spurs_frame_begin();
+#endif
+
     double _rf0 = perf_on() ? perf_now() : 0.0;
     u32 fi = s_d3d.frame_index;
 
@@ -6030,6 +6035,10 @@ skip_dump_consider: ;
     rdoc_frame_end();
 
     move_to_next_frame();
+#ifdef PS3RECOMP_SPURS_ORDERED
+    extern void spurs_frame_end(void);
+    spurs_frame_end();
+#endif
 
     s_d3d.frame_count++;
 
