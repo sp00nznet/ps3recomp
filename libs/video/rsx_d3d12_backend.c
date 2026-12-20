@@ -5262,6 +5262,12 @@ static void render_frame(void)
                     s_d3d.draw_count, nvp, nclr, any,
                     (void*)vpso, (void*)s_d3d.vp_root_sig); } }
         if (any && vpso) {
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+            ID3D12PipelineState *bound_pipeline = NULL;
+            UINT bound_stencil = ~0u;
+            D3D12_VIEWPORT bound_viewport = {0};
+            int viewport_valid = 0;
+#endif
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, vpso);
             s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -5299,6 +5305,11 @@ static void render_frame(void)
                     if (ds < 0 || ds == cur_z || s_d3d.off_ds[ds].conv_gen == s_d3d.off_ds[ds].gen)
                         continue;
                     ds_convert(ds, dr->tex_rt[_u]);
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    bound_pipeline = NULL;
+                    bound_stencil = ~0u;
+                    viewport_valid = 0;
+#endif
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
                       s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
@@ -5367,6 +5378,9 @@ static void render_frame(void)
                     vp_last_w = vp.Width; vp_last_h = vp.Height;
                     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, dr->no_color ? 0 : nrt,
                                                                dr->no_color ? NULL : rh, FALSE, &cur_dsv);
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    viewport_valid = 0;
+#endif
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
                     if (wantz >= 0) {
@@ -5479,9 +5493,22 @@ static void render_frame(void)
                                                 unnorm_mask, unnorm_dim, dr->zs_key) : NULL;
                 if (dpso) s_d3d12_stats.vp_guest_fp++;
                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                ID3D12PipelineState *next_pipeline = dpso ? dpso : vpso;
+                UINT next_stencil = dr->stencil_ref & 0xffu;
+                if (next_pipeline != bound_pipeline) {
+                    s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, next_pipeline);
+                    bound_pipeline = next_pipeline;
+                }
+                if (next_stencil != bound_stencil) {
+                    s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, next_stencil);
+                    bound_stencil = next_stencil;
+                }
+#else
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
                 s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref & 0xFFu);
+#endif
                 if (cur_z >= 0 && (dr->zs_key & (2u | (1u << 5)))) s_d3d.off_ds[cur_z].gen++;
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -5506,7 +5533,15 @@ static void render_frame(void)
                                       (LONG)(dvp.TopLeftY + dvp.Height)};
                     dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
                     dvp_w = dvp.Width;    dvp_h = dvp.Height;
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    if (!viewport_valid || memcmp(&dvp, &bound_viewport, sizeof dvp)) {
+                        bound_viewport = dvp;
+                        viewport_valid = 1;
+                        s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+                    }
+#else
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+#endif
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
                 }
                 /* Per-draw textures: bind this draw's t0-t3 SRV window.
