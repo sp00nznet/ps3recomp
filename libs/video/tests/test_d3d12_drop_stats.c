@@ -9,6 +9,12 @@
 #endif
 #include "../rsx_d3d12_backend.c"
 
+/* These CPU-only fixtures must never issue a fenced guest write. */
+void spu_lockline_lock(void) { abort(); }
+void spu_lockline_unlock(void) { abort(); }
+int spu_coh_is_reserved(uint32_t addr) { (void)addr; abort(); }
+
+
 /* The fixture has no guest: none of these may be reached on its paths. */
 u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
 static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached guest-side %s\n", what); exit(1); }
