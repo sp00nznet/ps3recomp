@@ -16,6 +16,9 @@
 #define PPU_VMX_H
 
 #include <stdint.h>
+#if defined(PS3RECOMP_VMX_FMA) && defined(__FMA__) && defined(__SSE4_1__)
+#include <immintrin.h>
+#endif
 #include <string.h>
 #include <math.h>
 
@@ -270,8 +273,47 @@ VMX_INL float vmx_minf(float x, float y) {
     if (x == 0 && y == 0) return signbit(x) ? x : y;      /* min(-0,+0) = -0 */
     return x < y ? x : y;
 }
+#if defined(PS3RECOMP_VMX_FMA) && defined(__FMA__) && defined(__SSE4_1__)
+/* Opt-in x64 build for FMA3 hosts. All lanes are read before any store. */
+static inline __m128i vmx_fma_rev(__m128i x) {
+    return _mm_shuffle_epi8(x,_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12));
+}
+static inline __m128i vmx_fma_flush(__m128i x,unsigned vscr) {
+    if (!(vscr&VMX_NJ)) return x;
+    __m128i tiny=_mm_cmpeq_epi32(_mm_and_si128(x,_mm_set1_epi32(0x7f800000)),_mm_setzero_si128());
+    return _mm_andnot_si128(_mm_and_si128(tiny,_mm_set1_epi32(0x007fffff)),x);
+}
+static inline __m128i vmx_fma_read(const void *p,unsigned v) {
+    return vmx_fma_flush(vmx_fma_rev(_mm_loadu_si128((const __m128i*)p)),v);
+}
+static inline __m128i vmx_fma_nan(__m128i x) {
+    return _mm_cmpgt_epi32(_mm_and_si128(x,_mm_set1_epi32(0x7fffffff)),_mm_set1_epi32(0x7f800000));
+}
+static inline __m128i vmx_fma_fix(__m128i x) {
+    return _mm_blendv_epi8(x,_mm_set1_epi32(0x7fc00000),vmx_fma_nan(x));
+}
+static inline __m128i vmx_fma_prop(__m128i x,__m128i y) {
+    return _mm_blendv_epi8(y,_mm_or_si128(x,_mm_set1_epi32(0x7fc00000)),vmx_fma_nan(x));
+}
+#define VMX_FMA_BIN(fn,op) \
+static inline void fn(VMX_D,VMX_A,VMX_B,uint32_t v){ \
+    __m128i x=vmx_fma_read(a_,v), y=vmx_fma_read(b_,v); \
+    __m128i w=_mm_castps_si128(op(_mm_castsi128_ps(x),_mm_castsi128_ps(y))); \
+    w=vmx_fma_prop(x,vmx_fma_prop(y,vmx_fma_fix(w))); \
+    _mm_storeu_si128((__m128i*)d_,vmx_fma_rev(vmx_fma_flush(w,v))); \
+}
+VMX_FMA_BIN(vmx_vaddfp,_mm_add_ps)
+VMX_FMA_BIN(vmx_vsubfp,_mm_sub_ps)
+#undef VMX_FMA_BIN
+static inline void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t v) {
+    __m128 x=_mm_castsi128_ps(vmx_fma_read(a_,v)),y=_mm_castsi128_ps(vmx_fma_read(b_,v)),z=_mm_castsi128_ps(vmx_fma_read(c_,v));
+    __m128i w=vmx_fma_fix(_mm_castps_si128(_mm_fmadd_ps(x,z,y)));
+    _mm_storeu_si128((__m128i*)d_,vmx_fma_rev(vmx_fma_flush(w,v)));
+}
+#else
 VMX_FBIN(vmx_vaddfp, vmx_f(x) + vmx_f(y), 1)
 VMX_FBIN(vmx_vsubfp, vmx_f(x) - vmx_f(y), 1)
+#endif
 VMX_FBIN(vmx_vmaxfp, vmx_maxf(vmx_f(x), vmx_f(y)), 0)
 VMX_FBIN(vmx_vminfp, vmx_minf(vmx_f(x), vmx_f(y)), 0)
 
@@ -296,11 +338,13 @@ VMX_INL float vmx_fmaf(float x, float z, float y) {
     return fmaf(x, z, y);
 #endif
 }
+#if !defined(PS3RECOMP_VMX_FMA) || !defined(__FMA__) || !defined(__SSE4_1__)
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
               z = vmx_f(vmx_flush(vmx_w(c, i), vscr));
         vmx_sw(r, i, vmx_flush(vmx_fix(vmx_u(vmx_fmaf(x, z, y))), vscr)); } VMX_OUT; }
+#endif
 VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) { VMX_ARGS_PREP; const uint8_t* c = (const uint8_t*)c_;
     for (int i = 0; i < 4; i++) {
         float x = vmx_f(vmx_flush(vmx_w(a, i), vscr)), y = vmx_f(vmx_flush(vmx_w(b, i), vscr)),
