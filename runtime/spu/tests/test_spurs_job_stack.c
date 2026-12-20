@@ -182,6 +182,15 @@ int main(void)
     run_case("explicit stack, no scratch", 0x100, 0);
     run_case("stack and scratch", 0x80, 0x40);
 
+    TEST("reject empty and oversized images before staging");
+    build_job(0, 0);
+    g_ran = 0;
+    put16(JOB_EA + 0x08, 0);
+    CHECK(spu_run_spurs_job(job_entry, 7, JOB_EA, 256) == -1);
+    CHECK(!g_ran);
+    put16(JOB_EA + 0x08, (SPU_LS_SIZE >> 4) + 1);
+    CHECK(spu_run_spurs_job(job_entry, 7, JOB_EA, 256) == -1);
+    CHECK(!g_ran);
     run_staging();
     printf("spurs job stack: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
