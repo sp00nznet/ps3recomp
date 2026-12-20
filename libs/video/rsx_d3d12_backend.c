@@ -217,6 +217,10 @@ typedef struct {
 } VPTexSlot;
 /* Distinct textures uploadable per frame. */
 #define VP_TEX_SLOTS 256
+
+typedef struct {
+    u32 slot, mips;
+} VPTexHint;
 /* Guest texture uploads are staged in one persistently mapped upload buffer,
  * a part per frame in flight, reset when that frame's command allocator is
  * (the GPU has finished its copies by then). A committed upload buffer per
@@ -366,6 +370,7 @@ typedef struct {
     u32                   vp_gen;               /* bumped per VP recompile       */
     int                   vp_uses_c03;          /* VS references vp_c[0..3]      */
     VPTexSlot             vp_tex[VP_TEX_SLOTS]; /* per-frame VP texture slots    */
+    VPTexHint             vp_hint[256];          /* same-frame binds only */
     ID3D12Resource*       tex_ring;             /* texture upload ring, FRAME_COUNT parts */
     u8*                   tex_ring_ptr;         /* persistently mapped           */
     u64                   tex_ring_used[FRAME_COUNT];
@@ -2947,6 +2952,24 @@ static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
     }
 }
 
+/* A hint only skips the scan for an already-bound resource. The used
+ * bit is cleared each frame, so cross-frame validation and eviction
+ * always go through the regular slot search. */
+static VPTexHint* vp_tex_hint(u32 off)
+{
+    return &s_d3d.vp_hint[((off >> 7) ^ (off >> 16)) & 255u];
+}
+
+static int vp_tex_hint_hit(const VPTexHint* hint, u32 off, u32 w, u32 h, u32 fmt,
+                           int cube, u32 mips, u32 pitch)
+{
+    if (hint->slot >= VP_TEX_SLOTS || hint->mips != mips) return -1;
+    const VPTexSlot* c = &s_d3d.vp_tex[hint->slot];
+    if (!c->used || !c->res || c->key != off || c->w != w || c->h != h ||
+        c->fmt != fmt || c->cube != cube || c->pitch != pitch) return -1;
+    return (int)hint->slot;
+}
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips, u32 pitch_arg)
 {
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
@@ -2963,6 +2986,10 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     extern uint8_t* vm_base;
 
     if (!off || !w || !h || !vm_base || !s_d3d.srv_heap) return -1;
+    VPTexHint* hint = vp_tex_hint(off);
+    const int hit = vp_tex_hint_hit(hint, off, w, h, fmt, cube, mips, pitch_arg);
+    if (hit >= 0) return hit;
+
     /* Format classes (base = fmt & 0x9F). The LBP loading screen uses:
      * 0x85 A8R8G8B8 (swizzled UI art), 0x8B G8B8 (the 1024x2048 linear FONT
      * atlas -- without it no text renders at all), 0x86/87/88 DXT1/23/45
@@ -2992,6 +3019,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         if (c->res && c->key == key_off && c->w == w && c->h == h && c->fmt == fmt
             && c->cube == cube && c->pitch == pitch_arg && c->requested_mips == mips) {
             c->last_frame = s_d3d.frame_count;
+            hint->slot = (u32)i;
+            hint->mips = mips;
             if (c->used) return i;                /* already bound this frame */
             { static int nocache = -1;            /* TEX_NOCACHE=1: always re-upload */
               if (nocache < 0) { const char* e = getenv("TEX_NOCACHE");
@@ -3539,6 +3568,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         s_d3d.cmd_list->lpVtbl->ResourceBarrier(s_d3d.cmd_list, 1, &b);
     }
 
+    hint->slot = (u32)slot;
+    hint->mips = mips;
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1;
     t->pitch = pitch_arg; t->requested_mips = mips;
