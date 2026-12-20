@@ -3755,6 +3755,23 @@ static DXGI_FORMAT rsx_surface_dxgi(u32 fmt)
     }
 }
 
+#ifdef PS3RECOMP_D3D12_TARGET_INDEX
+/* Frozen for the VP preparation pass, after all off_rt_get calls.
+ * Keep original slot order for duplicate addresses. At most half full. */
+typedef struct { u32 off; int slot; } FrameTarget;
+static unsigned frame_target_hash(u32 off) {
+    return ((off ^ (off >> 16)) * 2654435761u) % (2 * MAX_OFF_RTS);
+}
+static int frame_target_find(const FrameTarget *keys, u32 off) {
+    if (!off) return -1;
+    unsigned i = frame_target_hash(off);
+    while (keys[i].off) {
+        if (keys[i].off == off) return keys[i].slot;
+        i = (i + 1) % (2 * MAX_OFF_RTS);
+    }
+    return -1;
+}
+#endif
 static int off_rt_find(u32 off)
 {
     if (!off) return -1;
@@ -4887,6 +4904,20 @@ static void render_frame(void)
         }
     }
 
+#ifdef PS3RECOMP_D3D12_TARGET_INDEX
+    FrameTarget targets[MAX_OFF_RTS * 2] = {0};
+    for (int slot = 0; slot < MAX_OFF_RTS; ++slot) {
+        u32 off = s_d3d.off_rt[slot].off;
+        if (!off || !s_d3d.off_rt[slot].res) continue;
+        unsigned i = frame_target_hash(off);
+        while (targets[i].off && targets[i].off != off)
+            i = (i + 1) % (MAX_OFF_RTS * 2);
+        if (!targets[i].off) targets[i] = (FrameTarget){off, slot};
+    }
+#define PREPASS_TARGET(off) frame_target_find(targets, (off))
+#else
+#define PREPASS_TARGET(off) off_rt_find(off)
+#endif
     /* Per-frame VP textures + guest-FP pipelines: for each VP draw, upload the
      * texture it had bound at submit time into a slot (plasma animates, so
      * contents re-upload every frame) and pre-build its FP PSO.
@@ -4985,7 +5016,7 @@ static void render_frame(void)
              * draw (ds_convert). */
             if (dr->tex[_u].set) {
                 const int ds = off_ds_find(dr->tex[_u].raw);
-                const int crt = ds >= 0 ? off_rt_find(dr->tex[_u].raw) : -1;
+                const int crt = ds >= 0 ? PREPASS_TARGET(dr->tex[_u].raw) : -1;
                 if (crt >= 0) {
                     dr->tex_rt[_u] = crt;
                     dr->tex_ds[_u] = ds;
@@ -5032,7 +5063,8 @@ static void render_frame(void)
                 }
             }
             if (dr->tex[_u].set) {
-                int rt = off_rt_find(dr->tex[_u].raw);
+                int rt = PREPASS_TARGET(dr->tex[_u].raw);
+#undef PREPASS_TARGET
                 if (rt >= 0) {
                     dr->tex_rt[_u] = rt;
                     srv_write(wslot, s_d3d.off_rt[rt].res, (DXGI_FORMAT)s_d3d.off_rt[rt].dxgi,
