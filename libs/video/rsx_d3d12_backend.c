@@ -2305,23 +2305,7 @@ static int dr_num_rts(const D3D12DrawRecord* dr)
     return n;
 }
 
-/* Replace every occurrence of `find` with `repl` inside a NUL-terminated buffer,
- * shifting the tail. Used to retarget generated HLSL (2D sampler -> cube). */
-static void hlsl_replace_all(char* buf, size_t cap, const char* find, const char* repl)
-{
-    size_t fl = strlen(find), rl = strlen(repl);
-    if (!fl) return;
-    char* at = buf;
-    while ((at = strstr(at, find)) != NULL) {
-        size_t used = strlen(buf) + 1;
-        if (used + rl - fl > cap) return;
-        memmove(at + rl, at + fl, used - (size_t)(at - buf) - fl);
-        memcpy(at, repl, rl);
-        at += rl;
-    }
-}
-
-/* Which of a draw's texture units are cube textures, as a 4-bit mask. */
+/* Which of a draw's texture units are cube textures, as a 16-bit mask. */
 static u32 dr_cube_mask(const D3D12DrawRecord* dr)
 {
     /* ON by default (RSX_CUBE_TEX=0 to disable). This was off while the cube path
@@ -2334,7 +2318,7 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
     if (en < 0) { const char* e = getenv("RSX_CUBE_TEX"); en = e ? atoi(e) : 1; }
     if (!en) return 0;
     u32 m = 0;
-    for (int u = 0; u < 4; u++) if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
+    for (int u = 0; u < RSX_MAX_TEXTURES; u++) if (dr->tex[u].set && dr->tex[u].cube) m |= 1u << u;
     return m;
 }
 
@@ -2417,11 +2401,25 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
      * constant buffer the compiled shader is invariant under constant changes,
      * so hashing them made the pipeline key move every draw. */
     if (!available) return NULL;
-    const u32 usz = d3d12_fp_size_bounded(program, available);
+    /* Preserve only decoded properties of a byte-identical short program.
+     * The PSO, draw key and all references still expire at frame retirement.
+     * Use the same first-page contract as d3d12_fp_size_bounded. */
+    int reuse = prepared && !prepared->pso && prepared->verified_size &&
+        prepared->verified_size <= 4096 && prepared->verified_size <= available &&
+        prepared->verified_buffer == (s_d3d.vp_fpcb_mapped != NULL) &&
+        !memcmp(program, prepared->code, prepared->verified_size);
+    const u32 usz = reuse ? prepared->verified_size : d3d12_fp_size_bounded(program, available);
     if (!usz) return NULL;
     u32 uhash;
     int use_b1 = 0;
-    {
+    if (reuse) {
+        if (unnorm_mask) prepared->key = key;
+        else memcpy(&prepared->key, &key, offsetof(PreparedKey, dimensions));
+        prepared->size = usz;
+        program = prepared->code;
+        uhash = prepared->verified_hash;
+        use_b1 = prepared->verified_b1;
+    } else {
         if (prepared) {
             if (prepared_snapshot(prepared, &key, program, usz)) {
                 program = prepared->code;
@@ -2439,6 +2437,12 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
             for (u32 i = 0; i < usz; i++) { uhash ^= up[i]; uhash *= 16777619u; }
         } else if (!use_b1) {
             uhash = rsx_fp_code_hash(program, usz);
+        }
+        if (prepared) {
+            prepared->verified_hash = uhash;
+            prepared->verified_b1 = use_b1;
+            prepared->verified_buffer = s_d3d.vp_fpcb_mapped != NULL;
+            prepared->verified_size = usz;
         }
     }
 
@@ -2524,7 +2528,7 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
     static int ctrl_auto = -1;
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
-    int n = use_b1 ? rsx_fp_decompile_b1(program, usz, fp_ctrl, hlsl, sizeof(hlsl))
+    int n = use_b1 ? rsx_fp_decompile_d3d12_units(program, usz, fp_ctrl, cube_mask, 1, hlsl, sizeof(hlsl))
                    : fp_text_translate(program, usz, uhash, fp_ctrl, cube_mask, hlsl, sizeof(hlsl));
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
     if (unnorm_mask) {
@@ -2628,28 +2632,6 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
                 }
             } }
       } }
-    /* Retarget the samplers the guest bound as CUBE textures. The decompiler
-     * always emits 2D samplers; a cube is sampled with a 3-component direction
-     * and no texel-scale, and the emitted coordinate always ends in the fixed
-     * tail ".xy * rsx_texscale[N].xy", so both edits are exact replacements. */
-    if (cube_mask) {
-        for (int _u = 0; _u < 4; _u++) {
-            if (!(cube_mask & (1u << _u))) continue;
-            char f1[64], r1[64], f2[64], r2[64];
-            snprintf(f1, sizeof f1, "Texture2D    rsx_tex%d", _u);
-            snprintf(r1, sizeof r1, "TextureCube  rsx_tex%d", _u);
-            hlsl_replace_all(hlsl, sizeof hlsl, f1, r1);
-            snprintf(f1, sizeof f1, "Texture2D rsx_tex%d", _u);
-            snprintf(r1, sizeof r1, "TextureCube rsx_tex%d", _u);
-            hlsl_replace_all(hlsl, sizeof hlsl, f1, r1);
-            snprintf(f2, sizeof f2, ".xy * rsx_texscale[%d].xy", _u);
-            snprintf(r2, sizeof r2, ".xyz");
-            hlsl_replace_all(hlsl, sizeof hlsl, f2, r2);
-        }
-        { static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
-            fprintf(stderr, "[CUBE] fp=0x%X compiled with cube units mask 0x%X%c",
-                    fp_addr, cube_mask, 10); }
-    }
     /* FP_IDCOLOR=1: give every fragment program a distinct flat colour derived
      * from its address. One frame then shows which program paints which surface,
      * instead of one run per candidate to test them by elimination. */

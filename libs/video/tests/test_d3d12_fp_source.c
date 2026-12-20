@@ -15,8 +15,10 @@ static u32 rsx_fp_program_size(const u8* p, u32 n)
 }
 #define RSX_FP_HLSL_BUFFER_SIZE (256u * 1024u)
 static int calls;
-static int rsx_fp_decompile(const u8* p, u32 n, u32 c, char* text, u32 cap)
+static int rsx_fp_decompile_d3d12_units(const u8* p, u32 n, u32 c, u32 cube, int b1, char* text, u32 cap)
 {
+    (void)cube;
+    assert(!b1);
     calls++;
     if (p[0] == 255)
         return -1;

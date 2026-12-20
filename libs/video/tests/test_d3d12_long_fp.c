@@ -119,6 +119,22 @@ int main(void)
         b->lpVtbl->Release(b);
 #endif
     }
+    for (u32 unit = 0; unit < 16; ++unit) {
+        ins(code,(0x17u<<24)|(15u<<9)|(unit<<17)|(4u<<13)|1,1|swz|always,0,0);
+        for (int b1 = 0; b1 <= 1; ++b1) {
+            char expected[80];
+            assert(rsx_fp_decompile_d3d12_units(code,16,0x40,1u<<unit,b1,hlsl,sizeof hlsl)>0);
+            snprintf(expected,sizeof expected,"TextureCube rsx_tex%u : register(t%u)",unit,unit);
+            assert(strstr(hlsl,expected));
+            snprintf(expected,sizeof expected,"rsx_tex%u.Sample(rsx_samp[%u]",unit,unit);
+            assert(strstr(hlsl,expected));
+#ifdef _WIN32
+            ID3DBlob* compiled=NULL;
+            assert(SUCCEEDED(D3DCompile(hlsl,strlen(hlsl),"cube",NULL,NULL,"main","ps_5_0",0,0,&compiled,NULL)));
+            compiled->lpVtbl->Release(compiled);
+#endif
+        }
+    }
     puts("PASS long FP END bounds, tail sampling/constants/hash (Windows also checks guarded memory and real HLSL)");
     return 0;
 }

@@ -665,7 +665,7 @@ static void fp_expand_helper(Out* out)
         "                  (mask & 8u) ? e.a : v.a);\n}\n");
 }
 
-enum { FP_LITERAL, FP_BUFFERED, FP_LEGACY_D3D12 };
+enum { FP_LITERAL, FP_BUFFERED, FP_LEGACY_D3D12, FP_LEGACY_BUFFERED };
 
 static int rsx_fp_decompile_internal(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask, u32 tex_vol_mask,
@@ -674,7 +674,7 @@ static int rsx_fp_decompile_internal(
     char* out, u32 out_size, u32* out_constant_count)
 {
     if (!ucode || !out || out_size == 0) return -1;
-    const int buffered = mode == FP_BUFFERED;
+    const int buffered = mode == FP_LEGACY_BUFFERED ? 2 : mode == FP_BUFFERED;
     /* Cube and volume units are declared on their own t-register; with none
      * the 2D array keeps every 2D-only program byte-identical. */
     const u32 tex_sep_mask = tex_cube_mask | tex_vol_mask;
@@ -1309,7 +1309,7 @@ static int rsx_fp_decompile_internal(
                          " r[0] = _d; h[0] = _d; }\n");
     }
     /* Alpha test always reads colour zero, also for MRT and depth exports. */
-    if (mode == FP_LEGACY_D3D12) {
+    if (mode == FP_LEGACY_D3D12 || buffered == 2) {
         char alpha[160];
         snprintf(alpha, sizeof(alpha),
                  "    if (alpha_state.x != 0 && !rsx_alpha_pass(%s[0].a)) discard;\n",
@@ -1414,17 +1414,6 @@ static int rsx_fp_decompile_internal(
     out_puts(&p,
         "SamplerState rsx_samp[16] : register(s0);\n"
     );
-    if (mode == FP_LEGACY_D3D12 || buffered == 2) {
-        if (buffered != 2)
-        /* vp_record_cb writes enable, ref/255 and the low three compare bits
-         * after four float4s. No state-dependent shader or PSO variant. */
-        out_puts(&p,
-            "cbuffer LegacyAlpha : register(b1) { float4 alpha_state : packoffset(c4); };\n"
-            "");
-        out_puts(&p, "bool rsx_alpha_pass(float a) { float b = alpha_state.y; uint f = (uint)alpha_state.z; "
-            "return f == 7 || (f == 1 && a < b) || (f == 2 && a == b) || (f == 3 && a <= b) || "
-            "(f == 4 && a > b) || (f == 5 && a != b) || (f == 6 && a >= b); }\n");
-    }
     if (buffered == 2) {
         if (constant_slot > RSX_FP_LEGACY_SLOTS) return -1;
         out_puts(&p, "cbuffer PSConstants : register(b1) { float4 texscale[4]; "
@@ -1439,6 +1428,17 @@ static int rsx_fp_decompile_internal(
             "};\n",
             buffered_constant_count ? buffered_constant_count : 1u);
         out_puts(&p, constants_decl);
+    }
+    if (mode == FP_LEGACY_D3D12 || buffered == 2) {
+        if (buffered != 2) {
+        /* vp_record_cb writes enable, ref/255 and the low three compare bits
+         * after four float4s. No state-dependent shader or PSO variant. */
+        out_puts(&p,
+            "cbuffer LegacyAlpha : register(b1) { float4 alpha_state : packoffset(c4); };\n");
+        }
+        out_puts(&p, "bool rsx_alpha_pass(float a) { float b = alpha_state.y; uint f = (uint)alpha_state.z; "
+            "return f == 7 || (f == 1 && a < b) || (f == 2 && a == b) || (f == 3 && a <= b) || "
+            "(f == 4 && a > b) || (f == 5 && a != b) || (f == 6 && a >= b); }\n");
     }
     if (shadow) for (u32 u = 0; u < 16; u++)
         if ((sampled_units & (1u << u)) && shadow[u].enabled)
@@ -1491,6 +1491,13 @@ static int rsx_fp_decompile_internal(
     return count;
 }
 
+int rsx_fp_decompile_d3d12_units(const u8* ucode, u32 max_bytes, u32 ctrl,
+                                  u32 cube_mask, int use_b1, char* out, u32 out_size)
+{
+    return rsx_fp_decompile_internal(ucode, max_bytes, ctrl, cube_mask & 0xffffu, 0,
+        use_b1 ? FP_LEGACY_BUFFERED : FP_LEGACY_D3D12, NULL, NULL, NULL, out, out_size, NULL);
+}
+
 int rsx_fp_decompile_legacy_d3d12(const u8* ucode, u32 max_bytes, u32 ctrl,
                                   char* out, u32 out_size)
 {
@@ -1510,7 +1517,7 @@ int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
 int rsx_fp_decompile_b1(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 out_size)
 {
     return rsx_fp_decompile_internal(
-        ucode, max_bytes, ctrl, 0, 0, 2, NULL, NULL, NULL, out, out_size, NULL);
+        ucode, max_bytes, ctrl, 0, 0, FP_LEGACY_BUFFERED, NULL, NULL, NULL, out, out_size, NULL);
 }
 
 int rsx_fp_decompile_buffered_ex(

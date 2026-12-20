@@ -40,7 +40,7 @@ static int fp_text_translate(const u8* program, u32 size, u32 hash, u32 ctrl, u3
     if (fp_text_enabled < 0)
         fp_text_init();
     if (!fp_text_enabled || !size || size > FP_TEXT_INPUT)
-        return rsx_fp_decompile(program, 4096, ctrl, text, capacity);
+        return rsx_fp_decompile_d3d12_units(program, size, ctrl, cube, 0, text, capacity);
 
     for (u32 i = 0; i < FP_TEXT_SLOTS; i++) {
         const fp_text_item* item = &fp_text_slots[i];
@@ -57,8 +57,8 @@ static int fp_text_translate(const u8* program, u32 size, u32 hash, u32 ctrl, u3
     u8 snapshot[FP_TEXT_INPUT];
     memcpy(snapshot, program, size);
     if (rsx_fp_program_size(snapshot, size) != size)
-        return rsx_fp_decompile(program, 4096, ctrl, text, capacity);
-    int count = rsx_fp_decompile(snapshot, size, ctrl, text, capacity);
+        return rsx_fp_decompile_d3d12_units(program, size, ctrl, cube, 0, text, capacity);
+    int count = rsx_fp_decompile_d3d12_units(snapshot, size, ctrl, cube, 0, text, capacity);
     if (count <= 0)
         return count;
     size_t length = strlen(text);

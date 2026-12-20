@@ -16,6 +16,8 @@ typedef struct PreparedDraw {
     ID3D12PipelineState* pso;
     u8* code;
     u32 size, capacity;
+    u32 verified_size, verified_hash;
+    int verified_b1, verified_buffer;
 } PreparedDraw;
 
 static PreparedDraw* prepared_draws;
@@ -90,6 +92,7 @@ static int prepared_snapshot(PreparedDraw* p, const PreparedKey* key, const u8* 
         p->code = copy;
         p->capacity = size;
     }
+    p->verified_size = 0;
     memcpy(p->code, src, size);
     if (rsx_fp_program_size(p->code, size) != size) return 0;
     p->size = size;

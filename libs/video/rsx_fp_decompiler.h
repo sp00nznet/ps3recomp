@@ -79,6 +79,9 @@ int rsx_fp_decompile(const u8* ucode, u32 max_bytes, u32 ctrl, char* out, u32 ou
 
 /* Legacy D3D12 only: read the per-draw alpha state at b1, c4.
  * The buffered draw engine uses a different constants layout. */
+/* Legacy root layout, with explicit cube bindings for all 16 units. */
+int rsx_fp_decompile_d3d12_units(const u8* ucode, u32 max_bytes, u32 ctrl,
+                                  u32 cube_mask, int use_b1, char* out, u32 out_size);
 int rsx_fp_decompile_legacy_d3d12(const u8* ucode, u32 max_bytes, u32 ctrl,
                                   char* out, u32 out_size);
 
