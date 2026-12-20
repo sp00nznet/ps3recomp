@@ -13,7 +13,7 @@
 void spu_lockline_lock(void) { abort(); }
 void spu_lockline_unlock(void) { abort(); }
 int spu_coh_is_reserved(uint32_t addr) { (void)addr; abort(); }
-
+void spu_coh_notify_write(uint32_t addr) { (void)addr; abort(); }
 
 /* The fixture has no guest: none of these may be reached on its paths. */
 u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
@@ -39,6 +39,13 @@ static int failures, checks;
 
 int main(void)
 {
+    record_surface_copy(32, 32, 128, 16, 4);
+    record_surface_copy(32, 512, 128, 33, 4);
+    if (s_copy_count) return 1;
+    record_surface_copy(32, 512, 128, 16, 4);
+    record_surface_copy(96, 576, 128, 16, 4);
+    if (s_copy_count != 1 || s_copies[0].width != 32) return 1;
+    s_copy_count = 0;
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
