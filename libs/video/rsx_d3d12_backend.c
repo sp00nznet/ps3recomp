@@ -118,6 +118,7 @@ typedef struct {
         int set;
         u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
     } tex[16];
+    u32 descriptor_draw;
     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
     int tex_ds[16];     /* pre-pass: OffDS read through unit u (its colour copy is tex_rt), -1 = none */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
@@ -205,6 +206,7 @@ typedef struct {
     u32 off, w, h, fmt; /* current contents (resource reused when dims match) */
     u32 pitch;
     u32 csum;           /* sparse checksum of the source bytes last uploaded */
+    DXGI_FORMAT view_format; /* decoded format of the live upload */
     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
@@ -333,6 +335,9 @@ typedef struct {
     /* Textured pipeline (dbgfont / 2D atlas quads). The font atlas is an 8-bit
      * coverage texture uploaded as R8_UNORM and sampled in the pixel shader. */
     ID3D12PipelineState*  pipeline_state_tex;   /* triangle + texture + blend */
+    /* One bit of state per draw slot, stored as a byte. A set entry
+     * always means the default null RGBA8 2D view, never a resource. */
+    u8 draw_null[SRV_HEAP_SIZE - DRAW_SRV_BASE];
     ID3D12DescriptorHeap* srv_heap;             /* shader-visible, 1 SRV slot  */
     ID3D12Resource*       tex_resource;         /* current atlas texture       */
     ID3D12Resource*       tex_upload;           /* staging buffer for uploads  */
@@ -1236,6 +1241,8 @@ static int init_d3d12(u32 width, u32 height)
                 nv.Texture2D.MipLevels = 1;
                 D3D12_CPU_DESCRIPTOR_HANDLE hh;
                 s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &hh);
+                /* This heap is initialized with R8 views, not RGBA8. */
+                memset(s_d3d.draw_null, 0, sizeof s_d3d.draw_null);
                 for (int _i = 0; _i < SRV_HEAP_SIZE; _i++) {
                     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, NULL, &nv, hh);
                     hh.ptr += s_d3d.srv_inc;
@@ -3476,6 +3483,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1;
+    t->view_format = dxfmt;
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = TEX_CSUM(vm_base + off, nb); }
     #undef TEX_CSUM
@@ -3939,11 +3947,27 @@ static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
     return rh;
 }
 
+#include "rsx_d3d12_draw_views.h"
+
+static DrawViews s_draw_views;
+
 /* Write a texture SRV (or a null SRV when res == NULL) at an absolute SRV
  * heap slot. Used to fill per-draw t0-t3 descriptor windows. */
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
+    /* Only this path writes the draw windows. Any other view in the
+     * same slot invalidates the remembered null, even another format
+     * of null view. The RT and depth slots below DRAW_SRV_BASE are
+     * written independently and must never participate. */
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE) {
+        u8* known = &s_d3d.draw_null[heap_slot - DRAW_SRV_BASE];
+        const int empty = !res && !cube && fmt == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                          mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (empty && *known) return;
+        *known = (u8)empty;
+    }
+
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -3958,6 +3982,17 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE && s_draw_views.active) {
+        DrawViews* c = &s_draw_views;
+        if (!res) c->direct = 1;
+        int id = draw_view_write(c, s_d3d.device, res, &sv, h, s_d3d.srv_inc);
+        if (id) {
+            unsigned unit = (heap_slot - DRAW_SRV_BASE) % DRAW_SRV_STRIDE;
+            c->table[unit] = (unsigned short)id;
+            return;
+        }
+        c->direct = 1;
+    }
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
 }
 
@@ -4601,6 +4636,7 @@ static void render_frame(void)
      * polygons). These workloads are a few draws/frame, so full serialisation
      * costs little. */
     wait_for_gpu();
+    draw_views_retire(&s_draw_views);
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
@@ -4893,6 +4929,7 @@ static void render_frame(void)
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     double _pre0 = perf_on() ? perf_now() : 0.0;
+    DrawTable tables[256] = {0};
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
@@ -4977,9 +5014,22 @@ static void render_frame(void)
          * resolves to an offscreen RT (sampled directly), an uploaded guest
          * texture, or a null SRV. */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        static int cache_views = -1;
+        if (cache_views < 0) {
+            const char* opt = getenv("PS3RECOMP_D3D12_DRAW_VIEWS");
+            cache_views = opt && !strcmp(opt, "1");
+        }
+        if (cache_views) draw_views_begin(&s_draw_views, s_d3d.device);
         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
             dr->tex_rt[_u] = -1;
+            if (!dr->tex[_u].set) {
+                if (!s_d3d.draw_null[wslot - DRAW_SRV_BASE])
+                    srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                continue;
+            }
+            const u32 surface_mapping = rsx_remap_to_d3d(dr->tex[_u].ctrl1, dr->tex[_u].fmt & 0x9Fu);
             /* A depth surface read as a texture: its colour copy (made in the
              * RT pre-pass), refreshed from the depth buffer just before this
              * draw (ds_convert). */
@@ -5060,10 +5110,10 @@ static void render_frame(void)
                     if (ts >= 0) {
                         /* The upload's own format: an X16 font atlas bound
                          * as R8 over an R16 resource sampled nothing. */
-                        DXGI_FORMAT sf = vp_tex_dxgi(dr->tex[_u].fmt);
+                        DXGI_FORMAT sf = s_d3d.vp_tex[ts].view_format;
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   (_bf == 0x81) ? 0x1000
-                                                : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+                                                : surface_mapping,
                                   _cube);
                         continue;
                     }
@@ -5081,6 +5131,8 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        dr->descriptor_draw = draw_table_source(tables, &s_draw_views, _d);
+        draw_views_finish(&s_draw_views, s_d3d.device, s_d3d.srv_inc);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         u32 unnorm_dim[16][3];
@@ -5262,6 +5314,13 @@ static void render_frame(void)
                     s_d3d.draw_count, nvp, nclr, any,
                     (void*)vpso, (void*)s_d3d.vp_root_sig); } }
         if (any && vpso) {
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+            ID3D12PipelineState *bound_pipeline = NULL;
+            u32 bound_table = UINT32_MAX;
+            UINT bound_stencil = ~0u;
+            D3D12_VIEWPORT bound_viewport = {0};
+            int viewport_valid = 0;
+#endif
             s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
             s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, vpso);
             s_d3d.cmd_list->lpVtbl->IASetPrimitiveTopology(s_d3d.cmd_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -5299,6 +5358,12 @@ static void render_frame(void)
                     if (ds < 0 || ds == cur_z || s_d3d.off_ds[ds].conv_gen == s_d3d.off_ds[ds].gen)
                         continue;
                     ds_convert(ds, dr->tex_rt[_u]);
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    bound_pipeline = NULL;
+                    bound_table = UINT32_MAX;
+                    bound_stencil = ~0u;
+                    viewport_valid = 0;
+#endif
                     s_d3d.cmd_list->lpVtbl->SetGraphicsRootSignature(s_d3d.cmd_list, s_d3d.vp_root_sig);
                     { ID3D12DescriptorHeap* hp2[] = { s_d3d.srv_heap, s_d3d.samp_heap };
                       s_d3d.cmd_list->lpVtbl->SetDescriptorHeaps(s_d3d.cmd_list, s_d3d.samp_heap ? 2 : 1, hp2); }
@@ -5367,6 +5432,9 @@ static void render_frame(void)
                     vp_last_w = vp.Width; vp_last_h = vp.Height;
                     s_d3d.cmd_list->lpVtbl->OMSetRenderTargets(s_d3d.cmd_list, dr->no_color ? 0 : nrt,
                                                                dr->no_color ? NULL : rh, FALSE, &cur_dsv);
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    viewport_valid = 0;
+#endif
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &vp);
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &sc);
                     if (wantz >= 0) {
@@ -5479,9 +5547,22 @@ static void render_frame(void)
                                                 unnorm_mask, unnorm_dim, dr->zs_key) : NULL;
                 if (dpso) s_d3d12_stats.vp_guest_fp++;
                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                ID3D12PipelineState *next_pipeline = dpso ? dpso : vpso;
+                UINT next_stencil = dr->stencil_ref & 0xffu;
+                if (next_pipeline != bound_pipeline) {
+                    s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list, next_pipeline);
+                    bound_pipeline = next_pipeline;
+                }
+                if (next_stencil != bound_stencil) {
+                    s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, next_stencil);
+                    bound_stencil = next_stencil;
+                }
+#else
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,
                                                          dpso ? dpso : vpso);
                 s_d3d.cmd_list->lpVtbl->OMSetStencilRef(s_d3d.cmd_list, dr->stencil_ref & 0xFFu);
+#endif
                 if (cur_z >= 0 && (dr->zs_key & (2u | (1u << 5)))) s_d3d.off_ds[cur_z].gen++;
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -5506,7 +5587,15 @@ static void render_frame(void)
                                       (LONG)(dvp.TopLeftY + dvp.Height)};
                     dvp_x = dvp.TopLeftX; dvp_y = dvp.TopLeftY;
                     dvp_w = dvp.Width;    dvp_h = dvp.Height;
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                    if (!viewport_valid || memcmp(&dvp, &bound_viewport, sizeof dvp)) {
+                        bound_viewport = dvp;
+                        viewport_valid = 1;
+                        s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+                    }
+#else
                     s_d3d.cmd_list->lpVtbl->RSSetViewports(s_d3d.cmd_list, 1, &dvp);
+#endif
                     s_d3d.cmd_list->lpVtbl->RSSetScissorRects(s_d3d.cmd_list, 1, &dsc);
                 }
                 /* Per-draw textures: bind this draw's t0-t3 SRV window.
@@ -5519,8 +5608,17 @@ static void render_frame(void)
                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + d * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
+                gh.ptr += (u64)(DRAW_SRV_BASE + dr->descriptor_draw * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                /* The pass uses one heap. A depth conversion restores the
+                 * root signature and invalidates this binding above. */
+                if (bound_table != dr->descriptor_draw) {
+                    bound_table = dr->descriptor_draw;
+                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                }
+#else
                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+#endif
                 if (s_d3d.samp_heap) {
                     D3D12_GPU_DESCRIPTOR_HANDLE sb;
                     s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &sb);
@@ -8018,6 +8116,11 @@ void rsx_d3d12_backend_shutdown(void)
 
     wait_for_gpu();
 
+    draw_views_retire(&s_draw_views);
+    if (s_draw_views.heap) {
+        s_draw_views.heap->lpVtbl->Release(s_draw_views.heap);
+        s_draw_views.heap = NULL;
+    }
     /* Release D3D12 resources */
     if (s_d3d.vertex_buffer) {
         s_d3d.vertex_buffer->lpVtbl->Unmap(s_d3d.vertex_buffer, 0, NULL);
