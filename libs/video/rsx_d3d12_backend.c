@@ -2373,7 +2373,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * address, every draw of every frame missed and went through a full
      * decompile + D3DCompile (179 draws -> seconds per frame on its menu). */
 #ifdef PS3RECOMP_D3D12_PIPELINE_HINT
-    /* Try the most recently inserted candidate first. Always check the
+    /* Try the most recently used candidate first. Always check the
      * complete key below, even after eviction or a hash collision. */
     static unsigned hints[2048];
     unsigned bucket = ((uhash ^ (vs_hash * 33u) ^ (blend * 17u) ^ cmask ^
@@ -2396,7 +2396,12 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
             s_d3d.vp_fp[i].cube_mask == cube_mask && s_d3d.vp_fp[i].zs == zs &&
             s_d3d.vp_fp[i].unnorm_mask == unnorm_mask &&
             (!unnorm_mask || memcmp(s_d3d.vp_fp[i].unnorm_dim, unnorm_dim, sizeof(s_d3d.vp_fp[i].unnorm_dim)) == 0))
+        {
+#ifdef PS3RECOMP_D3D12_PIPELINE_HINT
+            if (i != hint) hints[bucket] = (unsigned)i;
+#endif
             return s_d3d.vp_fp[i].pso;
+        }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
