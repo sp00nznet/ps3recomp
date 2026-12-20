@@ -2354,6 +2354,8 @@ static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
     return mask;
 }
 
+#include "rsx_d3d12_fp_source.h"
+
 #include "rsx_d3d12_fp_size.h"
 #include "rsx_d3d12_prepared.h"
 #include "rsx_d3d12_pull_upload.h"
@@ -2523,7 +2525,7 @@ static ID3D12PipelineState* vp_get_fp_pso(PreparedDraw* prepared, int capture,
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : ctrl;
     int n = use_b1 ? rsx_fp_decompile_b1(program, usz, fp_ctrl, hlsl, sizeof(hlsl))
-                   : rsx_fp_decompile(program, usz, fp_ctrl, hlsl, sizeof(hlsl));
+                   : fp_text_translate(program, usz, uhash, fp_ctrl, cube_mask, hlsl, sizeof(hlsl));
     if (n <= 0) { static int _e=0; if(PS3_LOG_FIRST(_e, 16)) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return NULL; }
     if (unnorm_mask) {
         rsx_fp_apply_unnorm_scale(hlsl, sizeof(hlsl), unnorm_mask, (const u32 (*)[3])unnorm_dim, cube_mask, 0);
