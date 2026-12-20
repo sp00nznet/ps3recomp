@@ -947,6 +947,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         state->shader_dirty = 1;
         return 0;
     }
+    /* NV4097_SET_RESTART_INDEX_ENABLE and NV4097_SET_RESTART_INDEX. */
+    if (method == 0x1DAC) { state->restart_enabled = data & 1u; return 0; }
+    if (method == 0x1DB0) { state->restart_index = data; return 0; }
     if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
         state->index_array_offset = data;
         return 0;
