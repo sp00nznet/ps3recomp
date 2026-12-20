@@ -1379,6 +1379,14 @@ static void nv3089_blit(void)
                      s_nv309e.active, 10);
           }
       } }
+    rsx_backend* copy_backend = rsx_get_backend();
+    if (copy_backend && copy_backend->surface_copy &&
+        s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
+        in_pitch == dst_pitch && s_nv3089.in_uv == 0 && s_nv3089.out_pt == 0 &&
+        !s_nv309e.active && s_nv3089.src_dma == 0xFEED0000u &&
+        s_gcm2d.dst_dma == 0xFEED0000u && (s_nv3089.fmt & 255) == 3)
+        copy_backend->surface_copy(s_nv3089.in_off, s_gcm2d.dst_offset,
+                                   in_pitch, out_w, out_h);
     /* A copy out of a surface the live renderer drew exists only on the GPU;
      * mirror 1:1 blits there too (the guest-memory copy below still runs). */
     if (s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
