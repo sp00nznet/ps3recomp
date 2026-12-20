@@ -67,7 +67,21 @@ static void pull_decode(const PullMeta *m, const u8 *src, u32 vi, float out[16][
 
 static int pull_readable(const u8 *p, u64 n)
 {
-    return n && n <= UINT32_MAX && prepared_readable(p, (u32)n) == n;
+    if (!n || n > UINT32_MAX) return 0;
+#ifdef PS3RECOMP_D3D12_FLAT_GUEST
+    /* Port contract: the entire flat 32-bit arena is readable, including
+     * demand-backed pages, for the lifetime of the renderer. Never define
+     * this for a sparse or guarded guest. Keep address/IO translation and
+     * wrap checks in the planner. */
+    extern u8 *vm_base;
+    if (vm_base && (uintptr_t)p >= (uintptr_t)vm_base) {
+        u64 off = (uintptr_t)p - (uintptr_t)vm_base;
+        if (off < 0x100000000ull && n <= 0x100000000ull - off) return 1;
+    }
+    return 0;
+#else
+    return prepared_readable(p, (u32)n) == n;
+#endif
 }
 static int pull_plan_for_range(const rsx_state *st, u32 first, u32 count, PullPlan *plan, int strip)
 {
