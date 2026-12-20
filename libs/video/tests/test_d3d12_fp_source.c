@@ -17,7 +17,6 @@ static u32 rsx_fp_program_size(const u8* p, u32 n)
 static int calls;
 static int rsx_fp_decompile_d3d12_units(const u8* p, u32 n, u32 c, u32 cube, int b1, char* text, u32 cap)
 {
-    (void)cube;
     assert(!b1);
     calls++;
     if (p[0] == 255)
@@ -27,7 +26,7 @@ static int rsx_fp_decompile_d3d12_units(const u8* p, u32 n, u32 c, u32 cube, int
         memset(text, 'h', 65536);
         text[65536] = 0;
     } else
-        snprintf(text, cap, "%d_%d_%d_%d", p[0], p[n - 1], n, c);
+        snprintf(text, cap, "%d_%d_%u_%u_%u", p[0], p[n - 1], n, c, cube);
     return 7;
 }
 #include "../rsx_d3d12_fp_source.h"
@@ -66,6 +65,15 @@ int main(int argc, char** argv)
     code[0] = 0;
     assert(CALL(128, 2, 3) == 7 && calls == 12 + FP_TEXT_SLOTS);
     assert(CALL(128, 2, 3) == 7 && calls == 12 + FP_TEXT_SLOTS);
+    /* Same bytes and low bits, but unit 15 changes the generated source.
+     * Both variants must remain retrievable without decompilation. */
+    const int before = calls;
+    assert(CALL(128, 2, 0x8003u) == 7 && calls == before + 1);
+    assert(!strcmp(out, "0_3_128_2_32771"));
+    assert(CALL(128, 2, 3) == 7 && calls == before + 1);
+    assert(!strcmp(out, "0_3_128_2_3"));
+    assert(CALL(128, 2, 0x8003u) == 7 && calls == before + 1);
+    assert(!strcmp(out, "0_3_128_2_32771"));
     printf("ok calls=%d slots=%u bytes=%zu\n", calls, FP_TEXT_SLOTS, sizeof fp_text_slots);
     return 0;
 }
