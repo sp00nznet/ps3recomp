@@ -2134,6 +2134,15 @@ void cellGcm_fifo_kick_wait(unsigned ms)
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
     HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+#ifdef PS3RECOMP_GCM_FLIP_RECHECK
+    /* Preserve the caller's zero-time poll and long waits. */
+    if (ev && ms > 1 && ms <= 4) {
+        FLIP_LOCK();
+        int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING;
+        FLIP_UNLOCK();
+        if (waiting) ms = 1;
+    }
+#endif
     if (ev) WaitForSingleObject(ev, ms);
     else    Sleep(ms);
 }
