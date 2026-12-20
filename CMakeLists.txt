@@ -602,6 +602,13 @@ if(PS3RECOMP_BUILD_TESTS)
         set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
 
     endif()
+    add_executable(test_d3d12_frame_textures libs/video/tests/test_d3d12_frame_textures.c)
+    add_test(NAME d3d12_frame_textures COMMAND test_d3d12_frame_textures)
+    add_executable(test_d3d12_mip_plan
+        libs/video/tests/test_d3d12_mip_plan.c libs/video/rsx_texture_layout.c)
+    target_include_directories(test_d3d12_mip_plan PRIVATE include)
+    add_test(NAME d3d12_mip_plan COMMAND test_d3d12_mip_plan)
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")

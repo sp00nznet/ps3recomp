@@ -27,7 +27,7 @@ void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; no_guest("memory wri
 void ps3_ms(const char* key) { (void)key; }
 unsigned long long ps3_ms_now(void) { return 0; }
 
-static void check_texture_hint(void);
+static void check_frame_texture(void);
 static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
                             else fprintf(stderr, "ok   %s\n", name); } while (0)
@@ -106,33 +106,36 @@ int main(void)
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
     d3d12_print_stats();
-    check_texture_hint();
+    check_frame_texture();
     fflush(stdout);
     fprintf(stderr, "%s (%d/%d)\n", failures ? "FAILED" : "PASS", checks - failures, checks);
     return failures ? 1 : 0;
 }
 
-static void check_texture_hint(void)
+static void check_frame_texture(void)
 {
-    const u32 off = 0x10000, collision = off ^ 0x8000;
-    VPTexHint* hint = vp_tex_hint(off);
+    const u32 off = 0x10000;
+    u32 collision = off + 1;
+    while (frame_texture_bucket(collision) != frame_texture_bucket(off)) ++collision;
+    FrameTextures index = {0};
     VPTexSlot* c = &s_d3d.vp_tex[255];
     c->res = (ID3D12Resource*)c; /* sentinel, never dereferenced */
     c->key = off; c->off = off + 64;
-    c->w = 16; c->h = 8; c->fmt = 0xa1; c->pitch = 32; c->used = 1;
-    hint->slot = 255; hint->mips = 1;
-    CHECK(hint == vp_tex_hint(collision), "offsets collide");
-    CHECK(vp_tex_hint_hit(hint, collision, 16, 8, 0xa1, 0, 1, 32) < 0, "collision misses");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) == 255, "raw bound key hits");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 16) < 0, "pitch differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 2, 32) < 0, "levels differ");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 1, 1, 32) < 0, "cube differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa2, 0, 1, 32) < 0, "format differs");
-    CHECK(vp_tex_hint_hit(hint, off, 8, 8, 0xa1, 0, 1, 32) < 0, "width differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 4, 0xa1, 0, 1, 32) < 0, "height differs");
+    c->w = 16; c->h = 8; c->fmt = 0xa1; c->pitch = 32; c->used = 0;
+    c->requested_mips = 1;
+    frame_texture_pin(&index, s_d3d.vp_tex, 255);
+    CHECK(off != collision && frame_texture_bucket(collision) == frame_texture_bucket(off), "offsets collide");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, collision, 16, 8, 0xa1, 0, 1, 32) < 0, "collision misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) == 255, "raw bound key hits");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 16) < 0, "pitch differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 2, 32) < 0, "levels differ");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 1, 1, 32) < 0, "cube differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa2, 0, 1, 32) < 0, "format differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 8, 8, 0xa1, 0, 1, 32) < 0, "width differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 4, 0xa1, 0, 1, 32) < 0, "height differs");
     c->used = 0;
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) < 0, "new frame misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) < 0, "new frame misses");
     c->used = 1; c->res = NULL;
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) < 0, "released slot misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) < 0, "released slot misses");
     memset(c, 0, sizeof *c);
 }
