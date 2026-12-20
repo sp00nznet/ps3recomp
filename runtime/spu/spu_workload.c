@@ -294,6 +294,31 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
 #define FP_LOCK()   pthread_mutex_lock(&s_fp_lock)
 #define FP_UNLOCK() pthread_mutex_unlock(&s_fp_lock)
 #endif
+#ifdef PS3RECOMP_SPU_EXACT_CACHE
+    /* Avoid hashing a stable workload twice. Compare all bytes, including
+     * embedded constants. Never retain the caller's image pointer as data. */
+    enum { MAX_IMAGE = 128 * 1024 };
+    static unsigned char snapshots[SLOTS][MAX_IMAGE];
+    if (n && n <= MAX_IMAGE) {
+        FP_LOCK();
+        for (unsigned i = 0; i < SLOTS; ++i) {
+            if (s_fp[i].image == image && s_fp[i].n == n &&
+                memcmp(snapshots[i], image, n) == 0) {
+                uint64_t hit = s_fp[i].fp;
+                FP_UNLOCK();
+                return hit;
+            }
+        }
+        unsigned i = s_next++ % SLOTS;
+        memcpy(snapshots[i], image, n);
+        uint64_t value = spu_workload_fingerprint(snapshots[i], n);
+        s_fp[i].image = image;
+        s_fp[i].n = n;
+        s_fp[i].fp = value;
+        FP_UNLOCK();
+        return value;
+    }
+#endif
     const uint64_t content = spu_workload_content_hash(image, n);
     FP_LOCK();
     for (unsigned i = 0; i < SLOTS; ++i)
