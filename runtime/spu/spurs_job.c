@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 
@@ -180,8 +181,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         return -1;
     }
 
-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return -1;
+    /* Stage directly into the context's zero-initialized local store. */
+    spu_context ctx;
+#ifdef PS3RECOMP_SPURS_SKIP_IMAGE_CLEAR
+    /* size_bin was validated above. The immediately following copy defines
+     * exactly this prefix. All non-image bytes retain context_init semantics. */
+    memset(&ctx, 0, offsetof(spu_context, ls_store));
+    size_t end_image = offsetof(spu_context, ls_store) + size_bin;
+    memset((unsigned char *)&ctx + end_image, 0, sizeof(ctx) - end_image);
+    ctx.ls = ctx.ls_store;
+    ctx.status = SPU_STATUS_STOPPED;
+#else
+    spu_context_init(&ctx, 0);
+#endif
+    uint8_t* ls = ctx.ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
@@ -364,10 +377,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
     ctx.image_id = image_id;
-    memcpy(ctx.ls, ls, SPU_LS_SIZE);
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -460,6 +470,5 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
-    free(ls);
     return 0;
 }
