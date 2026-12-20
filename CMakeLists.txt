@@ -592,6 +592,18 @@ if(PS3RECOMP_BUILD_TESTS)
     target_compile_definitions(test_ppu_store_filter PRIVATE PS3RECOMP_PPU_STORE_OBSERVER)
     add_test(NAME ppu_store_filter COMMAND test_ppu_store_filter)
 
+    foreach(dma_test IN ITEMS dma_ranges spurs_mixed_dma)
+        add_executable(test_${dma_test} runtime/spu/tests/test_${dma_test}.c)
+        target_compile_options(test_${dma_test} PRIVATE -UNDEBUG)
+        add_test(NAME ${dma_test} COMMAND test_${dma_test})
+    endforeach()
+    if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        add_executable(test_spurs_ordered runtime/spu/tests/test_spurs_ordered.c)
+        target_compile_options(test_spurs_ordered PRIVATE -UNDEBUG)
+        add_test(NAME spurs_ordered COMMAND test_spurs_ordered)
+        set_tests_properties(spurs_ordered PROPERTIES TIMEOUT 60)
+    endif()
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
