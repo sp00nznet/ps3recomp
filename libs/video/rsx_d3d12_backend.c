@@ -1769,6 +1769,8 @@ static void compile_vp(void)
     if (!st || st->vp_ucode_bytes < 16 || !s_d3d.vp_root_sig) return;
 
     static char hlsl[64 * 1024];
+    extern void rsx_vp_set_branch_bits(u32);
+    rsx_vp_set_branch_bits(st->transform_branch_bits);
     int ni = rsx_vp_decompile(st->vp_ucode, st->vp_ucode_bytes, hlsl, sizeof hlsl);
     /* Does this VP read vp_c[0..3]? Gates the garbage-projection fallback:
      * programs keeping their MVP elsewhere (gcm/cube: c[256..259]) must not
@@ -1947,10 +1949,16 @@ static int vp_get_vs(const rsx_state* st)
       const u32 instrs = rsx_vp_program_size_instrs(vuc, vlen);
       if (instrs) vlen = instrs * 16u; }
     u32 hash = vp_hash_ucode(vuc, vlen);
+    /* BRB and CLB are specialized at decompilation time. */
+    extern int rsx_vp_uses_branch_bits(const u8*, u32);
+    extern void rsx_vp_set_branch_bits(u32);
+    const u32 bits = rsx_vp_uses_branch_bits(vuc, vlen) ? st->transform_branch_bits : 0;
+    if (bits) hash = (hash ^ bits) * 16777619u;
     for (int i = 0; i < s_d3d.vp_vs_n; i++)
         if (s_d3d.vp_vs[i].hash == hash) return i;
 
     static char hlsl[262144];
+    rsx_vp_set_branch_bits(bits);
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
     if (ni <= 0) return -1;
     if (getenv("VP_DUMP")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
