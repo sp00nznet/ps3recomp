@@ -3057,10 +3057,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * same reason the live engine does, and masks them itself. */
                 if (wdiag) { static int eng = -1;
                   if (eng < 0) eng = rsx_draw_engine_enabled();
-                  /* 2D method offsets alias 3D state including alpha test. */
+#ifdef PS3RECOMP_GCM_FIXED_SUBCHANNELS
+                  /* Only opt in for a known FIFO layout. 2D offsets alias
+                   * NV4097 state, but other titles bind 3D to different slots.
+                   * Keep the full driver method range in either layout. */
                   u32 method = (subch << 13) | m;
                   if (eng && (!subch || (subch == 1 && !s1_2d) || method >= 0xe000u))
                       rsx_draw_engine_method(method, vm_read32(dea)); }
+#else
+                  if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
+#endif
 
                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                  * for any run, live engine or not, so the method stream and the
