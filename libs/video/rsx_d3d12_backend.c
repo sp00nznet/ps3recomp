@@ -118,6 +118,7 @@ typedef struct {
         int set;
         u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
     } tex[16];
+    u32 descriptor_draw;
     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
     int tex_ds[16];     /* pre-pass: OffDS read through unit u (its colour copy is tex_rt), -1 = none */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
@@ -205,6 +206,7 @@ typedef struct {
     u32 off, w, h, fmt; /* current contents (resource reused when dims match) */
     u32 pitch;
     u32 csum;           /* sparse checksum of the source bytes last uploaded */
+    DXGI_FORMAT view_format; /* decoded format of the live upload */
     int cube;           /* resource is a 6-face cube, sampled as TextureCube */
     u32 key;            /* the ORIGINAL bound offset -- the cache lookup key.
                          * off is the RESOLVED source after TEX_OFF_BIAS/TEX_REMAP
@@ -3481,6 +3483,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1;
+    t->view_format = dxfmt;
     { u32 nb = dxt ? (blkrow * blkrows) : (w * h * bpp);
       t->csum = TEX_CSUM(vm_base + off, nb); }
     #undef TEX_CSUM
@@ -3979,9 +3982,17 @@ static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &h);
     h.ptr += (u64)heap_slot * s_d3d.srv_inc;
-    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE &&
-        draw_view_write(&s_draw_views, s_d3d.device, res, &sv, h, s_d3d.srv_inc))
-        return;
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE && s_draw_views.active) {
+        DrawViews* c = &s_draw_views;
+        if (!res) c->direct = 1;
+        int id = draw_view_write(c, s_d3d.device, res, &sv, h, s_d3d.srv_inc);
+        if (id) {
+            unsigned unit = (heap_slot - DRAW_SRV_BASE) % DRAW_SRV_STRIDE;
+            c->table[unit] = (unsigned short)id;
+            return;
+        }
+        c->direct = 1;
+    }
     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, res, &sv, h);
 }
 
@@ -4918,6 +4929,7 @@ static void render_frame(void)
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     double _pre0 = perf_on() ? perf_now() : 0.0;
+    DrawTable tables[256] = {0};
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &s_d3d.draws[_d];
@@ -5011,6 +5023,13 @@ static void render_frame(void)
         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
             dr->tex_rt[_u] = -1;
+            if (!dr->tex[_u].set) {
+                if (!s_d3d.draw_null[wslot - DRAW_SRV_BASE])
+                    srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
+                              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+                continue;
+            }
+            const u32 surface_mapping = rsx_remap_to_d3d(dr->tex[_u].ctrl1, dr->tex[_u].fmt & 0x9Fu);
             /* A depth surface read as a texture: its colour copy (made in the
              * RT pre-pass), refreshed from the depth buffer just before this
              * draw (ds_convert). */
@@ -5091,10 +5110,10 @@ static void render_frame(void)
                     if (ts >= 0) {
                         /* The upload's own format: an X16 font atlas bound
                          * as R8 over an R16 resource sampled nothing. */
-                        DXGI_FORMAT sf = vp_tex_dxgi(dr->tex[_u].fmt);
+                        DXGI_FORMAT sf = s_d3d.vp_tex[ts].view_format;
                         srv_write_ex(wslot, s_d3d.vp_tex[ts].res, sf,
                                   (_bf == 0x81) ? 0x1000
-                                                : rsx_remap_to_d3d(dr->tex[_u].ctrl1, _bf),
+                                                : surface_mapping,
                                   _cube);
                         continue;
                     }
@@ -5112,6 +5131,7 @@ static void render_frame(void)
             srv_write(wslot, NULL, DXGI_FORMAT_R8G8B8A8_UNORM,
                       D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         }
+        dr->descriptor_draw = draw_table_source(tables, &s_draw_views, _d);
         draw_views_finish(&s_draw_views, s_d3d.device, s_d3d.srv_inc);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
@@ -5296,6 +5316,7 @@ static void render_frame(void)
         if (any && vpso) {
 #ifdef PS3RECOMP_D3D12_DRAW_STATE
             ID3D12PipelineState *bound_pipeline = NULL;
+            u32 bound_table = UINT32_MAX;
             UINT bound_stencil = ~0u;
             D3D12_VIEWPORT bound_viewport = {0};
             int viewport_valid = 0;
@@ -5339,6 +5360,7 @@ static void render_frame(void)
                     ds_convert(ds, dr->tex_rt[_u]);
 #ifdef PS3RECOMP_D3D12_DRAW_STATE
                     bound_pipeline = NULL;
+                    bound_table = UINT32_MAX;
                     bound_stencil = ~0u;
                     viewport_valid = 0;
 #endif
@@ -5586,8 +5608,17 @@ static void render_frame(void)
                         off_rt_transition(rt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 }
                 D3D12_GPU_DESCRIPTOR_HANDLE gh = gh_base;
-                gh.ptr += (u64)(DRAW_SRV_BASE + d * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
+                gh.ptr += (u64)(DRAW_SRV_BASE + dr->descriptor_draw * DRAW_SRV_STRIDE) * s_d3d.srv_inc;
+#ifdef PS3RECOMP_D3D12_DRAW_STATE
+                /* The pass uses one heap. A depth conversion restores the
+                 * root signature and invalidates this binding above. */
+                if (bound_table != dr->descriptor_draw) {
+                    bound_table = dr->descriptor_draw;
+                    s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+                }
+#else
                 s_d3d.cmd_list->lpVtbl->SetGraphicsRootDescriptorTable(s_d3d.cmd_list, 1, gh);
+#endif
                 if (s_d3d.samp_heap) {
                     D3D12_GPU_DESCRIPTOR_HANDLE sb;
                     s_d3d.samp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(s_d3d.samp_heap, &sb);

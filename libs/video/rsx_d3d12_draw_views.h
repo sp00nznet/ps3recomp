@@ -1,5 +1,5 @@
-/* Optional frame-local SRV staging. Only CPU descriptors are shared.
- * Each draw still owns its shader-visible window until the fence passes. */
+/* Frame-local SRV staging. A fully resolved table can refer to an
+ * earlier shader-visible window until the frame fence passes. */
 #ifndef RSX_D3D12_DRAW_VIEWS_H
 #define RSX_D3D12_DRAW_VIEWS_H
 
@@ -16,6 +16,13 @@ typedef struct {
     DrawView views[DRAW_VIEW_LIMIT];
     unsigned buckets[DRAW_VIEW_BUCKETS], count;
     D3D12_CPU_DESCRIPTOR_HANDLE dst[DRAW_SRV_STRIDE], src[DRAW_SRV_STRIDE];
+#ifdef PS3RECOMP_D3D12_VIEW_HINTS
+    unsigned previous[DRAW_SRV_STRIDE];
+#endif
+    /* A zero is an already resident canonical null, never a missing
+     * descriptor. Positive values are immutable CPU slot IDs plus one. */
+    unsigned short table[DRAW_SRV_STRIDE];
+    int direct;
     unsigned pending;
     int active, unavailable;
 } DrawViews;
@@ -34,6 +41,8 @@ static void draw_views_begin(DrawViews* c, ID3D12Device* dev)
         }
         c->heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(c->heap, &c->first);
     }
+    memset(c->table, 0, sizeof c->table);
+    c->direct = 0;
     c->active = 1;
 }
 
@@ -61,17 +70,37 @@ static void draw_views_finish(DrawViews* c, ID3D12Device* dev, UINT inc)
     c->pending = 0;
 }
 
-/* Return zero to let the caller write a descriptor directly, including
+/* Return the one-based pinned CPU view ID, or zero for a direct write, including
  * when all entries are occupied. Never wrap a live source slot. */
 static int draw_view_write(DrawViews* c, ID3D12Device* dev, ID3D12Resource* res,
                            const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                            D3D12_CPU_DESCRIPTOR_HANDLE dst, UINT inc)
 {
     if (!c->active || c->pending == DRAW_SRV_STRIDE) return 0;
+#ifdef PS3RECOMP_D3D12_VIEW_HINTS
+    /* A hint indexes a retained CPU view, never a shader-visible slot.
+     * Still compare the whole descriptor and issue the normal copy. */
+    unsigned hint = c->previous[c->pending];
+    if (hint && hint <= c->count) {
+        const DrawView* prior = &c->views[hint - 1];
+        if (prior->resource == res && !memcmp(&prior->desc, desc, sizeof *desc)) {
+            D3D12_CPU_DESCRIPTOR_HANDLE handle = c->first;
+            handle.ptr += (SIZE_T)(hint - 1) * inc;
+            c->dst[c->pending] = dst;
+            c->src[c->pending++] = handle;
+            return (int)hint;
+        }
+    }
+#endif
     const uint64_t ptr = (uintptr_t)res;
     unsigned h = (unsigned)((ptr >> 4) ^ (ptr >> 32));
-    const unsigned char* bytes = (const unsigned char*)desc;
-    for (unsigned i = 0; i < sizeof *desc; ++i) h = (h ^ bytes[i]) * 16777619u;
+    /* Only a bucket hint. The common fields distinguish remapped views
+     * without walking the descriptor union byte by byte. Keep the complete
+     * descriptor comparison below for all dimensions and mip ranges. */
+    h ^= (unsigned)desc->Format * 33u + (unsigned)desc->ViewDimension;
+    h ^= desc->Shader4ComponentMapping * 65537u;
+    h = (h ^ (h >> 16)) * 2654435761u;
+    h ^= h >> 16;
     unsigned b = h & (DRAW_VIEW_BUCKETS - 1);
     while (c->buckets[b]) {
         const DrawView* v = &c->views[c->buckets[b] - 1];
@@ -91,9 +120,36 @@ static int draw_view_write(DrawViews* c, ID3D12Device* dev, ID3D12Resource* res,
     } else {
         src.ptr += (SIZE_T)(c->buckets[b] - 1) * inc;
     }
+#ifdef PS3RECOMP_D3D12_VIEW_HINTS
+    c->previous[c->pending] = c->buckets[b];
+#endif
     c->dst[c->pending] = dst;
     c->src[c->pending++] = src;
-    return 1;
+    return (int)c->buckets[b];
+}
+
+typedef struct {
+    unsigned short table[DRAW_SRV_STRIDE];
+    unsigned source;
+} DrawTable;
+
+/* Start a zeroed directory each frame. A miss falls through to the
+ * ordinary copy. Never publish a destination with direct writes or a
+ * pending null: skipping the latter would invalidate the null bitmap. */
+static unsigned draw_table_source(DrawTable* directory, DrawViews* c, unsigned draw)
+{
+    if (!c->active || c->direct || !c->pending) return draw;
+    unsigned hash = 0;
+    for (unsigned i = 0; i < DRAW_SRV_STRIDE; ++i)
+        hash = hash * 33u + c->table[i];
+    DrawTable* entry = &directory[(hash * 2654435761u) >> 24];
+    if (entry->source && !memcmp(entry->table, c->table, sizeof c->table)) {
+        c->pending = 0;
+        return entry->source - 1;
+    }
+    memcpy(entry->table, c->table, sizeof c->table);
+    entry->source = draw + 1;
+    return draw;
 }
 
 /* Called after the existing wait for the previous frame. Strong references
