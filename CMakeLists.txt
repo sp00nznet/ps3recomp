@@ -183,6 +183,12 @@ target_include_directories(ps3recomp_runtime PRIVATE
 
 # Platform-specific link libraries
 if(WIN32)
+    option(PS3RECOMP_D3D12_FLAT_GUEST
+        "Vertex reads: port guarantees a fully readable 4 GiB arena with no guard pages" OFF)
+    if(PS3RECOMP_D3D12_FLAT_GUEST)
+        set_property(SOURCE libs/video/rsx_d3d12_backend.c APPEND PROPERTY
+                     COMPILE_DEFINITIONS PS3RECOMP_D3D12_FLAT_GUEST=1)
+    endif()
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
         ole32       # COM for WASAPI audio
