@@ -60,8 +60,9 @@
  * -----------------------------------------------------------------------*/
 
 #define FRAME_COUNT         2   /* double buffering */
-#define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
-                                 * ~7.5k verts/frame; leave generous headroom) */
+/* Keep the vertex budget independent from the draw-record count. */
+static u32 s_vertex_budget = 393216u;
+#define MAX_VERTICES (s_vertex_budget)
 #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
 #define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
                                  * measured worst case (~1841, FRAME_BUDGET);
@@ -1263,6 +1264,15 @@ static int init_d3d12(u32 width, u32 height)
 
         D3D12_RESOURCE_DESC buf_desc = {0};
         buf_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        /* Also bounds both parity uploads (2 * 256 bytes per vertex). */
+        const char *limit = getenv("RSX_VERTEX_CAPACITY");
+        s_vertex_budget = 393216u;
+        if (limit && *limit >= '0' && *limit <= '9') {
+            char *end = NULL;
+            unsigned long n = strtoul(limit, &end, 10);
+            if (!*end && n >= 393216u && n <= 2097152u)
+                s_vertex_budget = (u32)n;
+        }
         buf_desc.Width = MAX_VERTICES * VERTEX_STRIDE;
         buf_desc.Height = 1;
         buf_desc.DepthOrArraySize = 1;
