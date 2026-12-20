@@ -86,6 +86,7 @@ typedef struct {
     int textured;       /* 1 = sample the bound font/atlas texture (dbgfont) */
     int is_vp;          /* 1 = real VP path: vb_byte_offset indexes vp_vb (float4) */
     /* VP path per-draw shader/texture state, captured at draw_arrays time. */
+    u32 unnormalized_units; /* captured during descriptor resolution */
     u32 fp_addr;        /* SET_SHADER_PROGRAM value (guest FP ucode location)   */
     u32 fp_ctrl;        /* SET_SHADER_CONTROL export bits at draw time (FP_CTRL_BITS) */
     u32 alpha_ctl;      /* alpha test: enable<<16 | (func&0xFF)<<8 | ref */
@@ -2129,10 +2130,32 @@ static int vp_sampler(const D3D12DrawRecord* dr, int u)
     if (!dr->tex[u].set) return u == 0 ? 0 : 1;
     /* Include both 4.8 LOD bounds (bits 7..30) in the key passed to
      * rsx_sampler_desc. Enable and the low four bits do not affect it. */
-    const u32 k[4] = { dr->tex[u].addr & 0x000F0F0Fu, dr->tex[u].filter & 0x07071FFFu,
+    /* Optional material override: RSX_WRAP_U_FP=<hex FP>,<hex texture offset>. */
+    static int wrap_initialized;
+    static u32 wrap_fp, wrap_tex;
+    if (!wrap_initialized) {
+        const char* value = getenv("RSX_WRAP_U_FP");
+        char extra;
+        if (value && sscanf(value, "%8x,%8x%c", &wrap_fp, &wrap_tex, &extra) != 2)
+            wrap_fp = 0;
+        wrap_initialized = 1;
+    }
+    u32 addr = dr->tex[u].addr;
+    if (wrap_fp && dr->fp_addr == wrap_fp && u == 0 && dr->tex[0].raw == wrap_tex)
+        addr = (addr & ~15u) | 1u;
+    const u32 k[4] = { addr & 0x000F0F0Fu, dr->tex[u].filter & 0x07071FFFu,
                        dr->tex[u].ctrl0 & 0x7FFFFFF0u, dr->tex[u].border };
+    /* Sampler slots are immutable for the lifetime of the heap. Still
+     * check the entire key and current extent after a heap rebuild. */
+    static u32 recent[16];
+    const u32 hint = recent[u];
+    if (hint >= 2 && hint < s_d3d.samp_n && !memcmp(s_d3d.samp_key[hint], k, sizeof k))
+        return (int)hint;
     for (u32 i = 2; i < s_d3d.samp_n; i++)
-        if (!memcmp(s_d3d.samp_key[i], k, sizeof k)) return (int)i;
+        if (!memcmp(s_d3d.samp_key[i], k, sizeof k)) {
+            recent[u] = i;
+            return (int)i;
+        }
     if (s_d3d.samp_n >= 2048) return u == 0 ? 0 : 1;
     const u32 i = s_d3d.samp_n++;
     memcpy(s_d3d.samp_key[i], k, sizeof k);
@@ -2262,20 +2285,17 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
     return m;
 }
 
-/* Which of a draw's texture units use unnormalized coordinates, with dimensions. */
-static u32 dr_unnorm_units(const D3D12DrawRecord* dr, u32 dim[16][3])
+/* Only unnormalized units need a dimension key. Reuse the immutable
+ * draw's mask between prepass and submission, including on a PSO miss. */
+static void dr_unnorm_dimensions(const D3D12DrawRecord* dr, u32 dim[16][3])
 {
-    u32 mask = 0;
-    for (int u = 0; u < (int)(sizeof(dr->tex) / sizeof(dr->tex[0])); u++) {
-        dim[u][0] = dim[u][1] = dim[u][2] = 0;
-        if (!dr->tex[u].set || !(dr->tex[u].fmt & 0x40) || !dr->tex[u].w || !dr->tex[u].h)
-            continue;
-        mask |= 1u << u;
-        dim[u][0] = dr->tex[u].w;
-        dim[u][1] = dr->tex[u].h;
-        dim[u][2] = 1;
+    if (!dr->unnormalized_units) return;
+    for (unsigned u = 0; u < 16; ++u) {
+        int active = (dr->unnormalized_units >> u) & 1u;
+        dim[u][0] = active ? dr->tex[u].w : 0;
+        dim[u][1] = active ? dr->tex[u].h : 0;
+        dim[u][2] = active;
     }
-    return mask;
 }
 
 static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
@@ -4936,9 +4956,12 @@ static void render_frame(void)
          * resolves to an offscreen RT (sampled directly), an uploaded guest
          * texture, or a null SRV. */
         double _sv0 = perf_on() ? perf_now() : 0.0;
+        dr->unnormalized_units = 0;
         for (int _u = 0; _u < DRAW_SRV_STRIDE; _u++) {
             u32 wslot = DRAW_SRV_BASE + _d * DRAW_SRV_STRIDE + (u32)_u;
             dr->tex_rt[_u] = -1;
+            if (dr->tex[_u].set && (dr->tex[_u].fmt & 0x40) && dr->tex[_u].w && dr->tex[_u].h)
+                dr->unnormalized_units |= 1u << _u;
             /* A depth surface read as a texture: its colour copy (made in the
              * RT pre-pass), refreshed from the depth buffer just before this
              * draw (ds_convert). */
@@ -5043,13 +5066,13 @@ static void render_frame(void)
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         u32 unnorm_dim[16][3];
-        u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
+        dr_unnorm_dimensions(dr, unnorm_dim);
         if (dr->fp_addr) vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
                                        dr_num_rts(dr),
                                        dr->rt_off ? rsx_surface_dxgi(dr->rt_fmt)
                                                   : DXGI_FORMAT_R8G8B8A8_UNORM,
                                        dr->fp_ctrl, dr->cmask, dr->cull, dr_cube_mask(dr),
-                                       unnorm_mask, unnorm_dim, dr->zs_key);
+                                       dr->unnormalized_units, unnorm_dim, dr->zs_key);
         if (perf_on()) s_perf_pso += perf_now() - _ps0;
     }
 
@@ -5427,7 +5450,7 @@ static void render_frame(void)
                 /* Per-draw pipeline: prefer the guest's own compiled FP; fall
                  * back to the hardcoded atlas/colour PS pair. */
                 u32 unnorm_dim[16][3];
-                u32 unnorm_mask = dr_unnorm_units(dr, unnorm_dim);
+                dr_unnorm_dimensions(dr, unnorm_dim);
                 ID3D12PipelineState* dpso =
                     dr->fp_addr ? vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
                                                 dr_num_rts(dr),
@@ -5435,7 +5458,7 @@ static void render_frame(void)
                                                            : DXGI_FORMAT_R8G8B8A8_UNORM,
                                                 dr->fp_ctrl, dr->cmask, dr->cull,
                                                 dr_cube_mask(dr),
-                                                unnorm_mask, unnorm_dim, dr->zs_key) : NULL;
+                                                dr->unnormalized_units, unnorm_dim, dr->zs_key) : NULL;
                 if (dpso) s_d3d12_stats.vp_guest_fp++;
                 else s_d3d12_stats.vp_fallback_ps++;   /* no guest FP, or its PSO failed */
                 s_d3d.cmd_list->lpVtbl->SetPipelineState(s_d3d.cmd_list,

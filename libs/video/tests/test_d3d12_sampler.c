@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <windows.h>
 #include <d3d12.h>
 #include <stdint.h>
@@ -10,7 +12,8 @@ typedef uint8_t u8;
 /* Feed the production lookup, including its key masks, with a small stand-in
  * for the descriptor heap. Direct descriptor conversion misses key collisions. */
 typedef struct {
-    struct { u32 addr, filter, ctrl0, border; int set; } tex[16];
+    u32 fp_addr;
+    struct { u32 addr, filter, ctrl0, border; int set; u32 raw; } tex[16];
 } D3D12DrawRecord;
 static struct { u32 samp_n, samp_key[2048][4]; } s_d3d;
 static D3D12_SAMPLER_DESC heap[2048];
@@ -20,6 +23,7 @@ static void vp_sampler_write(u32 i, const D3D12_SAMPLER_DESC* d) { heap[i] = *d;
 static int check_lookup(void)
 {
     D3D12DrawRecord draw = {0};
+    assert(!_putenv_s("RSX_WRAP_U_FP", "abcd,1234"));
     vp_sampler_defaults();
     assert(vp_sampler(&draw, 0) == 0 && vp_sampler(&draw, 2) == 1);
     assert(heap[0].MaxLOD == D3D12_FLOAT32_MAX && heap[1].MaxLOD == D3D12_FLOAT32_MAX);
@@ -37,6 +41,21 @@ static int check_lookup(void)
     assert(vp_sampler(&draw, 0) == partial);
     draw.tex[0].ctrl0 = 0x80000000u;
     assert(vp_sampler(&draw, 0) == mask && s_d3d.samp_n == 5);
+    draw.fp_addr = 0xabcdu;
+    draw.tex[0].raw = 0x1234u;
+    draw.tex[0].addr = 3;
+    int repeat = vp_sampler(&draw, 0);
+    assert(heap[repeat].AddressU == D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+    draw.tex[1] = draw.tex[0];
+    int clamp = vp_sampler(&draw, 1);
+    assert(heap[clamp].AddressU == D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+    draw.tex[0].raw++;
+    assert(vp_sampler(&draw, 0) == clamp);
+    draw.tex[0].raw--;
+    draw.fp_addr++;
+    assert(vp_sampler(&draw, 0) == clamp);
+    draw.fp_addr--;
+    assert(vp_sampler(&draw, 0) == repeat);
     s_d3d.samp_n = 2048;
     draw.tex[0].ctrl0 |= 1u << 7;
     assert(vp_sampler(&draw, 0) == 0);
