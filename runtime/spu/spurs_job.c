@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 
@@ -182,7 +183,17 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
 
     /* Stage directly into the context's zero-initialized local store. */
     spu_context ctx;
+#ifdef PS3RECOMP_SPURS_SKIP_IMAGE_CLEAR
+    /* size_bin was validated above. The immediately following copy defines
+     * exactly this prefix. All non-image bytes retain context_init semantics. */
+    memset(&ctx, 0, offsetof(spu_context, ls_store));
+    size_t end_image = offsetof(spu_context, ls_store) + size_bin;
+    memset((unsigned char *)&ctx + end_image, 0, sizeof(ctx) - end_image);
+    ctx.ls = ctx.ls_store;
+    ctx.status = SPU_STATUS_STOPPED;
+#else
     spu_context_init(&ctx, 0);
+#endif
     uint8_t* ls = ctx.ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */

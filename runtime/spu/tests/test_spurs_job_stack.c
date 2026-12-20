@@ -146,6 +146,9 @@ static void check_staging(spu_context* ctx)
     uint32_t desc = ctx->gpr[4]._u32[0];
     uint32_t io = ls_get32(ctx, ctx->gpr[3]._u32[0]);
     CHECK(io != 0 && ls_get32(ctx, io) == 0x76540000u + staged);
+    CHECK(ctx->ls == ctx->ls_store);
+    CHECK(!memcmp(ctx->ls, g_guest_mem + BIN_EA, BIN_SIZE - 16 * staged));
+    if (staged) CHECK(ls_get32(ctx, BIN_SIZE - 16) == 0);
     CHECK(ls_get32(ctx, 0x80) == 0x12340000u + staged);
     CHECK(ls_get32(ctx, desc + 0x70) == 0x87650000u + staged);
     CHECK(ls_get32(ctx, 0x30000) == 0);
@@ -163,6 +166,9 @@ static void run_staging(void)
         put32(JOB_EA + 0x24, 0);
         put32(JOB_EA + 0x30, 16);
         put32(CACHE_EA, 0x76540000u + i);
+        /* The shorter second binary must not inherit the previous tail. */
+        put16(JOB_EA + 0x08, (BIN_SIZE >> 4) - i);
+        put32(BIN_EA + BIN_SIZE - 16, 0xfeed1234u);
         put32(BIN_EA + 0x80, 0x12340000u + i);
         put32(JOB_EA + 0x70, 0x87650000u + i);
         CHECK(spu_run_spurs_job(check_staging, 7, JOB_EA, 256) == 0);
