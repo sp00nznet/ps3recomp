@@ -48,6 +48,7 @@
 #include <dxgi1_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
+#include "rsx_d3d12_shader_cache.h"
 #include "rsx_d3d12_device.h"
 
 /* Link libraries */
@@ -2006,7 +2007,7 @@ static int vp_get_vs(const rsx_state* st)
         }
     }
     ID3DBlob* vb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
+    HRESULT hr = rsx_d3d12_compile_cached(hlsl, strlen(hlsl), "guest_vp2", NULL, NULL,
                             "main", "vs_5_0", 0, 0, &vb, &e);
     if (e) e->lpVtbl->Release(e);
     if (FAILED(hr) || !vb) {
@@ -2648,7 +2649,7 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    HRESULT hr = D3DCompile(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
+    HRESULT hr = rsx_d3d12_compile_cached(hlsl, strlen(hlsl), "guest_fp", NULL, NULL,
                             "main", "ps_5_0", 0, 0, &pb, &e);
     if (FAILED(hr) || !pb) {
         static int _e2=0; if (PS3_LOG_FIRST(_e2, 16))
@@ -8005,6 +8006,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 
     rsx_set_backend(&s_d3d12_backend);
 
+    rsx_dxbc_preload_initial();
     s_d3d.initialized = 1;
     s_d3d.last_fps_time = GetTickCount64();
 
@@ -8041,6 +8043,9 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.swap_chain) s_d3d.swap_chain->lpVtbl->Release(s_d3d.swap_chain);
     if (s_d3d.cmd_queue) s_d3d.cmd_queue->lpVtbl->Release(s_d3d.cmd_queue);
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
+
+    rsx_dxbc_preload_clear();
+    rsx_dxbc_clear();
 
     if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);
 
