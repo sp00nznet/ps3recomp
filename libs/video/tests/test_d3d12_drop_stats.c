@@ -114,6 +114,19 @@ static void test_pull(void)
     CHECK(!pull_strip_indices(&state, 0, 1, 1), "hold fan anchor");
     CHECK(pull_strip_indices(&state, 1, 3, 1) == 6 && !memcmp(ib, fan, sizeof fan),
           "carry fan anchor across packets");
+    state.restart_enabled = 1;
+    state.restart_index = 65535;
+    guest[6] = guest[7] = 255;
+    for (int shape = 0; shape < 2; shape++) {
+        state.begin_epoch++;
+        s_d3d.vp_vb_offset = s_d3d.vp_ib_offset = 0;
+        CHECK(pull_strip_indices(&state, 0, 7, shape) == 6 && s_ix_packed, "restart in packed draw");
+        const u32 expected[] = {0, 1, 2, 3, 4, 5};
+        CHECK(!memcmp(ib, expected, sizeof expected), "no cross-restart triangle");
+    }
+    state.restart_enabled = 0;
+    guest[6] = 0;
+    guest[7] = 2;
     PullPlan plan;
     state.vertex_attribs[1].frequency = 2;
     CHECK(!pull_make_plan(&state,0,3,&plan),"instancing fallback");

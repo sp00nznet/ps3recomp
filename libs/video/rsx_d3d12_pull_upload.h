@@ -69,7 +69,7 @@ static int pull_readable(const u8 *p, u64 n)
 {
     return n && n <= UINT32_MAX && prepared_readable(p, (u32)n) == n;
 }
-static int pull_make_plan(const rsx_state *st, u32 first, u32 count, PullPlan *plan)
+static int pull_plan_for_range(const rsx_state *st, u32 first, u32 count, PullPlan *plan, int strip)
 {
     extern u8 *vm_base;
     extern u32 cellGcmResolveLocated(int, u32);
@@ -98,6 +98,8 @@ static int pull_make_plan(const rsx_state *st, u32 first, u32 count, PullPlan *p
         u32 v = ((u32)x[0] << 8) | x[1];
         if (!short_index)
             v = (v << 16) | ((u32)x[2] << 8) | x[3];
+        if (strip && st->restart_enabled && v == st->restart_index)
+            continue;
         if (v >= 1u << 20)
             return 0;
         if (v < lo)
@@ -179,6 +181,10 @@ static int pull_make_plan(const rsx_state *st, u32 first, u32 count, PullPlan *p
         g->origin = (uintptr_t)(vm_base + p) - (u64)lo * g->stride;
     }
     return 1;
+}
+static int pull_make_plan(const rsx_state *st, u32 first, u32 count, PullPlan *plan)
+{
+    return pull_plan_for_range(st, first, count, plan, 0);
 }
 static void pull_pack(const PullPlan *p, u32 vi, u8 *out)
 {

@@ -7367,14 +7367,14 @@ static u32 pull_strip_indices(const rsx_state* state, u32 first, u32 count, int 
     int packed = state->shader_program && s_d3d.vp_ib_mapped && s_d3d.vp_cb_mapped &&
         (u64)count + carried <= maxv && s_d3d.vp_ib_offset <= VP_MAX_INDICES &&
         (u64)count + carried <= 2 + (VP_MAX_INDICES - s_d3d.vp_ib_offset) / 3 &&
-        pull_make_plan(state, first, count, &plan) &&
+        pull_plan_for_range(state, first, count, &plan, 1) &&
         (!carried || pull_carried_valid(&plan, r->prev)) &&
         (carried < 2 || pull_carried_valid(&plan, head));
 
     u8* vb = (u8*)s_d3d.vp_vb_mapped + (u64)s_d3d.vp_parity * MAX_VERTICES * VP_VERT_STRIDE
              + s_d3d.vp_vb_offset;
     u32* ib = NULL;
-    u32 n = 0, written = 0;
+    u32 n = 0, written = 0, anchor_slot = 0;
     if (packed) {
         ib = (u32*)s_d3d.vp_ib_mapped + (u64)s_d3d.vp_parity * VP_MAX_INDICES + s_d3d.vp_ib_offset;
         if (carried == 2) pull_pack(&plan, head, vb + (u64)n++ * plan.stride);
@@ -7383,12 +7383,19 @@ static u32 pull_strip_indices(const rsx_state* state, u32 first, u32 count, int 
 
     for (u32 k = 0; k < count; ++k) {
         const u32 idx = read_guest_index(state, first + k);
-        if (!r->length) r->anchor = idx;
+        if (state->restart_enabled && idx == state->restart_index) {
+            r->length = 0;
+            continue;
+        }
+        if (!r->length) {
+            r->anchor = idx;
+            anchor_slot = n;
+        }
         const int odd = !fan && (r->length & 1);
         if (packed) {
             pull_pack(&plan, idx, vb + (u64)n * plan.stride);
             if (r->length >= 2) {
-                ib[written++] = fan ? 0 : n - 2;
+                ib[written++] = fan ? anchor_slot : n - 2;
                 ib[written++] = odd ? n : n - 1;
                 ib[written++] = odd ? n - 1 : n;
             }
