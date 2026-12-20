@@ -181,6 +181,20 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+if(WIN32)
+    option(PS3RECOMP_D3D12_XXH3 "Use an installed xxHash header for full D3D12 texture checks" OFF)
+    if(PS3RECOMP_D3D12_XXH3)
+        find_path(PS3RECOMP_XXHASH_INCLUDE_DIR xxhash.h REQUIRED)
+        target_include_directories(ps3recomp_runtime SYSTEM PRIVATE "${PS3RECOMP_XXHASH_INCLUDE_DIR}")
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_XXH3=1)
+        if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC AND
+           CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_XXH3_AVX512=1)
+            set_property(SOURCE libs/video/rsx_texture_xxh3_avx512.c APPEND PROPERTY COMPILE_OPTIONS -mavx512f)
+        endif()
+    endif()
+endif()
+
 # Platform-specific link libraries
 if(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
@@ -588,6 +602,13 @@ if(PS3RECOMP_BUILD_TESTS)
         set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
 
     endif()
+    add_executable(test_d3d12_frame_textures libs/video/tests/test_d3d12_frame_textures.c)
+    add_test(NAME d3d12_frame_textures COMMAND test_d3d12_frame_textures)
+    add_executable(test_d3d12_mip_plan
+        libs/video/tests/test_d3d12_mip_plan.c libs/video/rsx_texture_layout.c)
+    target_include_directories(test_d3d12_mip_plan PRIVATE include)
+    add_test(NAME d3d12_mip_plan COMMAND test_d3d12_mip_plan)
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
