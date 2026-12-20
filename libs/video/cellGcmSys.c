@@ -848,13 +848,44 @@ u32 cellGcmGetFlipStatus(void)
  * -----------------------------------------------------------------------*/
 #ifdef _WIN32
 #include <windows.h>
-static volatile LONG s_gcm_pending = 0;    /* bit0 = vblank, bit1 = flip */
+#ifdef PS3RECOMP_GCM_VBLANK_PAIR
+__declspec(align(8)) static volatile LONG64 s_gcm_pending = 0;
+#else
+static volatile LONG s_gcm_pending = 0;
+#endif /* bit0 = vblank, bit1 = flip */
 /* Wakes one guest thread blocked in a semaphore wait, which then pumps (see
  * ppu_gcm_wait_pump). Auto-reset; NULL until the first such wait. */
 static HANDLE s_gcm_pump_ev = NULL;
 static void gcm_pump_wake(void) { if (s_gcm_pump_ev) SetEvent(s_gcm_pump_ev); }
+#ifdef PS3RECOMP_GCM_VBLANK_PAIR
+/* Bits 0/1 retain the legacy vblank/flip flags. Bit 3 marks a sequence
+ * from TickVBlank, bit 2 a contiguous pair. Untagged vblanks invalidate
+ * the previous sequence. Flip-only producers preserve it. */
+static LONG64 gcm_pending_word(LONG64 old, u32 flags, u32 seq, int tagged)
+{
+    if (tagged) {
+        int pair = (old & 8) && (u32)((u64)old >> 32) + 1u == seq;
+        return (LONG64)(((u64)seq << 32) | (old & 2) | 9 | (pair ? 4 : 0));
+    }
+    return ((flags & 1) ? old & 2 : old) | flags;
+}
+static void gcm_post_ticks(u32 flags, u32 seq, int tagged)
+{
+    LONG64 old = InterlockedCompareExchange64(&s_gcm_pending, 0, 0);
+    for (;;) {
+        LONG64 next = gcm_pending_word(old, flags, seq, tagged);
+        LONG64 seen = InterlockedCompareExchange64(&s_gcm_pending, next, old);
+        if (seen == old) break;
+        old = seen;
+    }
+    gcm_pump_wake();
+}
+#define GCM_PENDING_SET(bits) gcm_post_ticks((bits), 0, 0)
+#define GCM_PENDING_TAKE() InterlockedExchange64(&s_gcm_pending, 0)
+#else
 #define GCM_PENDING_SET(bits)  (InterlockedOr(&s_gcm_pending, (bits)), gcm_pump_wake())
 #define GCM_PENDING_TAKE()     InterlockedExchange(&s_gcm_pending, 0)
+#endif
 static volatile LONG s_gcm_pumping = 0;
 #define GCM_PUMP_TRY_ENTER() (InterlockedCompareExchange(&s_gcm_pumping, 1, 0) == 0)
 #define GCM_PUMP_LEAVE()     InterlockedExchange(&s_gcm_pumping, 0)
@@ -1025,7 +1056,12 @@ void ppu_gcm_pump(void)
         return;   /* only the interrupt thread delivers */
     }
     if (!GCM_PUMP_TRY_ENTER()) return;
+#if defined(_WIN32) && defined(PS3RECOMP_GCM_VBLANK_PAIR)
+    u64 pending = (u64)GCM_PENDING_TAKE();
+    long p = (long)(pending & 15);
+#else
     long p = (long)GCM_PENDING_TAKE();
+#endif
     u64 user = GCM_USER_PENDING_TAKE();
     /* GCM_PUMP_DBG=1: how often each guest handler is actually delivered. */
     { static int d = -1; static unsigned nv, nf, calls;
@@ -1036,8 +1072,16 @@ void ppu_gcm_pump(void)
                            calls, nv, nf, s_vblank_count, 10); } }
     if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
         ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
+#if defined(_WIN32) && defined(PS3RECOMP_GCM_VBLANK_PAIR)
+        u32 seq = (p & 8) ? (u32)(pending >> 32) : s_vblank_count;
+        u32 opd = s_vblank_handler_opd;
+        if (p & 4) g_ps3_guest_caller(opd, (u32)(seq - 1), 0, 0, 0, 0, 0, 0, 0);
+        if (g_ps3_guest_caller && s_vblank_handler_opd == opd)
+            g_ps3_guest_caller(opd, seq, 0, 0, 0, 0, 0, 0, 0);
+#else
         g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
                            0, 0, 0, 0, 0, 0, 0);
+#endif
     }
     if (p & 2) {
         /* Delivery waits for a guest thread to reach an HLE call or a timer
@@ -1066,7 +1110,15 @@ void ppu_gcm_pump(void)
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
+#if defined(_WIN32) && defined(PS3RECOMP_GCM_VBLANK_PAIR)
+void cellGcmTickVBlank(void)
+{
+    u32 seq = ++s_vblank_count;
+    gcm_post_ticks(1, seq, s_vblank_handler_opd != 0);
+}
+#else
 void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+#endif
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
