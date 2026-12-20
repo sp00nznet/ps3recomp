@@ -333,6 +333,9 @@ typedef struct {
     /* Textured pipeline (dbgfont / 2D atlas quads). The font atlas is an 8-bit
      * coverage texture uploaded as R8_UNORM and sampled in the pixel shader. */
     ID3D12PipelineState*  pipeline_state_tex;   /* triangle + texture + blend */
+    /* One bit of state per draw slot, stored as a byte. A set entry
+     * always means the default null RGBA8 2D view, never a resource. */
+    u8 draw_null[SRV_HEAP_SIZE - DRAW_SRV_BASE];
     ID3D12DescriptorHeap* srv_heap;             /* shader-visible, 1 SRV slot  */
     ID3D12Resource*       tex_resource;         /* current atlas texture       */
     ID3D12Resource*       tex_upload;           /* staging buffer for uploads  */
@@ -1236,6 +1239,8 @@ static int init_d3d12(u32 width, u32 height)
                 nv.Texture2D.MipLevels = 1;
                 D3D12_CPU_DESCRIPTOR_HANDLE hh;
                 s_d3d.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.srv_heap, &hh);
+                /* This heap is initialized with R8 views, not RGBA8. */
+                memset(s_d3d.draw_null, 0, sizeof s_d3d.draw_null);
                 for (int _i = 0; _i < SRV_HEAP_SIZE; _i++) {
                     s_d3d.device->lpVtbl->CreateShaderResourceView(s_d3d.device, NULL, &nv, hh);
                     hh.ptr += s_d3d.srv_inc;
@@ -3948,6 +3953,18 @@ static DrawViews s_draw_views;
 static void srv_write_ex(u32 heap_slot, ID3D12Resource* res, DXGI_FORMAT fmt,
                          UINT mapping, int cube)
 {
+    /* Only this path writes the draw windows. Any other view in the
+     * same slot invalidates the remembered null, even another format
+     * of null view. The RT and depth slots below DRAW_SRV_BASE are
+     * written independently and must never participate. */
+    if (heap_slot >= DRAW_SRV_BASE && heap_slot < SRV_HEAP_SIZE) {
+        u8* known = &s_d3d.draw_null[heap_slot - DRAW_SRV_BASE];
+        const int empty = !res && !cube && fmt == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                          mapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (empty && *known) return;
+        *known = (u8)empty;
+    }
+
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {0};
     sv.Format = fmt;
     sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
