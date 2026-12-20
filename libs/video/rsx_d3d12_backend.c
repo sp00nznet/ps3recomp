@@ -2372,7 +2372,19 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
      * War HD uploads its fragment programs into a ring every frame: keyed on the
      * address, every draw of every frame missed and went through a full
      * decompile + D3DCompile (179 draws -> seconds per frame on its menu). */
+#ifdef PS3RECOMP_D3D12_PIPELINE_HINT
+    /* Try the most recently inserted candidate first. Always check the
+     * complete key below, even after eviction or a hash collision. */
+    static unsigned hints[2048];
+    unsigned bucket = ((uhash ^ (vs_hash * 33u) ^ (blend * 17u) ^ cmask ^
+                        (u32)zs) * 2654435761u) >> 21;
+    int hint = (int)hints[bucket];
+    int first_probe = hint < s_d3d.vp_fp_n ? -1 : 0;
+    for (int probe = first_probe, i = probe < 0 ? hint : 0;
+         probe < s_d3d.vp_fp_n; ++probe, i = probe)
+#else
     for (int i = 0; i < s_d3d.vp_fp_n; i++)
+#endif
         if (s_d3d.vp_fp[i].ucode_hash != uhash) continue;   /* cheap reject first */
         else if (s_d3d.vp_fp[i].vs_idx == vs_idx &&
             s_d3d.vp_fp[i].vs_hash == vs_hash &&
@@ -2790,6 +2802,9 @@ static ID3D12PipelineState* vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, in
         memset(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim, 0, sizeof(s_d3d.vp_fp[s_d3d.vp_fp_n].unnorm_dim));
     s_d3d.vp_fp[s_d3d.vp_fp_n].zs      = zs;
     s_d3d.vp_fp[s_d3d.vp_fp_n].pso     = pso;
+#ifdef PS3RECOMP_D3D12_PIPELINE_HINT
+    hints[bucket] = (unsigned)s_d3d.vp_fp_n;
+#endif
     s_d3d.vp_fp_n++;
     return pso;
 }
