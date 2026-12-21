@@ -1716,8 +1716,33 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
 
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
+#ifdef PS3RECOMP_PPU_STORE_OBSERVER
+#include "ppu_store_observer.h"
+static std::atomic<ppu_store_observer> store_observer{nullptr};
+extern "C" void ppu_set_store_observer(ppu_store_observer callback)
+{
+    store_observer.store(callback, std::memory_order_release);
+}
+static thread_local ppu_store_observer filtered_callback;
+static thread_local const uint8_t* filtered_pages;
+extern "C" void ppu_store_filter_pages(ppu_store_observer callback, const uint8_t* pages)
+{
+    filtered_callback = callback;
+    filtered_pages = pages;
+}
+static inline void ppu_before_store(uint32_t addr, uint32_t bytes)
+{
+    auto cb = store_observer.load(std::memory_order_acquire);
+    if (!cb) return;
+    if (cb == filtered_callback && !ppu_store_intersects(filtered_pages, addr, bytes)) return;
+    cb(addr, bytes);
+}
+#else
+#define ppu_before_store(addr, bytes) ((void)0)
+#endif
 #define VM_WRITE_COH(a, src, n)                                               \
     do {                                                                      \
+        ppu_before_store((uint32_t)(a), (uint32_t)(n));                       \
         if (spu_coh_line_reserved((uint32_t)(a))) {                           \
             spu_lockline_lock();                                              \
             memcpy(vm_base + (uint32_t)(a), (src), (n));                      \
@@ -1835,6 +1860,9 @@ static struct VmInlineInit {
         int sd = 0;
         for (int i = 0; svars[i]; i++) if (getenv(svars[i])) sd = 1;
         vm_inline_st_ok = !sd;
+#ifdef PS3RECOMP_PPU_STORE_OBSERVER
+        vm_inline_st_ok = false;
+#endif
     }
 } s_vm_inline_init;
 

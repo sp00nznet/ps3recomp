@@ -49,15 +49,30 @@ extern uint8_t* vm_base;
 extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 
 /* ---- guest reads (big-endian) ------------------------------------------ */
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "spurs_pending.h"
+#endif
 static uint32_t g32(uint32_t ea)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    const uint8_t *p = spurs_ahead && ea - spurs_ahead->d < spurs_ahead->ds
+                           ? spurs_ahead->desc + (ea - spurs_ahead->d)
+                           : vm_base + ea;
+#else
     const uint8_t* p = vm_base + ea;
+#endif
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 static uint16_t g16(uint32_t ea)
 {
+#ifdef PS3RECOMP_SPURS_ORDERED
+    const uint8_t *p = spurs_ahead && ea - spurs_ahead->d < spurs_ahead->ds
+                           ? spurs_ahead->desc + (ea - spurs_ahead->d)
+                           : vm_base + ea;
+#else
     const uint8_t* p = vm_base + ea;
+#endif
     return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
 }
 static uint64_t g64(uint32_t ea)
@@ -76,6 +91,9 @@ static void ls16(uint8_t* ls, uint32_t o, uint16_t v)
     ls[o] = (uint8_t)(v >> 8); ls[o+1] = (uint8_t)v;
 }
 
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "spurs_pending.inc"
+#endif
 /* CellSpursJobHeader, 48 B — job_descriptor.h */
 enum {
     JH_EA_BINARY           = 0x00,   /* be u64; low bit = CACHE_INHIBIT flag */
@@ -121,6 +139,9 @@ enum {
  * nothing to read and every poll fails. Retain the store and let the syscall
  * resolve a chain handle to it. */
 static uint8_t  s_job_ls[SPU_LS_SIZE];
+#ifdef PS3RECOMP_SPURS_ORDERED
+#include "spurs_banks.inc"
+#else
 static int      s_job_ls_valid;
 uint32_t        g_spurs_job_ls_handle;   /* set by the chain walker */
 
@@ -130,6 +151,7 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
     return s_job_ls;
 }
 
+#endif
 /* Last outbound mailbox posted by a finished job (see below). */
 /* THREAD-LOCAL. A job's answer is read back by the completion event that
  * follows it, and jc_execute signals immediately after each job -- but the walk
@@ -156,10 +178,22 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
 SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
 void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
 
-int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
-                      uint32_t job_ea, uint32_t job_desc_size)
+int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id, uint32_t job_ea, uint32_t job_desc_size)
 {
+    return spu_run_spurs_job_owned(entry, image_id, job_ea, job_desc_size, 0);
+}
+
+int spu_run_spurs_job_owned(spu_lifted_entry_fn entry, int image_id,
+                      uint32_t job_ea, uint32_t job_desc_size, uint32_t spurs_ea)
+{
+#ifdef PS3RECOMP_SPURS_ORDERED
+    if (!entry || !job_ea ||
+        (spurs_ahead && ((uintptr_t)entry != spurs_ahead->profile->entry ||
+                         image_id != spurs_ahead->profile->image || job_ea != spurs_ahead->d)))
+        return -1;
+#else
     if (!entry || !job_ea) return -1;
+#endif
 
     /* ---- descriptor ---------------------------------------------------- */
     uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
@@ -172,6 +206,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     uint32_t size_scr = (uint32_t)g16(job_ea + JH_SIZE_SCRATCH) << 4;
     uint32_t n_cache  = g32(job_ea + JH_SIZE_CACHE_DMA_LIST) / 8u;
 
+#ifdef PS3RECOMP_SPURS_ORDERED
+    if (spurs_ahead && (ea_bin != spurs_ahead->code || size_bin != spurs_ahead->profile->bytes ||
+                        n_dma != spurs_ahead->plan.count || n_cache != spurs_ahead->plan.cache ||
+                        job_desc_size != spurs_ahead->ds || size_io != spurs_ahead->plan.total))
+        return -1;
+#endif
     if (n_cache > 4) n_cache = 4;                    /* jm2 caps at 4 */
     if (!size_stk) size_stk = JOB_STACK_DEFAULT;
     if (!size_bin || size_bin > SPU_LS_SIZE) {
@@ -180,8 +220,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         return -1;
     }
 
+#ifdef PS3RECOMP_SPURS_ORDERED
+    spu_context local_ctx;
+    int slot = take_slot();
+    spu_context *active = slot < SPURS_BANK_COUNT ? &bank[slot] : &local_ctx;
+#define ctx (*active)
+    if (slot < SPURS_BANK_COUNT)
+        spurs_reset_bank(slot, size_bin);
+    else
+        spu_context_init(&ctx, 0);
+    uint8_t *ls = ctx.ls;
+#else
     uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
     if (!ls) return -1;
+#endif
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
@@ -220,7 +272,13 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         if (!sz || !eal) continue;
         if (p + sz > SPU_LS_SIZE) break;
         cache_ls[i] = p;
+#ifdef PS3RECOMP_SPURS_ORDERED
+        memcpy(ls + p,
+               spurs_ahead ? spurs_ahead->bytes + spurs_ahead->plan.v[n_dma + i].offset : vm_base + eal,
+               sz);
+#else
         memcpy(ls + p, vm_base + eal, sz);
+#endif
         p += ALIGN1024(sz);
     }
 
@@ -232,7 +290,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         uint32_t eal = (uint32_t)e;
         if (!sz || !eal) continue;
         if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
+#ifdef PS3RECOMP_SPURS_ORDERED
+        memcpy(ls + io_cur,
+               spurs_ahead ? spurs_ahead->bytes + spurs_ahead->plan.v[i].offset : vm_base + eal, sz);
+#else
         memcpy(ls + io_cur, vm_base + eal, sz);
+#endif
         io_cur  += (sz + 15u) & ~15u;
         io_used += (sz + 15u) & ~15u;
     }
@@ -247,7 +310,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     if (p > ctx_ls)
         fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
                         "past the context at 0x%X\n", job_ea, p, ctx_ls);
+#ifdef PS3RECOMP_SPURS_ORDERED
+    memcpy(ls + desc_ls, spurs_ahead ? spurs_ahead->desc : vm_base + job_ea, dsz);
+#else
     memcpy(ls + desc_ls, vm_base + job_ea, dsz);
+#endif
 
     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
     for (int i = 0; i < 4; i++)
@@ -364,10 +431,15 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
+#ifndef PS3RECOMP_SPURS_ORDERED
     spu_context ctx;
     spu_context_init(&ctx, 0);
+#endif
+    ctx.spurs_ea = spurs_ea;
     ctx.image_id = image_id;
+#ifndef PS3RECOMP_SPURS_ORDERED
     memcpy(ctx.ls, ls, SPU_LS_SIZE);
+#endif
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -400,7 +472,62 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * and trips its parameter guard, which HALTS -- ending the run. So the
      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
      * noise, not a failure: the job's real work finished before the jump. */
+#ifdef PS3RECOMP_SPURS_ORDERED
+    static __declspec(thread) unsigned char image_snapshot[spurs_IMAGE_LIMIT];
+    spurs_put_trace sample = {0};
+    spurs_put_trace *outer = spurs_probe;
+    spurs_probe = NULL;
+    spurs_profile *candidate = NULL;
+    if (!spurs_ahead && !outer && !spurs_leader_profile && spurs_auto_enabled() &&
+        spurs_valid_desc_size(job_desc_size) && size_bin <= spurs_IMAGE_LIMIT && ea_bin >= 65536 &&
+        (uint64_t)ea_bin + size_bin <= 0x100000000ull &&
+        spurs_plan_parse(&sample.plan, vm_base + job_ea, job_desc_size, 0x100000000ull,
+                         SPURS_ALLOW_RECORDS) &&
+        io_ls <= SPU_LS_SIZE - sample.plan.total &&
+        spurs_resolve_records(&sample.plan, ls + io_ls, 0x100000000ull)) {
+        candidate = spurs_profile_bind(&spurs_profiles, ea_bin,
+                                       spurs_layout_key(vm_base + job_ea, job_desc_size) |
+                                           (sample.plan.records ? 0x40000000u : 0),
+                                       size_bin, image_id, (uintptr_t)entry);
+        if (candidate && spurs_profile_state(candidate) == spurs_OBSERVING) {
+            memcpy(image_snapshot, vm_base + ea_bin, size_bin);
+            sample.spurs_costly = 0;
+            sample.channels = sample.mask = sample.bad = 0;
+            spurs_probe = &sample;
+        }
+    }
+    uint64_t previous_dirty = spurs_dirty_pages;
+    spurs_dirty_pages = 0;
+    pending_puts.n = 0;
+    spurs_deferred_context = spurs_ahead && spurs_ahead->plan.records ? &ctx : NULL;
+    int halted = spu_run_with_halt(entry, &ctx);
+    spurs_deferred_context = NULL;
+    uint64_t job_dirty = spurs_dirty_pages;
+    spurs_dirty_pages = previous_dirty;
+    int job_failed = ctx.status == SPU_STATUS_STOPPED_BY_HALT || (halted && ctx.pc != 0x3ff00u);
+    if (spurs_probe) {
+        if (job_failed || memcmp(image_snapshot, vm_base + ea_bin, size_bin))
+            sample.bad = 1;
+        int status = spurs_profile_sample(&spurs_profiles, candidate, &sample, image_snapshot);
+        if (status)
+            fprintf(stderr,
+                    "[spurs-profile] %s image=%d addr=%x bytes=%u samples=%u rejected=%u mask=%x "
+                    "channels=%u ds=%u io=%u cache=%u\n",
+                    status > 0 ? "accepted" : "excluded", image_id, ea_bin, size_bin,
+                    candidate->samples, candidate->rejected, sample.mask, sample.channels,
+                    job_desc_size, sample.plan.count, sample.plan.cache);
+    }
+    if ((spurs_ahead || spurs_plan_leader) && job_failed && (!spurs_ahead || !spurs_ahead->invalid))
+        spurs_disable_profile("exit");
+    spurs_probe = outer;
+    if (spurs_ahead) {
+        if (!spurs_commit_pending(&ctx))
+            goto cancel_job;
+        spurs_ahead->finished = 1;
+    }
+#else
     spu_run_with_halt(entry, &ctx);
+#endif
 
     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
      * the SPU printf service, NOT query results -- value 0x83C0 from the sound
@@ -408,7 +535,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      * comment here claimed they carried the title's bus counts; they do not,
      * and feeding them into the completion event turned 0x40000000 into a 1 GB
      * allocation request. Kept because the printf service needs them. */
+#ifdef PS3RECOMP_SPURS_ORDERED
+    if (slot < SPURS_BANK_COUNT && spurs_track_dirty_ls() && !job_failed &&
+        (spurs_ahead || spurs_plan_leader ||
+         (size_bin >= 0x220 && dsz <= 1024)) &&
+        ctx.ls == ctx.ls_store && job_dirty && job_dirty != UINT64_MAX && p >= size_bin &&
+        p >= io_cur && p <= ctx_ls) {
+        unsigned pages = (p + 4095u) >> 12;
+        if (pages < 64)
+            bank_dirty_pages[slot] = job_dirty | ((1ull << pages) - 1) | (1ull << 63);
+    }
+    publish_ls(slot, ctx.ls); /* keep the store readable */
+#else
     memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE);   /* keep the store readable */
+#endif
     /* TEMP SPURS_JOB_LSWORD=<img>:<lsa>: after a job of that image, print the
      * LS word at lsa and every other LS offset holding the same value. */
     { static int img = -2; static uint32_t lsa; static int n = 0;
@@ -425,7 +565,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
           }
           fprintf(stderr, "\n");
       } }
+#ifndef PS3RECOMP_SPURS_ORDERED
     s_job_ls_valid = 1;
+#endif
 
     g_spurs_job_mbox      = spu_channel_has_data(&ctx.ch_out_mbox)
                           ? ctx.ch_out_mbox.value : 0;
@@ -457,9 +599,21 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
         fflush(stderr);
     }
 
+#ifdef PS3RECOMP_SPURS_ORDERED
+cancel_job:
+#endif
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
+#ifdef PS3RECOMP_SPURS_ORDERED
+    if (slot < SPURS_BANK_COUNT) {
+        lock_ls();
+        inuse &= ~(1u << slot);
+        unlock_ls();
+    }
+#undef ctx
+#else
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
     free(ls);
+#endif
     return 0;
 }

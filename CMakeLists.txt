@@ -155,6 +155,16 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+option(PS3RECOMP_SPURS_TASK2 "Use the transactional SPURS Task2 backend" OFF)
+if(PS3RECOMP_SPURS_TASK2)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_TASK2=1)
+endif()
+
+option(PS3RECOMP_SPURS_OWNER_PORTS "Allow per-instance SPURS event port namespaces" OFF)
+if(PS3RECOMP_SPURS_OWNER_PORTS)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_OWNER_PORTS=1)
+endif()
+
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)
@@ -588,6 +598,22 @@ if(PS3RECOMP_BUILD_TESTS)
         set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
 
     endif()
+    add_executable(test_ppu_store_filter tests/test_ppu_store_filter.c)
+    target_compile_definitions(test_ppu_store_filter PRIVATE PS3RECOMP_PPU_STORE_OBSERVER)
+    add_test(NAME ppu_store_filter COMMAND test_ppu_store_filter)
+
+    foreach(dma_test IN ITEMS dma_ranges spurs_mixed_dma)
+        add_executable(test_${dma_test} runtime/spu/tests/test_${dma_test}.c)
+        target_compile_options(test_${dma_test} PRIVATE -UNDEBUG)
+        add_test(NAME ${dma_test} COMMAND test_${dma_test})
+    endforeach()
+    if(WIN32 AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        add_executable(test_spurs_ordered runtime/spu/tests/test_spurs_ordered.c)
+        target_compile_options(test_spurs_ordered PRIVATE -UNDEBUG)
+        add_test(NAME spurs_ordered COMMAND test_spurs_ordered)
+        set_tests_properties(spurs_ordered PROPERTIES TIMEOUT 60)
+    endif()
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
