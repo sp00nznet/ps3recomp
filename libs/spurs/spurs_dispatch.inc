@@ -21,7 +21,7 @@ static int run_lane(void *arg) {
         return 0;
     spurs_ahead = a;
     spurs_job_set_spu_num(a->spu);
-    jc_run_one_job(a->d, a->idx, a->ds);
+    jc_run_one_job(a->d, a->idx, a->ds, a->owner);
     spurs_ahead = NULL;
     if (a->finished && !a->invalid) {
         jc_publish_copy(a->target, a->tag);
@@ -160,6 +160,7 @@ static int start_ahead(int slot, u32 pc, u32 d, u32 idx, u32 ds, jc_input_watch 
         }
         a->idx = idx + 1 + k;
         a->chain = s_jobchains[slot].jc_ea;
+        a->owner = s_jobchains[slot].spurs_ea;
         a->spu = jc_spu_for(slot);
         a->early = a->done = a->turn = a->checked = a->invalid = a->finished = 0;
         if (memcmp(a->desc, vm_base + a->d, ds))

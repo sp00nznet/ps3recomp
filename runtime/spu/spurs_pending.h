@@ -5,7 +5,7 @@
 #include "spurs_profile_table.h"
 /* Only programs with audited channels and declared access layouts may run ahead. */
 typedef struct {
-    uint32_t d, pc, code, chain, spu, idx;
+    uint32_t d, pc, code, chain, owner, spu, idx;
     uint64_t tag, *target;
     spurs_profile *profile;
     spurs_transfer_plan plan;
