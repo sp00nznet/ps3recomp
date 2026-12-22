@@ -6,7 +6,9 @@
  * guest callback. Checks the three things that went wrong while bringing up
  * Simpsons Arcade or could silently: GetEventData relocating the pointers in
  * a response into the title's buffer, attributes packed for psnr and unpacked
- * back, and the RoomDataInternal / member structs built from a ROOM_JOINED.
+ * back, and the RoomDataInternal / member structs built from a ROOM_JOINED,
+ * including a room the server made smaller than the title asked (open-net caps
+ * rooms at 16 members by default; the title reads the server's maxSlot).
  *
  *   clang-cl /I include /Fe:test_np_matching2.exe libs/network/tests/test_np_matching2.c libs/network/psnr/psnr.c ws2_32.lib
  *   cc -std=gnu17 -I include -o test_np_matching2 libs/network/tests/test_np_matching2.c libs/network/psnr/psnr.c
@@ -173,6 +175,32 @@ int main(void)
     vm_write32(REQ, 0);
     assert(sceNpMatching2SignalingGetConnectionStatus(ctx, 9, 2, REQ, REQ + 4, REQ + 8) == 0);
     assert(vm_read32(REQ) == 2 && vm_read8(REQ + 4) == 127 && vm_read16(REQ + 8) == 3659);
+
+    /* An open-net server caps a room at its -max-room-members (16 by default) and
+     * gives a larger CREATE_ROOM a room of the cap's size instead of refusing it.
+     * The title's ask goes out unchanged; the room it reads is the server's. */
+    assert(sceNpMatching2CreateContext(0, COMM, 0, CTXID, 0) == 0);
+    u16 ctx2 = vm_read16(CTXID);
+    assert(ctx2 != ctx && sceNpMatching2ContextStartAsync(ctx2, 0) == 0);
+    memset(vm_base + REQ, 0, 112);
+    vm_write32(REQ + 16, 255);                     /* maxSlot: more than the server allows */
+    assert(sceNpMatching2CreateJoinRoom(ctx2, REQ, OPT, REQID) == 0);
+    assert(s_type == PSNR_CREATE_ROOM && s_body[0] == 255);
+    w = r;                                         /* room 10, me = owner, max 16 (the cap) */
+    w = psnr_put64(w, 10); w = psnr_put16(w, 1); w = psnr_put16(w, 1); *w++ = 16;
+    w = psnr_put32(w, 0);
+    w = psnr_put16(w, 0); w = psnr_put16(w, 0);
+    *w++ = 1;
+    w = psnr_put16(w, 1); w = psnr_put32(w, 44);
+    memset(w, 0, 16); memcpy(w, "lisa", 4); w += 16;
+    *w++ = 127; *w++ = 0; *w++ = 0; *w++ = 1; w = psnr_put16(w, 3660); *w++ = 1;
+    w = psnr_put16(w, 0);
+    reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
+    assert(s_cb[2] == 0x0101 && s_cb[4] == 0);
+    assert(sceNpMatching2GetEventData(ctx2, (u32)s_cb[3], BUF, 4096) > 0);
+    rd = vm_read32(BUF);
+    assert(vm_read64(rd + 16) == 10 && vm_read32(rd + 32) == 16);   /* maxSlot: the server's 16, not 255 */
+    assert(vm_read32(rd + 40) == 1);
 
     printf("test_np_matching2: all passed\n");
     return 0;
