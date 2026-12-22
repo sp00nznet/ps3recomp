@@ -81,7 +81,8 @@ void np_psnr_set_p2p_sender(np_psnr_p2p_send_fn fn);
 /* A datagram that arrived on the P2P socket from from_ip:from_port. 1: it was
  * psnr's own (a probe reply, a peer's punch) -- drop it. 0: it's the title's.
  * A datagram a peer sent through the relay is unwrapped in place: len, and
- * the sender, become the peer's payload and address. */
+ * the sender, become the peer's payload and address. Relay datagrams count
+ * only from the server's address; others are dropped (PS3_NET_TRACE logs them). */
 int  np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* from_port);
 
 /* A peer's P2P endpoint became known (Matching2 member entries): punch toward
@@ -91,7 +92,10 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port);
 /* The relay (psnr docs/api.md, "Relay"), when psnr runs with -relay.
  * - A peer that never answered our punches gets our datagrams through the
  *   relay: np_psnr_p2p_route sends them there and returns 1; 0 means send
- *   directly as usual.
+ *   directly as usual; -1 means the datagram is too large for the relay
+ *   (over 65490 bytes) and nothing was sent; -2 means the host send of the
+ *   relayed datagram failed, with the host's socket error left as it was
+ *   (errno, or WSAGetLastError on Windows).
  * - psnr says (ROUTE) which peers take streams only through the relay:
  *   np_psnr_stream_connect opens one to such a peer and returns its socket,
  *   -2 when the peer takes direct connections, -1 when the relay failed.

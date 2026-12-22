@@ -239,12 +239,26 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_avconf_gamma libs/misc/tests/test_avconf_gamma.c
           /tmp/test_avconf_gamma
 
+      # The relay and datagram size: a payload too large for psnr's relay
+      # fails the send with EMSGSIZE; nothing goes out.
+      - name: Run the relay datagram size test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_relay_size libs/network/tests/test_np_relay_size.c
+          /tmp/test_np_relay_size
+
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
       - name: Run the NAT traversal test
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c
           /tmp/test_np_nat
+
+      # The NAT peer table: every room member is punched, and a full table
+      # gives the longest-idle peer's entry to a newcomer.
+      - name: Run the NAT peer table test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_peer_table libs/network/tests/test_np_peer_table.c
+          /tmp/test_np_peer_table
 
       # cellSysutilAvc2: the synchronous Load is exported under the NID titles
       # import and its callback gets LOAD_SUCCEEDED and JOIN_SUCCEEDED.

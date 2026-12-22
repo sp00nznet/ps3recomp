@@ -3,6 +3,7 @@
  */
 #include "np_psnr.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,13 +192,17 @@ void np_psnr_on_tick(void (*fn)(void))
 #define PROBE_MS     500    /* until psnr answers */
 #define REPROBE_MS   20000  /* after: routers forget idle UDP mappings */
 #define RELAY_AFTER  3000   /* punched, nothing heard directly: use the relay */
-#define MAX_PEERS    8      /* ponytail: a room has at most 4 */
+/* Peers stay in the table after they leave, so it holds more than one room:
+ * Matching2 keeps 16 members a room. When it is full, the peer idle longest
+ * gives up its entry, and the log says so. */
+#define MAX_PEERS    64
 #define STREAM_TIMEOUT_MS 12000
 
 static np_psnr_p2p_send_fn s_p2p_send;
 static np_psnr_stream_sink_fn s_stream_sink;
 static int      s_probed;
 static uint64_t s_next_probe;
+static uint32_t s_relay_forged;   /* relay datagrams not from the server, dropped */
 
 /* Everyone Matching2 told us about. relay_stream comes from psnr's ROUTE
  * pushes; relay_udp is ours to decide: punched, never heard from directly. */
@@ -207,6 +212,9 @@ static struct peer {
     uint16_t port;
     int      punches_left;
     uint64_t next_punch, punched_at, heard_at;
+    uint64_t touched_at;   /* last punch request, ROUTE, datagram to or from it (direct
+                            * or relayed), or stream opened to or offered from it; data
+                            * on an open stream does not count: picks whom to forget */
     int      relay_stream, relay_udp;
 } s_peers[MAX_PEERS];
 
@@ -227,6 +235,21 @@ static struct peer* peer_by_user(uint32_t user)
     for (int i = 0; i < MAX_PEERS; i++)
         if (s_peers[i].user == user) return &s_peers[i];
     return NULL;
+}
+
+/* The entry for user, else a free one, else the one idle longest, cleared.
+ * Callers hold LOCK. */
+static struct peer* peer_slot(uint32_t user, uint64_t now)
+{
+    struct peer *p, *old = &s_peers[0];
+    if (!user) return NULL;
+    if ((p = peer_by_user(user)) || (p = peer_by_user(0))) return p;
+    for (int i = 1; i < MAX_PEERS; i++)
+        if (s_peers[i].touched_at < old->touched_at) old = &s_peers[i];
+    printf("[psnr] peer table full (%d): user %u takes the entry of user %u, idle %llu ms\n",
+           MAX_PEERS, user, old->user, (unsigned long long)(now - old->touched_at));
+    memset(old, 0, sizeof(*old));
+    return old;
 }
 
 static struct peer* peer_at(const uint8_t ip[4], uint16_t port)
@@ -261,14 +284,27 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
     if (!psnr_is_control(buf, *len)) {
         LOCK();
         struct peer* p = peer_at(from_ip, *from_port);
-        if (p) p->heard_at = nat_now_ms();   /* the direct path works */
+        if (p) p->heard_at = p->touched_at = nat_now_ms();   /* the direct path works */
         UNLOCK();
         return 0;
     }
     if (psnr_relay_unwrap(buf, *len, &from, &payload, &plen)) {
         /* The peer's datagram, through the relay: the title gets it as if
-         * it came from the peer's usual address. */
+         * it came from the peer's usual address. Only the server relays, so
+         * one from any other address is a forged sender: drop it. */
+        uint8_t sip[4];
+        uint16_t sport = 0;
         LOCK();
+        if (s_client) psnr_server_addr(s_client, sip, &sport);
+        if (!sport || *from_port != sport || memcmp(from_ip, sip, 4) != 0) {
+            uint32_t forged = ++s_relay_forged;
+            UNLOCK();
+            if (getenv("PS3_NET_TRACE"))
+                printf("[psnr] dropped a relay datagram from %u.%u.%u.%u:%u, not the server "
+                       "(claims user %u, %u bytes; %u so far)\n", from_ip[0], from_ip[1],
+                       from_ip[2], from_ip[3], *from_port, from, (unsigned)plen, forged);
+            return 1;
+        }
         struct peer* p = peer_by_user(from);
         if (p) {
             memmove(buf, payload, plen);
@@ -276,6 +312,7 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
             memcpy(from_ip, p->ip, 4);
             *from_port = p->port;
             drop = 0;
+            p->touched_at = nat_now_ms();   /* active, if only through the relay */
         }
         UNLOCK();
         return drop;
@@ -289,7 +326,7 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
     } else {   /* a punch */
         LOCK();
         struct peer* p = peer_at(from_ip, *from_port);
-        if (p) p->heard_at = nat_now_ms();
+        if (p) p->heard_at = p->touched_at = nat_now_ms();
         UNLOCK();
     }
     return 1;
@@ -298,9 +335,9 @@ int np_psnr_p2p_filter(void* buf, uint32_t* len, uint8_t from_ip[4], uint16_t* f
 void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
 {
     if (user == s_user_id || !port) return;
+    uint64_t now = nat_now_ms();
     LOCK();
-    struct peer* p = peer_by_user(user);
-    if (!p) p = peer_by_user(0);
+    struct peer* p = peer_slot(user, now);
     if (p) {
         int known = p->user == user && p->port == port && !memcmp(p->ip, ip, 4);
         if (!known) {
@@ -315,9 +352,12 @@ void np_psnr_punch(uint32_t user, const uint8_t ip[4], uint16_t port)
             p->punches_left = PUNCHES;
             p->next_punch = 0;
         }
+        p->touched_at = now;
     }
     UNLOCK();
 }
+
+#define RELAY_DGRAM 65507   /* an IPv4 UDP datagram: the relay header and the payload */
 
 int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
 {
@@ -326,15 +366,25 @@ int np_psnr_p2p_route(const void* buf, uint32_t len, const uint8_t ip[4], uint16
     uint32_t to = 0;
     LOCK();
     struct peer* p = peer_at(ip, port);
+    if (p) p->touched_at = nat_now_ms();   /* the title is sending to it */
     if (p && p->relay_udp) to = p->user;
     UNLOCK();
     if (!to || !s_client || !s_p2p_send) return 0;
-    if (len + 17 > sizeof(stack) && !(pkt = (uint8_t*)malloc(len + 17))) return 0;
-    size_t n = psnr_relay_wrap(s_client, to, buf, len, pkt, len + 17);
-    psnr_server_addr(s_client, sip, &sport);
-    s_p2p_send(pkt, (uint32_t)n, sip, sport);
+    /* psnr_relay_wrap returns 0 when the wrapped datagram won't fit: the
+     * payload is too large for the relay, and nothing goes out. */
+    size_t cap = (size_t)len + 17 < RELAY_DGRAM ? (size_t)len + 17 : RELAY_DGRAM;
+    if (cap > sizeof(stack) && !(pkt = (uint8_t*)malloc(cap))) return 0;
+    size_t n = psnr_relay_wrap(s_client, to, buf, len, pkt, cap);
+    int sent = 0;
+    if (n) {
+        psnr_server_addr(s_client, sip, &sport);
+        sent = s_p2p_send(pkt, (uint32_t)n, sip, sport);
+    }
+    int err = errno;   /* the caller reads the send's error; keep it past free */
     if (pkt != stack) free(pkt);
-    return 1;
+    errno = err;
+    if (!n) return -1;
+    return sent < 0 ? -2 : 1;
 }
 
 int64_t np_psnr_stream_connect(const uint8_t ip[4], uint16_t port)
@@ -342,6 +392,7 @@ int64_t np_psnr_stream_connect(const uint8_t ip[4], uint16_t port)
     uint32_t to = 0;
     LOCK();
     struct peer* p = peer_at(ip, port);
+    if (p) p->touched_at = nat_now_ms();
     if (p && p->relay_stream) to = p->user;
     UNLOCK();
     if (!to || !s_client) return -2;
@@ -357,13 +408,17 @@ static int nat_push(const psnr_msg* m)
     if (m->type == PSNR_ROUTE && m->len >= 13) {
         uint32_t user = psnr_get32(m->data + 8);
         int relay = (m->data[12] & PSNR_ROUTE_STREAM_RELAY) != 0;
+        uint64_t now = nat_now_ms();
         LOCK();
-        struct peer* p = peer_by_user(user);
-        if (!p && (p = peer_by_user(0))) {
+        struct peer* p = peer_slot(user, now);
+        if (p && p->user != user) {
             memset(p, 0, sizeof(*p));
             p->user = user;
         }
-        if (p) p->relay_stream = relay;
+        if (p) {
+            p->relay_stream = relay;
+            p->touched_at = now;
+        }
         UNLOCK();
         if (relay) printf("[psnr] streams to user %u go through the relay\n", user);
         return 1;
@@ -374,7 +429,7 @@ static int nat_push(const psnr_msg* m)
         uint16_t port = 0;
         LOCK();
         struct peer* p = peer_by_user(from);
-        if (p) { memcpy(ip, p->ip, 4); port = p->port; }
+        if (p) { memcpy(ip, p->ip, 4); port = p->port; p->touched_at = nat_now_ms(); }
         UNLOCK();
         int64_t fd = s_client && s_stream_sink ? psnr_stream_accept(s_client, id, 5000) : -1;
         printf("[psnr] stream from user %u through the relay: %s\n", from, fd >= 0 ? "open" : "failed");

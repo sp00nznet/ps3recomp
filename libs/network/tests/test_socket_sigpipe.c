@@ -79,7 +79,7 @@ int main(int argc, char** argv)
     if (!healthy) assert(errno == EPIPE);
 #elif defined(TEST_PSNR)
     psnr_client client; memset(&client, 0, sizeof(client)); client.s = pair[0];
-    assert(send_all(&client, (const uint8_t*)"x", 1) == (healthy ? 0 : -1));
+    assert(send_all(&client, (const uint8_t*)"x", 1, 1000) == (healthy ? 0 : -1));
     assert(client.dead == !healthy);
     if (!healthy) assert(errno == EPIPE);
 #endif
