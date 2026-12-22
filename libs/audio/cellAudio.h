@@ -40,6 +40,9 @@ extern "C" {
 #define CELL_AUDIO_STATUS_READY             1
 #define CELL_AUDIO_STATUS_RUN               2
 
+/* CellAudioPortParam.attr: take the initial level from param.level (else 1.0) */
+#define CELL_AUDIO_PORTATTR_INITLEVEL       0x0000000000001000ULL
+
 /* Audio period in microseconds (~5.333ms for 256 samples @ 48kHz) */
 #define CELL_AUDIO_PERIOD_US                5333
 
@@ -86,6 +89,10 @@ s32 cellAudioPortStart(u32 portNum);
 
 /* NID: 0x5B1E2C73 */
 s32 cellAudioPortStop(u32 portNum);
+
+/* NID: 0x56DFE179 (float level arrives in f1: registered by audio_register_ctx) */
+s32 cellAudioSetPortLevel(u32 portNum, float level);
+void audio_register_ctx(void);
 
 /* NID: 0x04AF134E */
 s32 cellAudioCreateNotifyEventQueue(u32* id, u64* key);
