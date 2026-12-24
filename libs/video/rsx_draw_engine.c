@@ -1906,10 +1906,12 @@ static void eng_decode_sampler(u32 filter, u32 wrap, u32 control0,
 {
     const u32 minf = (filter >> 16) & 7u;
     const u32 magf = (filter >> 24) & 7u;
-    out->min_linear  = (u8)(minf == 2 || minf == 4 || minf == 6);
-    out->mag_linear  = (u8)(magf == 2);
+    /* 7 (CONVOLUTION_MIN) and 4 (CONVOLUTION_MAG) are smoothing kernels;
+     * linear is the closest host filter. */
+    out->min_linear  = (u8)(minf == 2 || minf == 4 || minf == 6 || minf == 7);
+    out->mag_linear  = (u8)(magf == 2 || magf == 4);
     out->mip_present = (u8)(minf >= 3);
-    out->mip_linear  = (u8)(minf == 5 || minf == 6);
+    out->mip_linear  = (u8)(minf == 5 || minf == 6 || minf == 7);
     out->wrap_s = (u8)(wrap & 0xFu);
     out->wrap_t = (u8)((wrap >> 8) & 0xFu);
     out->wrap_r = (u8)((wrap >> 16) & 0xFu);
