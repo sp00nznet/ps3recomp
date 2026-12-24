@@ -1537,11 +1537,12 @@ static float fp_half_to_float(u16 h)
 
 float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format)
 {
-    /* NV4097 surface color formats: 14=W16Z16Y16X16,
-     * 15=W32Z32Y32X32, 16=X32. */
-    if (surface_color_format == 14u)
+    /* RSX SET_SURFACE_FORMAT colour codes (cellGcmSys.h): 0xB is
+     * W16Z16Y16X16, 0xC is W32Z32Y32X32 and 0xD is X32; anything else is the
+     * low 8 bits read as UNORM8. */
+    if (surface_color_format == 0xBu)
         return fp_half_to_float((u16)(raw & 0xFFFFu));
-    if (surface_color_format == 15u || surface_color_format == 16u) {
+    if (surface_color_format == 0xCu || surface_color_format == 0xDu) {
         float value;
         memcpy(&value, &raw, sizeof(value));
         return value;
