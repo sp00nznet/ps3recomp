@@ -2148,6 +2148,9 @@ RSX_VP_HLSL_PSIZE_STORE("vp_pointsize.x")
 "    return Out;\n"
 "}\n";
 
+/* PSConstants matches the draw-time layout: fp_constants[1] then fp_alpha, so
+ * the built-in pixel shader can receive the alpha test that
+ * rsx_fp_apply_alpha_test_buffered patches in. */
 static const char* const kEngFixedPS =
 "struct PSInput {\n"
 "    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n"
@@ -2155,7 +2158,14 @@ static const char* const kEngFixedPS =
 "    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n"
 "    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n"
 "};\n"
-"float4 main(PSInput input) : SV_TARGET { return input.col0; }\n";
+"cbuffer PSConstants : register(b1) {\n"
+"    float4 fp_constants[1];\n"
+"    float4 fp_alpha;\n"
+"};\n"
+"float4 main(PSInput input) : SV_TARGET {\n"
+"    float4 _rsx_fixed = input.col0;\n"
+"    return _rsx_fixed;\n"
+"}\n";
 
 /* The texture units a translated pixel program samples. Every sampling call
  * the decompiler emits names its unit's sampler, rsx_samp[N], whatever the
@@ -2571,10 +2581,6 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         if (fi > 0 && srgb_output &&
             rsx_fp_apply_srgb_output(s_ps_hlsl, sizeof s_ps_hlsl) < 0)
             fi = -1;
-        if (fi > 0 && rs->alpha_test_enable &&
-            rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
-                                             rs->alpha_func) < 0)
-            fi = -1;
         if (fi > 0 && dbz) {
             if (rsx_fp_apply_depth_bounds(s_ps_hlsl, sizeof s_ps_hlsl, dbz - 1u) > 0) {
                 dbz_bit = 1u << (dbz - 1u);   /* read with Load: no rsx_samp[] names it */
@@ -2586,6 +2592,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             }
         }
     }
+    if (fi > 0 && rs->alpha_test_enable &&
+        rsx_fp_apply_alpha_test_buffered(s_ps_hlsl, sizeof s_ps_hlsl,
+                                         rs->alpha_func) < 0)
+        fi = -1;
     if (vi > 0 && fi > 0)
         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
                                        layout, layout->stride, rt_fmt, rt_count);
