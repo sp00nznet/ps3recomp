@@ -6,9 +6,10 @@ runtime/ppu/tests/test_ppu_resv_registry.cpp and runs each case in its own
 process (the registry is process-global): a context registered after another
 context was registered 256 times -- a thread slot reused by many thread starts --
 must still have its reservation broken by a store-conditional, a plain store
-and a line write; the same holds with eight threads registering at once; 128
-distinct contexts fit; a 129th stops the process with a message instead of
-running unregistered.
+and a line write; the same holds with eight threads registering at once; a
+store-conditional takes the lock-line lock even when the line is not marked
+reserved; 128 distinct contexts fit; a 129th stops the process with a message
+instead of running unregistered.
 """
 import os
 import signal
@@ -40,7 +41,7 @@ def main():
                         *flags, '-o', str(binary)], check=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith(('PPU_', 'PS3_', 'PS3RECOMP_', 'SPU_', 'RESV_'))}
         failed = []
-        for mode in ('baseline', 'churn', 'concurrent', 'capacity'):
+        for mode in ('baseline', 'lock', 'churn', 'concurrent', 'capacity'):
             r = subprocess.run([str(binary), mode], env=env, capture_output=True, text=True, timeout=60)
             print(r.stdout, end='')
             if r.returncode:
