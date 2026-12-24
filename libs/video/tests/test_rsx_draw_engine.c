@@ -103,6 +103,7 @@ typedef struct {
     int n_depth_readback;
     u32 color_w, color_h;         /* size of the last colour surface created */
     float vp_xf[8];               /* viewport epilogue after the VS constants */
+    rsx_be_format last_texture_format;
 } StubState;
 
 static StubState stub;
@@ -122,9 +123,10 @@ static void stub_submit(void* u, u32 reason) { (void)u; (void)reason; }
 static u32 stub_texture_create(void* u, rsx_be_format f, u32 w, u32 h, u32 mips,
                                u32 faces, u32 remap, u32 rsx_fmt)
 {
-    (void)u; (void)f; (void)w; (void)h; (void)mips; (void)faces;
+    (void)u; (void)w; (void)h; (void)mips; (void)faces;
     (void)remap; (void)rsx_fmt;
     stub.n_texture_create++;
+    stub.last_texture_format = f;
     stub.last_created_texture = stub_handle();
     return stub.last_created_texture;
 }
@@ -3034,6 +3036,29 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* FILTER[31:28] all set on an uncompressed 8-bit format means the texture
+ * bytes are two's complement. Uploading them as UNORM folds negative values
+ * into bright positives; the host texture must be a signed format instead. */
+static void test_signed_8bit_textures(void)
+{
+    printf("-- signed 8-bit textures\n");
+    engine_up();
+    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
+    memset(vm_base + TEX_OFFSET, 0xFF, 64);
+    m(M_TEX_UNIT + 0x14, 0xF0000000u);
+    draw_triangle();
+    CHECK(stub.bound_mask == 1u &&
+          stub.last_texture_format == RSX_BE_FMT_R8G8B8A8_SNORM,
+          "signed A8R8G8B8 texture is created as SNORM (format %u)",
+          (unsigned)stub.last_texture_format);
+    m(M_TEX_UNIT + 0x14, 0u);
+    draw_triangle();
+    CHECK(stub.last_texture_format == RSX_BE_FMT_R8G8B8A8,
+          "unsigned A8R8G8B8 texture stays UNORM (format %u)",
+          (unsigned)stub.last_texture_format);
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3091,6 +3116,7 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_signed_8bit_textures();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",

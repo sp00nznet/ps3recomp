@@ -3028,6 +3028,9 @@ static MTLPixelFormat eng_pixel_format(rsx_be_format f)
     case RSX_BE_FMT_R16G16B16A16F:   return MTLPixelFormatRGBA16Float;
     case RSX_BE_FMT_R32F:            return MTLPixelFormatR32Float;
     case RSX_BE_FMT_R32G32B32A32F:   return MTLPixelFormatRGBA32Float;
+    case RSX_BE_FMT_R8_SNORM:        return MTLPixelFormatR8Snorm;
+    case RSX_BE_FMT_R8G8_SNORM:      return MTLPixelFormatRG8Snorm;
+    case RSX_BE_FMT_R8G8B8A8_SNORM:  return MTLPixelFormatRGBA8Snorm;
     default:                         return MTLPixelFormatR8Unorm;
     }
 }
