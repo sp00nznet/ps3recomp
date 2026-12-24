@@ -1186,10 +1186,12 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
     if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
-    /* On a line an SPU has reserved, take the lock-line lock around the CAS and
-     * notify: the same serialization the coherent stores use, so a PPU commit
-     * cannot land inside an SPU PUTLLC's compare/commit window (nor the
-     * reverse), and the reserving SPU gets its lost-reservation event. */
+    /* Take the lock-line lock around the CAS unconditionally, not only when
+     * the line already looks reserved: an SPU can reserve the line after that
+     * test and run its PUTLLC compare/commit while this CAS lands unlocked
+     * between the compare and the copy. Under the lock, re-check the caller's
+     * reservation and notify a reserving SPU if the store commits. */
+    spu_lockline_lock();
     int coh = spu_coh_is_reserved((uint32_t)ea);
     /* SPU_PUTLLC_WHY=1: count PPU commits that land on a line an SPU has
      * reserved. If an SPU's PUTLLC never succeeds for "no reservation", the
@@ -1201,19 +1203,13 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
             if ((++n % 100000) == 1)
                 fprintf(stderr, "[ppu-steals-resv] %llu: PPU CAS on reserved line 0x%08X\n",
                         n, (uint32_t)ea & ~127u); } }
-    if (coh) spu_lockline_lock();
-    /* Re-check under the lock-line lock: an SPU commit to this line between
-     * the check above and here has broken the reservation (SPU commits call
-     * ppu_resv_break_line with this lock held). */
-    if (coh && self && self->reserve_addr != (uint32_t)ea) {
+    if (self && self->reserve_addr != (uint32_t)ea) {
         spu_lockline_unlock(); resv_unlock(L); return 0;
     }
     int ok = __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &exp_raw, new_raw,
                                          0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
-    if (coh) {
-        if (ok) spu_coh_notify_write((uint32_t)ea);
-        spu_lockline_unlock();
-    }
+    if (coh && ok) spu_coh_notify_write((uint32_t)ea);
+    spu_lockline_unlock();
     if (ok) ppu_resv_break(ea);
     resv_unlock(L);
     /* PPU_CASWATCH=<hex ea>: log successful stwcx. on that 128-byte line.
@@ -1280,16 +1276,14 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
     if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
+    spu_lockline_lock();   /* always, as in ppu_stwcx32 */
     int coh = spu_coh_is_reserved((uint32_t)ea);
-    if (coh) spu_lockline_lock();
-    if (coh && self && self->reserve_addr != (uint32_t)ea) {   /* as in ppu_stwcx32 */
+    if (self && self->reserve_addr != (uint32_t)ea) {
         spu_lockline_unlock(); resv_unlock(L); return 0;
     }
     int ok = __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
-    if (coh) {
-        if (ok) spu_coh_notify_write((uint32_t)ea);
-        spu_lockline_unlock();
-    }
+    if (coh && ok) spu_coh_notify_write((uint32_t)ea);
+    spu_lockline_unlock();
     if (ok) { ppu_resv_break(ea); ppu_resv_break(ea + 4); }  /* 8-byte store spans two words */
     resv_unlock(L);
     if (ok && g_ww_lo && (uint32_t)ea + 4u >= g_ww_lo && (uint32_t)ea < g_ww_hi) {
