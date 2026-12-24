@@ -1642,12 +1642,12 @@ static int samp_slot_for(const rsx_texture_state* t)
     if (s_samp_count >= MTL_SAMP_CACHE) return -1;
 
     const int mip_present = (minf >= 3);
-    const int mip_linear  = (minf == 5 || minf == 6);
+    const int mip_linear  = (minf == 5 || minf == 6 || minf == 7);
 
     MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
-    sd.minFilter = (minf == 2 || minf == 4 || minf == 6) ? MTLSamplerMinMagFilterLinear
-                                                         : MTLSamplerMinMagFilterNearest;
-    sd.magFilter = (magf == 2) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    sd.minFilter = (minf == 2 || minf == 4 || minf == 6 || minf == 7) ? MTLSamplerMinMagFilterLinear
+                                                                     : MTLSamplerMinMagFilterNearest;
+    sd.magFilter = (magf == 2 || magf == 4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.mipFilter = !mip_present ? MTLSamplerMipFilterNotMipmapped
                  : mip_linear   ? MTLSamplerMipFilterLinear
                                 : MTLSamplerMipFilterNearest;

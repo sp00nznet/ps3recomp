@@ -1530,9 +1530,9 @@ static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
     D3D12_SAMPLER_DESC sd = {0};
     const u32 minf = (t->filter >> 16) & 0x7;
     const u32 magf = (t->filter >> 24) & 0x7;
-    const int min_linear = (minf == 2 || minf == 4 || minf == 6);
-    const int mag_linear = (magf == 2);
-    const int mip_linear = (minf == 5 || minf == 6);
+    const int min_linear = (minf == 2 || minf == 4 || minf == 6 || minf == 7);
+    const int mag_linear = (magf == 2 || magf == 4);
+    const int mip_linear = (minf == 5 || minf == 6 || minf == 7);
     const int mip_present = (minf >= 3);
     D3D12_FILTER_TYPE mnf = min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
     D3D12_FILTER_TYPE mgf = mag_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;

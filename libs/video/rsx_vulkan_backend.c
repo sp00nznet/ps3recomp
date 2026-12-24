@@ -788,15 +788,15 @@ static VkSampler vk_unit_sampler(const rsx_texture_state* t)
     if (s_vk.samp_count >= VK_SAMPLER_CACHE) return VK_NULL_HANDLE;
 
     const int mip_present = (minf >= 3);
-    const int mip_linear  = (minf == 5 || minf == 6);
+    const int mip_linear  = (minf == 5 || minf == 6 || minf == 7);
     /* A min filter with no mip term samples level 0 only: pin the range. */
     const float min_lod = (float)((t->control0 >> 19) & 0xFFFu) / 256.0f;
     float max_lod = mip_present ? (float)((t->control0 >> 7) & 0xFFFu) / 256.0f : 0.0f;
     if (max_lod < min_lod) max_lod = min_lod;
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = (magf == 2) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-        .minFilter = (minf == 2 || minf == 4 || minf == 6) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .magFilter = (magf == 2 || magf == 4) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+        .minFilter = (minf == 2 || minf == 4 || minf == 6 || minf == 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
         .mipmapMode = mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU = vk_gcm_wrap(t->address),
         .addressModeV = vk_gcm_wrap(t->address >> 8),
