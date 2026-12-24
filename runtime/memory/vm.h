@@ -22,6 +22,7 @@
 #include <string.h>
 #include <assert.h>
 #include "vm_watch_hooks.h"
+#include "vm_guard_hooks.h"
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
@@ -300,6 +301,19 @@ static inline void vm_shutdown(void)
  * Memory region commit / protect
  * -----------------------------------------------------------------------*/
 
+/* Report the host-page-aligned span the OS actually changed: vm__mprotect_pages
+ * rounds to the host page size (16 KiB on Apple silicon), and VirtualAlloc /
+ * VirtualProtect work in host pages too. */
+static inline void vm_guard_note_host_range(uint32_t addr, uint32_t size, int accessible)
+{
+    const uint64_t pg = vm_host_page_size();
+    const uint64_t a0 = (uint64_t)addr & ~(pg - 1u);
+    const uint64_t end = (uint64_t)addr + size;
+    uint64_t a1 = (end + pg - 1u) & ~(pg - 1u);
+    if (a1 > 0x100000000ull) a1 = 0x100000000ull;
+    if (a1 > a0) vm_guard_note_protect((uint32_t)a0, a1 - a0, accessible);
+}
+
 static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
     if (!VM_READY) return CELL_EFAULT;
@@ -313,6 +327,7 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
         return CELL_ENOMEM;
 #endif
+    vm_guard_note_host_range(addr, size, 1);
 
     return CELL_OK;
 }
@@ -343,6 +358,7 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
     if (vm__mprotect_pages(addr, size, prot) != 0)
         return CELL_EFAULT;
 #endif
+    vm_guard_note_host_range(addr, size, (read || write || exec) ? 1 : 0);
 
     return CELL_OK;
 }

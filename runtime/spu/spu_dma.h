@@ -18,6 +18,7 @@
 #include "spu_context.h"
 #include "../../include/ps3emu/log_first.h"
 #include "spu_coherency.h"
+#include "../memory/vm_guard_hooks.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -49,6 +50,10 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
     if (size == 0) return 0;
     if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;   /* past 4 GB */
     if (!vm_base) return 0;
+    /* A 4 KiB PROT_NONE guard page can sit inside a 64 KiB page whose base is
+     * readable, invisible to a query at the 64 KiB boundary. Reject any range
+     * crossing one before the bitmap or demand-commit path can touch it. */
+    if (vm_guard_range_has(e, e + size - 1u)) return 0;
     /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
      * demand-commit fault handler seeds it, but regions the host commits
      * directly (the D3D12 backend's VRAM window never faults) start unseeded
