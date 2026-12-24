@@ -2507,6 +2507,9 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
     case RSX_BE_FMT_R16G16B16A16F: *bpp = 8;  return VK_FORMAT_R16G16B16A16_SFLOAT;
     case RSX_BE_FMT_R32F:          *bpp = 4;  return VK_FORMAT_R32_SFLOAT;
     case RSX_BE_FMT_R32G32B32A32F: *bpp = 16; return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case RSX_BE_FMT_R8_SNORM:      *bpp = 1;  return VK_FORMAT_R8_SNORM;
+    case RSX_BE_FMT_R8G8_SNORM:    *bpp = 2;  return VK_FORMAT_R8G8_SNORM;
+    case RSX_BE_FMT_R8G8B8A8_SNORM:*bpp = 4;  return VK_FORMAT_R8G8B8A8_SNORM;
     case RSX_BE_FMT_BC1:           *bpp = 8;  return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;  /* per block */
     case RSX_BE_FMT_BC2:           *bpp = 16; return VK_FORMAT_BC2_UNORM_BLOCK;
     case RSX_BE_FMT_BC3:           *bpp = 16; return VK_FORMAT_BC3_UNORM_BLOCK;
