@@ -103,6 +103,7 @@ typedef struct {
     int n_depth_readback;
     u32 color_w, color_h;         /* size of the last colour surface created */
     float vp_xf[8];               /* viewport epilogue after the VS constants */
+    char last_ps[4096];           /* pixel shader source of the last pipeline */
 } StubState;
 
 static StubState stub;
@@ -194,6 +195,7 @@ static u32 stub_pipeline_create(void* u, const char* vs, const char* ps,
     stub.n_pipeline_create++;
     stub.pipeline_rt_count = rt_count;
     stub.pipeline_rs = *rs;
+    snprintf(stub.last_ps, sizeof stub.last_ps, "%s", ps);
     return stub_handle();
 }
 
@@ -406,8 +408,11 @@ static const rsx_draw_backend g_stub_backend = {
 #define M_DRAW_ARRAYS         0x1814
 #define M_INLINE_ARRAY        0x1818
 #define M_TEX_UNIT            0x1A00   /* + unit * 0x20 */
+#define M_ALPHA_TEST_ENABLE   0x0304
+#define M_ALPHA_FUNC          0x0308
 #define M_STENCIL_FUNC_REF    0x0334
 #define M_DEPTH_BOUNDS_ENABLE 0x0380
+#define M_FP_OFFSET           0x08E4
 #define M_DEPTH_BOUNDS_MIN    0x0384
 #define M_DEPTH_BOUNDS_MAX    0x0388
 #define M_CLEAR_BUFFERS       0x1D94
@@ -3034,6 +3039,31 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* The built-in pixel shader is used when no fragment program is resident,
+ * and it must still obey the alpha test: a title can render with fixed
+ * function colours and alpha-test cutouts at the same time. */
+static void test_fixed_function_alpha_test(void)
+{
+    printf("-- fixed-function alpha test\n");
+    engine_up();
+    m(M_FP_OFFSET, 0u);                 /* no guest fragment program */
+    m(M_ALPHA_TEST_ENABLE, 1u);
+    m(M_ALPHA_FUNC, 0x0204u);           /* GREATER */
+    const int before = stub.n_pipeline_create;
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == before + 1 && stub.n_draw == 1,
+          "fixed-function draw builds and executes a pipeline");
+    CHECK(strstr(stub.last_ps, "fp_alpha.x") != NULL &&
+          strstr(stub.last_ps, "discard;") != NULL,
+          "fixed-function pipeline applies the alpha test\n%s", stub.last_ps);
+    m(M_ALPHA_FUNC, 0x0207u);           /* ALWAYS */
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == before + 2 &&
+          strstr(stub.last_ps, "discard;") == NULL,
+          "ALWAYS leaves the fixed-function output untested");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3091,6 +3121,7 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_fixed_function_alpha_test();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",
