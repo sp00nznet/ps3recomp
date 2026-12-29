@@ -1245,6 +1245,47 @@ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32
     g.surfaces[slot].feedback_pass = 0;   /* a shared own-target copy no longer shows the target */
 }
 
+/* A texture smaller than the surface at its address, with the same pitch, is
+ * the surface's top left corner. (Tokyo Jungle's pause menu leaves a 1280x720
+ * surface where the game then keeps a 640x360 blur; sampled whole, the blur is
+ * half size next to an old picture, on every later frame.) Such reads get a
+ * copy of that corner, made again only after the surface was written. */
+#define ENG_MAX_CORNERS 16
+static struct { u32 source, w, h, handle, last_use; rsx_be_format fmt; u64 serial; } s_corner[ENG_MAX_CORNERS];
+static u32 eng_surface_corner(const eng_surface* s, u32 w, u32 h, u32 pitch)
+{
+    if (!g.be->copy_region || s->dummy_colour_target ||
+        !w || !h || w > s->w || h > s->h || (w == s->w && h == s->h) || pitch != s->pitch || !pitch)
+        return 0;
+    u32 at = 0;
+    for (u32 i = 0; i < ENG_MAX_CORNERS; i++) {
+        if (s_corner[i].handle && s_corner[i].source == s->handle && s_corner[i].w == w && s_corner[i].h == h) {
+            at = i; break;
+        }
+        if (s_corner[i].last_use < s_corner[at].last_use) at = i;
+    }
+    const int kept = s_corner[at].handle && s_corner[at].source == s->handle &&
+                     s_corner[at].w == w && s_corner[at].h == h && s_corner[at].fmt == s->fmt;
+    if (!kept) {
+        if (s_corner[at].handle) g.be->color_target_release(g.be->user, s_corner[at].handle);
+        memset(&s_corner[at], 0, sizeof s_corner[at]);
+        const u32 n = g.be->color_target_create(g.be->user, s->fmt, w, h, NULL, 0);
+        if (!n) return 0;
+        s_corner[at].handle = n; s_corner[at].source = s->handle;
+        s_corner[at].w = w; s_corner[at].h = h; s_corner[at].fmt = s->fmt;
+        static u32 logs = 0;
+        if (PS3_LOG_FIRST(logs, 16))
+            fprintf(stderr, "[rsx engine] surface %u:0x%08X %ux%u read as %ux%u\n",
+                    s->location, s->offset, s->w, s->h, w, h);
+    }
+    if (!kept || !s->color_serial || s_corner[at].serial != s->color_serial) {
+        if (!g.be->copy_region(g.be->user, s->handle, 0, 0, s_corner[at].handle, 0, 0, w, h)) return 0;
+        s_corner[at].serial = s->color_serial;
+    }
+    s_corner[at].last_use = g.frames;
+    return s_corner[at].handle;
+}
+
 /* An exact 1:1 copy of 32-bit pixels between two A8R8G8B8 colour surfaces
  * (NV3089 SRCCOPY at unit scale), done on the GPU in command order instead of
  * guest_read -> CPU copy -> guest_wrote. Tokyo Jungle copies each finished
@@ -3273,11 +3314,12 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             continue;
         }
         if (sampled >= 0) {
+            const u32 corner = eng_surface_corner(&g.surfaces[sampled], t.width, t.height, t.pitch);
+            const u32 from = corner ? corner : g.surfaces[sampled].handle;
             const u32 view = g.be->surface_view
-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
-                                     t.remap & 0xFFFFu, t.format)
+                ? g.be->surface_view(g.be->user, from, t.remap & 0xFFFFu, t.format)
                 : 0;
-            textures[u] = view ? view : g.surfaces[sampled].handle;
+            textures[u] = view ? view : from;
             continue;
         }
         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
@@ -4364,6 +4406,9 @@ void rsx_draw_engine_shutdown(void)
         if (g.textures[i].handle) g.be->texture_release(g.be->user, g.textures[i].handle);
     for (u32 i = 0; i < g.n_pipelines; i++)
         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
+    for (u32 i = 0; i < ENG_MAX_CORNERS; i++)
+        if (s_corner[i].handle) g.be->color_target_release(g.be->user, s_corner[i].handle);
+    memset(s_corner, 0, sizeof s_corner);
     for (u32 i = 0; i < g.n_surfaces; i++) {
         if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
