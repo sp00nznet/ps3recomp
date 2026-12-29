@@ -319,6 +319,10 @@ that from the ELF path and accept `PS3_VFS_ROOT` as an override:
 PS3_VFS_ROOT=/path/to/game-files ./build/my_game path/to/EBOOT.elf
 ```
 
+`PS3_MODS_ROOT` names a folder of replacement game files, one folder per mod,
+laid out like the title's `USRDIR`. The title reads a mod's file in place of its
+own, which is never changed (Linux and macOS; see `runtime/syscalls/vfs_mods.h`).
+
 You'll see:
 - `[init]` messages as the runtime initializes (VM, syscalls, HLE modules)
 - `[HLE]` messages as PS3 API functions are called
