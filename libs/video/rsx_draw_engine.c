@@ -4151,7 +4151,18 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             u32 rc[4];
             const int part = eng_clear_rect(&sf, s->w, s->h, rc);
             if (!part) continue;
-            if (part == 2 && g.be->clear_color_rect) {
+            /* CLEAR_SURFACE names the channels it clears. Tokyo Jungle's pause
+             * menu draws its map and then clears only the alpha; as a clear of
+             * all four that left a white screen. */
+            const u32 channels = ((mask & RSX_CLEAR_COLOR_R) ? 1u : 0u) | ((mask & RSX_CLEAR_COLOR_G) ? 2u : 0u) |
+                                 ((mask & RSX_CLEAR_COLOR_B) ? 4u : 0u) | ((mask & RSX_CLEAR_COLOR_A) ? 8u : 0u);
+            if (channels != 15u && g.be->clear_color_channels &&
+                g.be->clear_color_channels(g.be->user, s->handle, rgba, channels, rc[0], rc[1], rc[2], rc[3])) {
+                static u32 logs = 0;
+                if (PS3_LOG_FIRST(logs, 8))
+                    fprintf(stderr, "[rsx engine] clear of surface %u:0x%08X limited to channels 0x%X (RGBA = 1248)\n",
+                            s->location, s->offset, channels);
+            } else if (part == 2 && g.be->clear_color_rect) {
                 eng_log_rect_clear("colour", rc, s->w, s->h);
                 g.be->clear_color_rect(g.be->user, s->handle, rgba,
                                        rc[0], rc[1], rc[2], rc[3]);

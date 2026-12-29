@@ -5224,6 +5224,113 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
 }
 
+/* Clear some channels of a colour target: a triangle over the rectangle with
+ * a colour write mask, since Vulkan's own clears write every channel. The
+ * colour arrives as blend constants. Returns 0 when it cannot be done. */
+static VkPipeline s_clear_pipe[8][16];
+static int s_clear_failed;
+static VkPipeline vk_eng_clear_pipeline(VkFormat fmt, VkRenderPass rp, u32 channels)
+{
+    const int fi = vk_eng_rt_index(fmt);
+    if (fi < 0 || fi >= 8 || s_clear_failed || !s_g.pipe_layout) return VK_NULL_HANDLE;
+    VkPipeline* p = &s_clear_pipe[fi][channels];
+    if (*p) return *p;
+    static const char vs_src[] =
+        "float4 main(uint id : SV_VertexID) : SV_Position {\n"
+        "  return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
+    static const char ps_src[] = "float4 main() : SV_Target0 { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+    VkShaderModule mod[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    memcpy(s_g.hlsl, vs_src, sizeof vs_src);
+    mod[0] = vk_guest_module("masked clear vs", RSX_SHADER_STAGE_VERTEX);
+    memcpy(s_g.hlsl, ps_src, sizeof ps_src);
+    mod[1] = vk_guest_module("masked clear ps", RSX_SHADER_STAGE_FRAGMENT);
+    if (mod[0] && mod[1]) {
+        VkPipelineShaderStageCreateInfo st[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mod[0], .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = mod[1], .pName = "main" } };
+        VkPipelineVertexInputStateCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+        VkPipelineInputAssemblyStateCreateInfo ia = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+        VkPipelineViewportStateCreateInfo vps = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .scissorCount = 1 };
+        VkPipelineRasterizationStateCreateInfo ras = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.0f };
+        VkPipelineMultisampleStateCreateInfo ms = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+        VkPipelineDepthStencilStateCreateInfo ds = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+        VkPipelineColorBlendAttachmentState cba = {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR, .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = channels };            /* same bits as VkColorComponentFlags */
+        VkPipelineColorBlendStateCreateInfo cb = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba };
+        VkDynamicState dyn[3] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+        VkPipelineDynamicStateCreateInfo dy = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 3, .pDynamicStates = dyn };
+        VkGraphicsPipelineCreateInfo gci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
+            .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+            .layout = s_g.pipe_layout, .renderPass = rp, .subpass = 0 };
+        if (pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, p) != VK_SUCCESS)
+            *p = VK_NULL_HANDLE;
+    }
+    for (int i = 0; i < 2; i++) if (mod[i]) pvkDestroyShaderModule(s_vk.device, mod[i], NULL);
+    if (!*p) { s_clear_failed = 1; VK_LOG("engine: no masked clears; they clear every channel\n"); }
+    return *p;
+}
+
+static int vk_eng_clear_color_channels(void* user, u32 surface, const float rgba[4], u32 channels,
+                                       u32 x, u32 y, u32 cw, u32 ch)
+{
+    (void)user;
+    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+    if (!o || !s_vk.device || !vk_eng_rt_blendable(o->fmt)) return 0;
+    const u32 S = vk_osc(o), w = o->w * S, h = o->h * S;
+    if (x >= o->w || y >= o->h) return 1;
+    if (cw > o->w - x) cw = o->w - x;
+    if (ch > o->h - y) ch = o->h - y;
+    VkImageView dview = vk_eng_scratch_depth(w, h);
+    VkRenderPass rp = vk_eng_render_pass(o->fmt, 1);
+    if (!dview || !rp) return 0;
+    VkPipeline pipe = vk_eng_clear_pipeline(o->fmt, rp, channels & 15u);
+    VkFramebuffer fb = vk_eng_framebuffer(rp, &surface, 1, dview, 0xFFFFFFFFu, w, h);
+    if (!pipe || !fb) return 0;
+    const int batched = vk_eb_active();
+    if (batched ? (!s_eb_pending && vk_begin()) : vk_begin()) return 0;
+    vk_cmd_after_everything(s_vk.cmd);
+    vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                  .renderPass = rp, .framebuffer = fb, .renderArea = { { 0, 0 }, { w, h } } };
+    VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+    VkRect2D sc = { { (int32_t)(x * S), (int32_t)(y * S) }, { cw * S, ch * S } };
+    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    pvkCmdSetViewport(s_vk.cmd, 0, 1, &vp);
+    pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
+    pvkCmdSetBlendConstants(s_vk.cmd, rgba);
+    pvkCmdDraw(s_vk.cmd, 3, 1, 0, 0);
+    pvkCmdEndRenderPass(s_vk.cmd);
+    if (batched) vk_eb_recorded();
+    else vk_submit_and_wait();
+    return 1;
+}
+
 static const rsx_draw_backend s_vk_engine_backend = {
     .user                 = NULL,
     .init                 = vk_eng_init,
@@ -5240,6 +5347,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .depth_snapshot       = vk_eng_depth_snapshot,
     .depth_as_color       = vk_eng_depth_as_color,
     .copy_region          = vk_eng_copy_region,
+    .clear_color_channels = vk_eng_clear_color_channels,
     .color_snapshot       = vk_eng_color_snapshot,
     .pipeline_create      = vk_eng_pipeline_create,
     .pipeline_release     = vk_eng_pipeline_release,
@@ -5541,6 +5649,11 @@ void rsx_vulkan_backend_shutdown(void)
         vk_destroy_image(&s_vk.depth);
         vk_post_aa_shutdown();
         vk_dac_shutdown();
+        for (u32 f = 0; f < 8; f++)
+            for (u32 c = 0; c < 16; c++)
+                if (s_clear_pipe[f][c]) pvkDestroyPipeline(s_vk.device, s_clear_pipe[f][c], NULL);
+        memset(s_clear_pipe, 0, sizeof s_clear_pipe);
+        s_clear_failed = 0;
         vk_rs_shutdown();
         vk_destroy_image(&s_vk.color);
         vk_destroy_buffer(&s_vk.vertices);

@@ -330,6 +330,12 @@ typedef struct rsx_draw_backend {
      * engine's rsx_draw_engine_gpu_copy always returns 0. */
     int  (*copy_region)(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy,
                         u32 w, u32 h);
+
+    /* Optional. clear_color_rect for some of the channels only: bits 1, 2, 4
+     * and 8 of `channels` are red, green, blue and alpha. Returns 1, or 0 when
+     * it cannot (nothing done). NULL or 0: the engine clears all four. */
+    int  (*clear_color_channels)(void* user, u32 surface, const float rgba[4], u32 channels,
+                                 u32 x, u32 y, u32 w, u32 h);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
