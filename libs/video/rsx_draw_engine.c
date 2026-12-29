@@ -1611,14 +1611,30 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
     const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
     if (!src) { *readable = 0; return 0; }
     u64 hash = 1469598103934665603ull;
-    for (u32 i = 0; i + 64 <= span; i += ENG_TEXHASH_STRIDE)
-        for (u32 k = 0; k < 64; k += 8) {
-            u64 word;
-            memcpy(&word, src + i + k, sizeof(word));
-            hash = (hash ^ word) * 1099511628211ull;
+    if (span < 64) {
+        for (u32 i = 0; i < span; i++) hash = (hash ^ src[i]) * 1099511628211ull;
+        *readable = 1;
+        return hash;
+    }
+    /* Four lanes, as in the full hash. The blocks are too far apart for the
+     * hardware to fetch ahead, so ask for them. */
+    u64 h[4] = { hash, hash ^ 1, hash ^ 2, hash ^ 3 };
+    for (u32 i = 0;; i += ENG_TEXHASH_STRIDE) {
+        const int last = i + 64 > span;
+        const u8* p = src + (last ? span - 64 : i);
+        if (!last && span - i > 6u * ENG_TEXHASH_STRIDE)
+            __builtin_prefetch(p + 6u * ENG_TEXHASH_STRIDE);
+        for (u32 k = 0; k < 64; k += 32) {
+            u64 w[4];
+            memcpy(w, p + k, sizeof w);
+            h[0] = (h[0] ^ w[0]) * 1099511628211ull;
+            h[1] = (h[1] ^ w[1]) * 1099511628211ull;
+            h[2] = (h[2] ^ w[2]) * 1099511628211ull;
+            h[3] = (h[3] ^ w[3]) * 1099511628211ull;
         }
-    for (u32 i = span > 64 ? span - 64 : 0; i < span; i++)
-        hash = (hash ^ src[i]) * 1099511628211ull;
+        if (last) break;
+    }
+    for (int k = 0; k < 4; k++) { hash ^= h[k] ^ (h[k] >> 32); hash *= 1099511628211ull; }
     *readable = 1;
     return hash;
 }
@@ -1786,8 +1802,11 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
              * small texture, or after a write the engine saw. */
             int readable = 0;
             u64 hash = e->content_hash;
-            const u64 sparse = eng_texture_sparse_hash(location, offset, span,
-                                                       &readable);
+            /* A small texture is hashed in full below whatever this says. */
+            const int small = span <= ENG_TEXHASH_SMALL && !e->rewritten;
+            if (small) readable = 1;
+            const u64 sparse = small ? e->sparse_hash :
+                eng_texture_sparse_hash(location, offset, span, &readable);
             /* The engine just stored a surface or depth target over these
              * bytes: they are new, so upload without hashing them all. The
              * stored hash becomes unknown and the next ordinary check
