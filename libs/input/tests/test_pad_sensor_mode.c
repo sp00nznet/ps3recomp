@@ -31,6 +31,7 @@ static unsigned pad_button(u32 ea, int k)
 
 int main(void)
 {
+    setenv("PS3RECOMP_PAD_THREAD", "0", 1);   /* poll where the test asks (the thread: test_pad_thread.c) */
     setenv("PS3_PAD_SDL", "0", 1);
     setenv("PAD_ALWAYS_CHANGE", "1", 1);   /* a packet on every read */
     vm_base = mmap(NULL, 1u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
