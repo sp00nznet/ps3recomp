@@ -3034,6 +3034,124 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* ---- a texture on the corner of a surface, masked clears, stale targets --- */
+static struct { int n; u32 src, dst, w, h; } g_copy;
+static int stub_copy_region(void* u, u32 src, u32 sx, u32 sy, u32 dst, u32 dx, u32 dy, u32 w, u32 h)
+{
+    (void)u;
+    if (sx || sy || dx || dy) return 0;
+    g_copy.n++; g_copy.src = src; g_copy.dst = dst; g_copy.w = w; g_copy.h = h;
+    return 1;
+}
+
+static void test_surface_corner(void)
+{
+    printf("-- a texture smaller than the surface at its address\n");
+    static rsx_draw_backend be;
+    be = g_stub_backend;
+    be.copy_region = stub_copy_region;
+    for (int with = 1; with >= 0; with--) {
+        engine_up_with(with ? &be : &g_stub_backend);
+        memset(&g_copy, 0, sizeof g_copy);
+        m(M_COLOR_A_PITCH, 256u * 4u);
+        m(M_CLEAR_BUFFERS, 0xF0u);
+        const u32 whole = stub.last_created_color;
+        m(M_COLOR_A_OFFSET, 0x90000u);
+        bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+        m(M_TEX_UNIT + 0x18, (128u << 16) | 128u);
+        m(0x1840u, (1u << 20) | (256u * 4u));          /* control3: depth, pitch */
+        draw_triangle();
+        if (!with) {
+            CHECK(stub.bound_tex[0] == whole, "without copy_region the surface itself is read");
+            engine_down();
+            continue;
+        }
+        CHECK(g_copy.n == 1 && g_copy.src == whole && g_copy.w == 128u && g_copy.h == 128u &&
+              stub.bound_tex[0] == g_copy.dst && g_copy.dst != whole,
+              "a 128x128 read of a 256x256 surface gets a copy of its corner (%d copies)", g_copy.n);
+        draw_triangle();
+        CHECK(g_copy.n == 1, "an unchanged surface is not copied again (%d)", g_copy.n);
+        m(M_COLOR_A_OFFSET, 0x40000u);
+        m(M_CLEAR_BUFFERS, 0xF0u);
+        m(M_COLOR_A_OFFSET, 0x90000u);
+        draw_triangle();
+        CHECK(g_copy.n == 2, "a surface written since is copied again (%d)", g_copy.n);
+        m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+        draw_triangle();
+        CHECK(g_copy.n == 2 && stub.bound_tex[0] == whole, "a read of the whole surface is not a copy");
+        const u32 corner = g_copy.dst;
+        engine_down();
+        CHECK(!stub.alive[corner], "shutdown releases the copy");
+    }
+}
+
+static struct { int n; u32 channels, x, y, w, h; } g_masked;
+static int g_masked_ok;
+static int stub_clear_channels(void* u, u32 s, const float rgba[4], u32 channels,
+                               u32 x, u32 y, u32 w, u32 h)
+{
+    (void)u; (void)s; (void)rgba;
+    g_masked.n++; g_masked.channels = channels;
+    g_masked.x = x; g_masked.y = y; g_masked.w = w; g_masked.h = h;
+    return g_masked_ok;
+}
+
+static void test_clear_channels(void)
+{
+    printf("-- clears of some colour channels\n");
+    static rsx_draw_backend be;
+    be = g_stub_backend;
+    be.clear_color_channels = stub_clear_channels;
+    engine_up_with(&be);
+    memset(&g_masked, 0, sizeof g_masked);
+    g_masked_ok = 1;
+    m(M_CLEAR_BUFFERS, 0x80u);
+    CHECK(g_masked.n == 1 && g_masked.channels == 8u && g_masked.w == 256u && g_masked.h == 256u &&
+          stub.n_clear_color == 0, "an alpha clear clears alpha only (channels %u)", g_masked.channels);
+    m(M_CLEAR_BUFFERS, 0x10u);
+    CHECK(g_masked.n == 2 && g_masked.channels == 1u, "a red clear clears red only (channels %u)",
+          g_masked.channels);
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    CHECK(g_masked.n == 2 && stub.n_clear_color == 1, "a clear of all four is a plain clear");
+    g_masked_ok = 0;
+    m(M_CLEAR_BUFFERS, 0x80u);
+    CHECK(g_masked.n == 3 && stub.n_clear_color == 2, "a backend that cannot falls back to all four");
+    engine_down();
+    engine_up();
+    m(M_CLEAR_BUFFERS, 0x80u);
+    CHECK(stub.n_clear_color == 1, "without the member the clear is a plain one");
+    engine_down();
+}
+
+static void test_stale_additive(void)
+{
+    printf("-- additive draws onto last frame's picture\n");
+    engine_up();
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    draw_triangle();
+    rsx_draw_engine_present();
+    m(NV4097_SET_BLEND_ENABLE, 1u);
+    m(NV4097_SET_BLEND_FUNC_SFACTOR, 0x03020302u);     /* SRC_ALPHA */
+    m(NV4097_SET_BLEND_FUNC_DFACTOR, 0x00010001u);     /* ONE */
+    const int before = stub.n_draw;
+    draw_triangle();
+    CHECK(stub.n_draw == before + 1 && !stub.pipeline_rs.blend_enable,
+          "the first additive draw of a frame replaces what the last frame left");
+    draw_triangle();
+    CHECK(stub.pipeline_rs.blend_enable, "the next one adds to it");
+    engine_down();
+    engine_up();
+    draw_triangle();
+    rsx_draw_engine_present();
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    m(NV4097_SET_BLEND_ENABLE, 1u);
+    m(NV4097_SET_BLEND_FUNC_SFACTOR, 0x03020302u);
+    m(NV4097_SET_BLEND_FUNC_DFACTOR, 0x00010001u);
+    draw_triangle();
+    CHECK(stub.pipeline_rs.blend_enable, "after a clear the first one adds");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3091,6 +3209,9 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_surface_corner();
+    test_clear_channels();
+    test_stale_additive();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",
