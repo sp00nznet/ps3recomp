@@ -968,14 +968,22 @@ static int vk_begin(void)
  * publishes a guest completion without waiting (rsx_vulkan_backend_kick).
  * After Deftones565/Tokyojunglevulkan patch 0080 (MIT), rewritten for this
  * backend's batching. */
-#define VK_KICK_MAX 4
+/* Tokyo Jungle kicks ~37 times a Survival frame. With 4 buffers the recording
+ * thread stopped at most of them until the GPU had finished the oldest, ~5 ms
+ * a frame on a Steam Deck. PS3RECOMP_VK_KICK_BUFFERS=2..64 uses fewer.
+ * PS3RECOMP_VK_KICK_MIN=<n>: a guest completion kicks only once n draws are
+ * waiting (default 12). PS3RECOMP_VK_KICK_STATS=1: log what kicks cost. */
+#define VK_KICK_MAX 64
 static struct {
     int             ready;
     int             cur;                 /* cb[cur] is s_vk.cmd */
     VkCommandBuffer cb[VK_KICK_MAX];
     VkFence         fence[VK_KICK_MAX];
     int             pending[VK_KICK_MAX];
-    u32             since, every;
+    u32             since, every, min, buffers;
+    int             stats;
+    double          t_submit, t_wait, t_full;
+    unsigned long long waits;
     unsigned long long kicks;
 } s_kick;
 
@@ -987,8 +995,25 @@ static int vk_kick_on(void)
         on = e && e[0] == '1';
         const char* d = getenv("PS3RECOMP_VK_KICK_DRAWS");
         s_kick.every = d && atoi(d) > 0 ? (u32)atoi(d) : 48u;
+        const char* b = getenv("PS3RECOMP_VK_KICK_BUFFERS");
+        s_kick.buffers = b && atoi(b) >= 2 && atoi(b) <= VK_KICK_MAX ? (u32)atoi(b) : VK_KICK_MAX;
+        const char* m = getenv("PS3RECOMP_VK_KICK_MIN");
+        s_kick.min = m && atoi(m) > 0 ? (u32)atoi(m) : 12u;
+        const char* st = getenv("PS3RECOMP_VK_KICK_STATS");
+        s_kick.stats = st && st[0] == '1';
     }
     return on;
+}
+
+static double vk_kick_now(void)
+{
+#ifdef _WIN32
+    return 0.0;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec * 1e-6;
+#endif
 }
 
 static void vk_kick_wait_all(void)
@@ -1008,8 +1033,10 @@ static int vk_submit_and_wait(void)
                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
     VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
+    const double kick_t0 = s_kick.stats ? vk_kick_now() : 0.0;
     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     vk_kick_wait_all();                  /* buffers kicked before this one */
+    if (s_kick.stats) s_kick.t_full += vk_kick_now() - kick_t0;
     return 0;
 }
 
@@ -5144,16 +5171,29 @@ static void vk_kick(void)
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
     pvkResetFences(s_vk.device, 1, &s_vk.fence);
+    const double t0 = s_kick.stats ? vk_kick_now() : 0.0;
     if (vk_queue_submit(&si, s_vk.fence) != VK_SUCCESS) {
         VK_LOG("vkQueueSubmit (kick) failed\n");
         return;
     }
+    const double t1 = s_kick.stats ? vk_kick_now() : 0.0;
     s_kick.pending[s_kick.cur] = 1;
     s_kick.kicks++;
-    const int nx = (s_kick.cur + 1) % VK_KICK_MAX;
+    const int nx = (s_kick.cur + 1) % (int)(s_kick.buffers ? s_kick.buffers : VK_KICK_MAX);
     if (s_kick.pending[nx]) {            /* the oldest: reuse it once done */
+        if (s_kick.stats && pvkWaitForFences(s_vk.device, 1, &s_kick.fence[nx], VK_TRUE, 0) != VK_SUCCESS)
+            s_kick.waits++;
         pvkWaitForFences(s_vk.device, 1, &s_kick.fence[nx], VK_TRUE, UINT64_MAX);
         s_kick.pending[nx] = 0;
+    }
+    if (s_kick.stats) {
+        s_kick.t_submit += t1 - t0;
+        s_kick.t_wait += vk_kick_now() - t1;
+        if ((s_kick.kicks & 0xFFFu) == 0) {
+            VK_LOG("kicks: 4096, submit %.0f ms, %llu waited for the oldest buffer %.0f ms, full waits %.0f ms\n",
+                   s_kick.t_submit, s_kick.waits, s_kick.t_wait, s_kick.t_full);
+            s_kick.t_submit = s_kick.t_wait = s_kick.t_full = 0.0; s_kick.waits = 0;
+        }
     }
     s_kick.cur = nx;
     s_vk.cmd = s_kick.cb[nx];
@@ -5705,7 +5745,7 @@ static double vk_hold_now(void)
  * A no-op unless PS3RECOMP_VK_KICK=1. Returns the kicks so far. */
 unsigned long long rsx_vulkan_backend_kick(void)
 {
-    if (s_vk.device) vk_kick();
+    if (s_vk.device && (!vk_kick_on() || s_kick.since >= s_kick.min)) vk_kick();
     return s_kick.kicks;
 }
 
