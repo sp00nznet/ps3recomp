@@ -432,10 +432,21 @@ int rsx_vertex_remap_build(
         remap->occurrence_capacity = count;
     }
 
-    if (count > UINT_MAX / 2u)
+    if (count > UINT_MAX / 8u)
         return 0;
+    /* Most index lists cover a small run of ids over one base: the id then is
+     * the slot, with no hashing and no collisions. */
+    u32 id_min = refs[0].vertex_id, id_max = id_min;
+    int one_base = 1;
+    for (u32 i = 1; i < count; i++) {
+        const u32 id = refs[i].vertex_id;
+        if (id < id_min) id_min = id;
+        if (id > id_max) id_max = id;
+        one_base &= refs[i].base_index == refs[0].base_index;
+    }
+    const int direct = one_base && id_max - id_min < count * 4u;
     u32 slot_capacity = 16u;
-    const u32 required_slots = count * 2u;
+    const u32 required_slots = direct ? id_max - id_min + 1u : count * 2u;
     while (slot_capacity < required_slots) {
         if (slot_capacity > UINT_MAX / 2u)
             return 0;
@@ -461,7 +472,28 @@ int rsx_vertex_remap_build(
     }
 
     u32 unique = 0;
-    const u32 mask = remap->slot_capacity - 1u;
+    if (direct) {
+        rsx_vertex_remap_slot* const slots = remap->slots;
+        u32* const map = remap->occurrence_to_unique;
+        const u32 generation = remap->generation;
+        for (u32 occurrence = 0; occurrence < count; occurrence++) {
+            const rsx_vertex_ref ref = refs[occurrence];
+            rsx_vertex_remap_slot* slot = &slots[ref.vertex_id - id_min];
+            if (slot->generation != generation) {
+                slot->generation = generation;
+                slot->value = unique;
+                refs[unique] = ref;
+                map[occurrence] = unique++;
+            } else {
+                map[occurrence] = slot->value;
+            }
+        }
+        *unique_count = unique;
+        return 1;
+    }
+    /* This draw's size, not the largest one so far: the generation already
+     * retires older entries, and a small table stays in the cache. */
+    const u32 mask = slot_capacity - 1u;
     for (u32 occurrence = 0; occurrence < count; occurrence++) {
         const rsx_vertex_ref ref = refs[occurrence];
         const u64 key = ((u64)ref.base_index << 32) | ref.vertex_id;

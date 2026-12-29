@@ -1572,6 +1572,19 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     if (!src) { *readable = 0; return 0; }
     u64 hash = 1469598103934665603ull;
     u32 i = 0;
+    /* Four independent lanes: one chain waits for each multiply in turn. */
+    if (span >= 64) {
+        u64 h[4] = { hash, hash ^ 1, hash ^ 2, hash ^ 3 };
+        for (; i + 32 <= span; i += 32) {
+            u64 w[4];
+            memcpy(w, src + i, sizeof w);
+            h[0] = (h[0] ^ w[0]) * 1099511628211ull;
+            h[1] = (h[1] ^ w[1]) * 1099511628211ull;
+            h[2] = (h[2] ^ w[2]) * 1099511628211ull;
+            h[3] = (h[3] ^ w[3]) * 1099511628211ull;
+        }
+        for (int k = 0; k < 4; k++) { hash ^= h[k] ^ (h[k] >> 32); hash *= 1099511628211ull; }
+    }
     for (; i + 8 <= span; i += 8) {
         u64 word;
         memcpy(&word, src + i, sizeof(word));

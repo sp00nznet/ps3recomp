@@ -2596,8 +2596,16 @@ static void vk_dump_ppm(const unsigned char* rgba)
     FILE* f = fopen(s_vk.dump_path, "wb");
     if (!f) { VK_LOG("cannot open %s for the frame dump\n", s_vk.dump_path); return; }
     fprintf(f, "P6\n%u %u\n255\n", s_vk.width, s_vk.height);
-    for (size_t i = 0; i < (size_t)s_vk.width * s_vk.height; i++)
-        fwrite(rgba + i * 4, 1, 3, f);
+    /* One write a frame: a locked fwrite per pixel took longer than drawing. */
+    const size_t pixels = (size_t)s_vk.width * s_vk.height;
+    unsigned char* rgb = (unsigned char*)malloc(pixels * 3);
+    if (rgb) {
+        for (size_t i = 0; i < pixels; i++) {
+            rgb[i * 3] = rgba[i * 4]; rgb[i * 3 + 1] = rgba[i * 4 + 1]; rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        fwrite(rgb, 3, pixels, f);
+        free(rgb);
+    }
     fclose(f);
 }
 
