@@ -885,6 +885,55 @@ static int vk_begin(void)
     return 0;
 }
 
+/* GPU kicks (PS3RECOMP_VK_KICK=1, opt-in). A draw batch reached the GPU only
+ * when something needed a result (a guest completion, a readback, a present,
+ * a destroy): the GPU then ran a whole burst while the recording thread
+ * waited, and idled (and clocked down) in between. A kick submits what the
+ * open batch has recorded so far WITHOUT waiting and carries on recording in
+ * the next of VK_KICK_MAX command buffers, each with its own fence (the
+ * oldest is waited on before it is reused). The batch stays logically open:
+ * its rings, staging, descriptor pool and deferred destroys are still only
+ * recycled after the full wait in vk_eng_flush, and vk_submit_and_wait waits
+ * for every kicked buffer too, so nothing a kicked buffer reads is reused
+ * early and "everything before is complete" still holds after any wait. One
+ * queue, submission order, and a full barrier at the start of each new
+ * buffer keep the GPU's order as before. Kicks happen every
+ * PS3RECOMP_VK_KICK_DRAWS batched draws (default 48) and when the bridge
+ * publishes a guest completion without waiting (rsx_vulkan_backend_kick).
+ * After Deftones565/Tokyojunglevulkan patch 0080 (MIT), rewritten for this
+ * backend's batching. */
+#define VK_KICK_MAX 4
+static struct {
+    int             ready;
+    int             cur;                 /* cb[cur] is s_vk.cmd */
+    VkCommandBuffer cb[VK_KICK_MAX];
+    VkFence         fence[VK_KICK_MAX];
+    int             pending[VK_KICK_MAX];
+    u32             since, every;
+    unsigned long long kicks;
+} s_kick;
+
+static int vk_kick_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3RECOMP_VK_KICK");
+        on = e && e[0] == '1';
+        const char* d = getenv("PS3RECOMP_VK_KICK_DRAWS");
+        s_kick.every = d && atoi(d) > 0 ? (u32)atoi(d) : 48u;
+    }
+    return on;
+}
+
+static void vk_kick_wait_all(void)
+{
+    for (int i = 0; i < VK_KICK_MAX; i++)
+        if (s_kick.pending[i]) {
+            pvkWaitForFences(s_vk.device, 1, &s_kick.fence[i], VK_TRUE, UINT64_MAX);
+            s_kick.pending[i] = 0;
+        }
+}
+
 static int vk_submit_and_wait(void)
 {
     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
@@ -893,6 +942,7 @@ static int vk_submit_and_wait(void)
     VK_CHECK(pvkResetFences(s_vk.device, 1, &s_vk.fence), "vkResetFences");
     VK_CHECK(vk_queue_submit(&si, s_vk.fence), "vkQueueSubmit");
     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    vk_kick_wait_all();                  /* buffers kicked before this one */
     return 0;
 }
 
@@ -4996,6 +5046,36 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
     return 0;
 }
 
+/* Submit the open batch so far without waiting; see s_kick. */
+static void vk_kick(void)
+{
+    s_kick.since = 0;
+    if (!s_kick.ready || !s_eb_pending || !vk_kick_on()) return;
+    if (pvkEndCommandBuffer(s_vk.cmd) != VK_SUCCESS) return;
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                        .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
+    pvkResetFences(s_vk.device, 1, &s_vk.fence);
+    if (vk_queue_submit(&si, s_vk.fence) != VK_SUCCESS) {
+        VK_LOG("vkQueueSubmit (kick) failed\n");
+        return;
+    }
+    s_kick.pending[s_kick.cur] = 1;
+    s_kick.kicks++;
+    const int nx = (s_kick.cur + 1) % VK_KICK_MAX;
+    if (s_kick.pending[nx]) {            /* the oldest: reuse it once done */
+        pvkWaitForFences(s_vk.device, 1, &s_kick.fence[nx], VK_TRUE, UINT64_MAX);
+        s_kick.pending[nx] = 0;
+    }
+    s_kick.cur = nx;
+    s_vk.cmd = s_kick.cb[nx];
+    s_vk.fence = s_kick.fence[nx];
+    pvkResetCommandBuffer(s_vk.cmd, 0);
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    pvkBeginCommandBuffer(s_vk.cmd, &bi);
+    vk_cmd_after_everything(s_vk.cmd);  /* after everything submitted before */
+}
+
 static void vk_eng_flush(void)
 {
     if (!s_eb_pending) return;
@@ -5221,7 +5301,8 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     pvkCmdEndRenderPass(s_vk.cmd);
     if (!batched) { vk_submit_and_wait(); return; }
     s_eb.draws++;
-    if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+    if (++s_eb_pending >= s_eb.max_draws) { vk_eng_flush(); return; }
+    if (vk_kick_on() && ++s_kick.since >= s_kick.every) vk_kick();
 }
 
 static const rsx_draw_backend s_vk_engine_backend = {
@@ -5390,6 +5471,19 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     VK_CHECK(pvkAllocateCommandBuffers(s_vk.device, &cai, &s_vk.cmd), "vkAllocateCommandBuffers");
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VK_CHECK(pvkCreateFence(s_vk.device, &fci, NULL, &s_vk.fence), "vkCreateFence");
+    /* The kick pool (s_kick): cb[0] and its fence are the ones just made. */
+    memset(&s_kick, 0, sizeof s_kick);
+    s_kick.cb[0] = s_vk.cmd; s_kick.fence[0] = s_vk.fence;
+    {
+        VkCommandBufferAllocateInfo kai = cai;
+        kai.commandBufferCount = VK_KICK_MAX - 1;
+        if (pvkAllocateCommandBuffers(s_vk.device, &kai, &s_kick.cb[1]) == VK_SUCCESS) {
+            int ok = 1;
+            for (int i = 1; i < VK_KICK_MAX; i++)
+                if (pvkCreateFence(s_vk.device, &fci, NULL, &s_kick.fence[i]) != VK_SUCCESS) ok = 0;
+            s_kick.ready = ok;
+        }
+    }
     /* The present's own (see vk_state). */
     VK_CHECK(pvkCreateCommandPool(s_vk.device, &pci, NULL, &s_vk.present_pool), "vkCreateCommandPool");
     cai.commandPool = s_vk.present_pool;
@@ -5499,6 +5593,17 @@ static double vk_hold_now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+/* Hand the GPU what the open batch has recorded, without waiting (s_kick).
+ * A no-op unless PS3RECOMP_VK_KICK=1. Returns the kicks so far. */
+unsigned long long rsx_vulkan_backend_kick(void)
+{
+    if (s_vk.device) vk_kick();
+    return s_kick.kicks;
+}
+
+/* Kicks so far (for the bridge's perf line); only reads a counter. */
+unsigned long long rsx_vulkan_backend_kicks(void) { return s_kick.kicks; }
+
 void rsx_vulkan_backend_shutdown(void)
 {
     rsx_vulkan_backend_present_finish();   /* a host that began one and quit */
@@ -5545,7 +5650,12 @@ void rsx_vulkan_backend_shutdown(void)
         vk_destroy_image(&s_vk.color);
         vk_destroy_buffer(&s_vk.vertices);
         vk_destroy_buffer(&s_vk.readback);
-        if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);
+        vk_kick_wait_all();
+        if (s_kick.fence[0]) {           /* s_vk.fence is one of these */
+            for (int i = 0; i < VK_KICK_MAX; i++)
+                if (s_kick.fence[i]) pvkDestroyFence(s_vk.device, s_kick.fence[i], NULL);
+        } else if (s_vk.fence) pvkDestroyFence(s_vk.device, s_vk.fence, NULL);
+        memset(&s_kick, 0, sizeof s_kick);
         if (s_vk.pool)  pvkDestroyCommandPool(s_vk.device, s_vk.pool, NULL);
         for (u32 i = 0; i < VK_PRESENT_SLOTS; i++) {
             if (s_vk.present_fences[i]) pvkDestroyFence(s_vk.device, s_vk.present_fences[i], NULL);
