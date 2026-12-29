@@ -125,6 +125,7 @@ typedef struct {
     int guest_dirty;        /* rendered since guest memory last got a copy   */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
     u8  transfer_dirty;     /* content last replaced by a guest transfer      */
+    u32 wrote_frame;        /* g.frames of the last draw or clear             */
 } eng_surface;
 
 typedef struct {
@@ -2041,6 +2042,7 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
     for (u32 i = 0; i < n_targets; i++) {
         g.surfaces[targets[i]].color_serial = serial;
         g.surfaces[targets[i]].guest_dirty = 1;
+        g.surfaces[targets[i]].wrote_frame = g.frames;
     }
 }
 
@@ -3906,11 +3908,23 @@ static void sink_end(void* user, const rsx_dispatch* r)
      * a moving ghost and a seam at x = 1024 that the PS3 does not show.
      * An additive draw onto a target whose content last came from a guest
      * transfer is therefore drawn without blending. A clear or any draw into
-     * the target ends the state. Evidence: experiments/claude-parity/README.md
-     * "Transfer-dirty blend". */
+     * the target ends the state.
+     * Nor onto a picture left from an earlier frame: what is only ever added to
+     * never fades. TJ draws its minimap into the same atlas last, which ended
+     * the state above, and next frame a stretched minimap was added to the
+     * scene. A title that does build a picture up over several frames this way
+     * can set PS3RECOMP_RSX_STALE_BLEND=1. */
     if (rs.blend_enable && rs.df_rgb == 1u) {
+        static int stale_ok = -1;
+        if (stale_ok < 0) {
+            const char* e = getenv("PS3RECOMP_RSX_STALE_BLEND");
+            stale_ok = e && e[0] == '1';
+        }
         for (u32 k = 0; k < n_targets; k++)
-            if (g.surfaces[targets[k]].transfer_dirty) { rs.blend_enable = 0; break; }
+            if (g.surfaces[targets[k]].transfer_dirty ||
+                (!stale_ok && g.surfaces[targets[k]].wrote_frame != g.frames)) {
+                rs.blend_enable = 0; break;
+            }
     }
     for (u32 k = 0; k < n_targets; k++) g.surfaces[targets[k]].transfer_dirty = 0;
     eng_depth_bounds_prepare(zslot, &rs, targets, n_targets);
