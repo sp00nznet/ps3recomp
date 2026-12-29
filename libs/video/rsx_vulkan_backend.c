@@ -747,9 +747,52 @@ fail:
     vk_box_shutdown();
 }
 
+/* Images and views released while a draw batch is open. They used to flush the
+ * batch, i.e. wait for the whole GPU: Tokyo Jungle replaces its depth-as-colour
+ * copy and the copy's view twice a frame, and those waits were ~30% of the FIFO
+ * thread on a Steam Deck. The batch (and everything kicked from it) may still
+ * use them, so they are destroyed right after the wait in vk_eng_flush.
+ * PS3RECOMP_VK_DEFER_DESTROY=0 goes back to flushing. */
+#define VK_GRAVE_MAX 256
+static vk_image s_grave[VK_GRAVE_MAX];
+static u32 s_grave_n;
+
+static int vk_defer_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3RECOMP_VK_DEFER_DESTROY");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static void vk_destroy_image_now(vk_image* im);
+
+/* Only once nothing submitted or recorded uses them. */
+static void vk_grave_drain(void)
+{
+    const u32 n = s_grave_n;
+    s_grave_n = 0;
+    for (u32 i = 0; i < n; i++) vk_destroy_image_now(&s_grave[i]);
+}
+
 static void vk_destroy_image(vk_image* im)
 {
-    if (s_eb_pending) vk_eng_flush();
+    if (!im->img && !im->view && !im->mem) { memset(im, 0, sizeof *im); return; }
+    if (s_eb_pending) {
+        if (vk_defer_on() && s_grave_n < VK_GRAVE_MAX) {
+            s_grave[s_grave_n++] = *im;
+            memset(im, 0, sizeof *im);
+            return;
+        }
+        vk_eng_flush();
+    }
+    vk_destroy_image_now(im);
+}
+
+static void vk_destroy_image_now(vk_image* im)
+{
     /* Never under a present's copy that may still read it. */
     if (im->img) vk_present_wait_gpu();
     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
@@ -3711,9 +3754,12 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
-    if (vk_begin()) goto fail;
+    const int batch = vk_eb_active() && vk_defer_on();
+    if ((batch && s_eb_pending) ? 0 : vk_begin()) goto fail;
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (vk_submit_and_wait()) goto fail;
+    if (batch) {
+        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+    } else if (vk_submit_and_wait()) goto fail;
     return hd;
 fail:
     vk_destroy_image(&o->im);
@@ -3819,7 +3865,10 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
     }
     o->kind = VK_ENG_COLOR; o->snapshot = 1;
     o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h; o->scale = t->scale;
-    if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+    /* In command order inside the open batch, like a depth snapshot. */
+    const int batch = vk_eb_active() && vk_defer_on();
+    if ((batch && s_eb_pending) ? 0 : vk_begin()) { vk_eng_release(user, hd); return 0; }
+    if (batch) vk_cmd_after_everything(s_vk.cmd);
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
@@ -3832,7 +3881,9 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
                     o->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     /* The copy, made visible to whatever samples it next. */
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
+    if (batch) {
+        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+    } else if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
     return hd;
 }
 
@@ -5081,6 +5132,7 @@ static void vk_eng_flush(void)
     if (!s_eb_pending) return;
     s_eb_pending = 0;               /* first: the submit below must not re-enter */
     vk_submit_and_wait();
+    vk_grave_drain();
     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
     if ((++s_eb.flushes & 0x3FFFu) == 0)
