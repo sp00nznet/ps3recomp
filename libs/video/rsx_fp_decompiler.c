@@ -146,6 +146,7 @@ static u32 fp_program_size_walk(const u8* ucode, u32 max_bytes)
 typedef struct {
     const u8* uc;
     u32 size;                       /* 0: empty */
+    u32 draw;                       /* the draw it was last compared in */
     u32 capacity;
     u32 n_constants;
     u32 tex_units;                  /* rsx_fp_texture_units */
@@ -160,11 +161,18 @@ static _Thread_local fp_shape s_fp_shapes[FP_SHAPES];
 #define FP_SHAPE_SEED 1469598103934665603ull
 static int fp_shape_build(fp_shape* s, const u8* ucode, u32 max_bytes);
 
+/* One draw asks up to five times; its program is compared with the kept one
+ * the first time only. 0: not in a draw, compare always. */
+static _Thread_local u32 s_fp_draw, s_fp_draws;
+void rsx_fp_draw_begin(void) { if (!++s_fp_draws) s_fp_draws = 1; s_fp_draw = s_fp_draws; }
+void rsx_fp_draw_end(void) { s_fp_draw = 0; }
+
 static const fp_shape* fp_shape_get(const u8* ucode, u32 max_bytes)
 {
     const u64 a = (u64)(uintptr_t)ucode >> 4;
     fp_shape* s = &s_fp_shapes[(a ^ (a >> 8)) & (FP_SHAPES - 1u)];
     if (s->uc == ucode && s->size && s->size <= max_bytes) {
+        if (s_fp_draw && s->draw == s_fp_draw) return s;
         u64 differ = 0;
         for (u32 i = 0; i < s->size; i += 16) {
             u64 now[2], was[2], mask[2];
@@ -173,9 +181,11 @@ static const fp_shape* fp_shape_get(const u8* ucode, u32 max_bytes)
             memcpy(mask, s->mask + i, 16);
             differ |= ((now[0] & mask[0]) ^ was[0]) | ((now[1] & mask[1]) ^ was[1]);
         }
-        if (!differ) return s;
+        if (!differ) { s->draw = s_fp_draw; return s; }
     }
-    return fp_shape_build(s, ucode, max_bytes) ? s : NULL;
+    if (!fp_shape_build(s, ucode, max_bytes)) return NULL;
+    s->draw = s_fp_draw;
+    return s;
 }
 
 u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)

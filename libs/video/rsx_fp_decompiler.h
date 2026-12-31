@@ -253,6 +253,11 @@ int rsx_fp_decompile_buffered_shadow_color_ex(
  * Useful for disassembly/logging. */
 const char* rsx_fp_opcode_name(u32 opcode);
 
+/* Around one draw, on the drawing thread: its fragment program does not change
+ * in between, so the kept analysis is compared with the ucode only once. */
+void rsx_fp_draw_begin(void);
+void rsx_fp_draw_end(void);
+
 /* Total byte length of the fragment program at `ucode` (including inline
  * CONST slots), up to and including the PROGRAM_END instruction, bounded by
  * `max_bytes`. Returns 0 if no terminator is found within the bound. Shared

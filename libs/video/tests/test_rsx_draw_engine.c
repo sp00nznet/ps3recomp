@@ -795,6 +795,16 @@ static void test_texture_sparse_rehash(void)
     const int late = frames_to_notice(10);
     CHECK(late == 7, "a write between the sampled blocks is noticed by the full hash (%d frames)", late);
 
+    /* A texture eight full hashes found unchanged gets one every 32 frames. */
+    for (int i = 0; i < 100; i++) { rsx_draw_engine_present(); draw_triangle(); }
+    tex[3 * 2048 + 100] ^= 0xFF;
+    const int steady = frames_to_notice(40);
+    CHECK(steady > 0 && steady < 32, "in a steady texture too, within 32 frames (%d frames)", steady);
+    rsx_draw_engine_present();
+    tex[3 * 2048 + 100] ^= 0xFF;
+    const int again = frames_to_notice(10);
+    CHECK(again == 7, "and every 8 frames again after a change (%d frames)", again);
+
     /* A small texture is still hashed in full every frame. */
     rsx_draw_engine_present();
     bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);

@@ -161,6 +161,7 @@ typedef struct {
     u64 content_hash;
     u64 sparse_hash;            /* eng_texture_sparse_hash, the per-frame check */
     u32 last_full_frame;        /* g.frames of the last full content hash */
+    u32 same;                   /* full hashes in a row that found no change */
     u32 last_hash_frame;
     u64 last_use_serial;
     u32 depth;                  /* slices of a 3D texture, else 1 */
@@ -1617,6 +1618,8 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
  * every ENG_TEXHASH_FULL_EVERY frames. */
 #define ENG_TEXHASH_STRIDE      2048u
 #define ENG_TEXHASH_FULL_EVERY  8u          /* a power of two */
+#define ENG_TEXHASH_STABLE      8u          /* after so many without a change... */
+#define ENG_TEXHASH_RARE_EVERY  32u         /* ...only this often */
 #define ENG_TEXHASH_SMALL       16384u      /* at or below: full every frame */
 static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
                                    int* readable)
@@ -1660,10 +1663,10 @@ static u64 eng_texture_sparse_hash(u32 location, u32 offset, u32 span,
  * hashes of a scene's textures spread over the frames instead of landing on
  * the same one. */
 static int s_texhash_full_always;
-static int eng_texture_full_rehash(u32 span, u32 last_full_frame)
+static int eng_texture_full_rehash(u32 span, u32 last_full_frame, u32 same)
 {
     return s_texhash_full_always || span <= ENG_TEXHASH_SMALL ||
-           (u32)(g.frames - last_full_frame) >= ENG_TEXHASH_FULL_EVERY;
+           (u32)(g.frames - last_full_frame) >= (same >= ENG_TEXHASH_STABLE ? ENG_TEXHASH_RARE_EVERY : ENG_TEXHASH_FULL_EVERY);
 }
 
 static int eng_staging_reserve(u32 bytes)
@@ -1829,9 +1832,12 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 hash = ~e->content_hash;
                 e->rewritten = 0;
             } else if (readable && (sparse != e->sparse_hash ||
-                             eng_texture_full_rehash(span, e->last_full_frame))) {
+                             eng_texture_full_rehash(span, e->last_full_frame, e->same))) {
                 hash = eng_texture_content_hash(location, offset, span, &readable);
                 e->last_full_frame = g.frames;
+                if (hash != e->content_hash) e->same = 0;
+                else if (++e->same == ENG_TEXHASH_STABLE)      /* spread these too */
+                    e->last_full_frame -= (u32)(e - g.textures) * ENG_TEXHASH_FULL_EVERY & (ENG_TEXHASH_RARE_EVERY - 1u);
             }
             if (readable) e->sparse_hash = sparse;
             e->last_hash_frame = g.frames;
@@ -1905,7 +1911,7 @@ static void eng_textures_touch(u32 location, u32 offset, u32 bytes)
         eng_texture* e = &g.textures[i];
         if (e->location == location && e->offset >= offset && e->offset - offset < bytes) {
             e->last_hash_frame = g.frames - 1u;
-            e->last_full_frame = g.frames - ENG_TEXHASH_FULL_EVERY;   /* hash it all */
+            e->last_full_frame = g.frames - ENG_TEXHASH_RARE_EVERY;   /* hash it all */
             e->rewritten = 1;
         }
     }
@@ -3798,7 +3804,14 @@ static void eng_point_row(float row[RSX_VP_POINT_SIZE_ROW_FLOATS])
     row[3] = 0.0f;
 }
 
+static void sink_end_draw(void* user, const rsx_dispatch* r);
 static void sink_end(void* user, const rsx_dispatch* r)
+{
+    rsx_fp_draw_begin();
+    sink_end_draw(user, r);
+    rsx_fp_draw_end();
+}
+static void sink_end_draw(void* user, const rsx_dispatch* r)
 {
     bridge_observe(VKB_OBS_DRAW, RSX_LOCATION_LOCAL, 0, UINT64_MAX);
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
