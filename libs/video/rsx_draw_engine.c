@@ -144,6 +144,7 @@ typedef struct {
     u32 conv;              /* depth_as_color of the depth at conv_serial, or 0 */
     u32 conv_w, conv_h, conv_fmt;
     u64 conv_serial;
+    u64 conv_own;          /* depth_serial up to which only draws reading `conv` wrote */
     u32 last_use;          /* g.frames when last bound or sampled             */
     u32 ext_w, ext_h;      /* the largest clip it was bound with: past it,
                             * nothing was drawn or cleared (eng_clear_rect) */
@@ -1449,6 +1450,18 @@ static int s_depth_via_guest;
  * shadow map, takes the same way: without it every read of a freshly
  * rendered shadow map is a wait for the GPU plus a decode and an upload of
  * up to 2 MB. Returns the view, or 0 for the store through guest memory. */
+/* A draw may read the depth it is writing: soft particles, each a quad that
+ * fades against the scene and stores its own depth. A console reads its
+ * texture cache there, which such a draw does not refresh, so without a
+ * texture cache invalidate (0x1FD8) or a wait between them the whole group
+ * reads the scene as it was before the group. Doing the same saves a copy and
+ * a conversion of the entire target per quad: Tokyo Jungle draws ~20 such
+ * quads a frame, over half of the GPU's work on a Steam Deck. Any other
+ * reader, a clear or another writer still gets a new conversion.
+ * Off unless PS3RECOMP_ENG_DEPTH_FEEDBACK=1: checked with one title only. */
+static u32 s_own_depth = ENG_INVALID;    /* the zeta slot this draw both reads and writes */
+static int s_depth_feedback;             /* read at init */
+
 static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
 {
     eng_zdepth* z = &g.zdepths[slot];
@@ -1466,7 +1479,8 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
     if (!t->width || !t->height || t->width > used_w || t->height > used_h ||
         t->pitch != z->pitch)
         return 0;
-    if (!z->conv || z->conv_serial != z->depth_serial || z->conv_fmt != base_fmt ||
+    const int own = s_own_depth == slot && z->conv_own == z->depth_serial;
+    if (!z->conv || (z->conv_serial != z->depth_serial && !own) || z->conv_fmt != base_fmt ||
         z->conv_w != t->width || z->conv_h != t->height) {
         const u32 tex = g.be->depth_as_color(g.be->user, z->handle, t->width, t->height,
                                              base_fmt);
@@ -1474,7 +1488,7 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
         if (z->conv) g.be->texture_release(g.be->user, z->conv);
         z->conv = tex;
         z->conv_w = t->width; z->conv_h = t->height; z->conv_fmt = base_fmt;
-        z->conv_serial = z->depth_serial;
+        z->conv_serial = z->conv_own = z->depth_serial;
     }
     return g.be->surface_view(g.be->user, z->conv, t->remap & 0xFFFFu, t->format);
 }
@@ -3197,6 +3211,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
 {
     u32 mask = 0;
     u32 feedback[RSX_BE_MAX_COLOR_TARGETS] = {0};
+    s_own_depth = ENG_INVALID;
     eng_pass_note(target_slots, n_targets);
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
         rsx_dsp_texture t;
@@ -3257,8 +3272,12 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 const u32 snap = eng_zdepth_snapshot((u32)zsrc, t.width, t.height);
                 if (snap) { textures[u] = snap; continue; }
             }
+            if (current_zslot == (u32)zsrc && s_depth_feedback &&
+                (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u))
+                s_own_depth = (u32)zsrc;
             const u32 conv = eng_zdepth_as_color((u32)zsrc, &t);
             if (conv) { textures[u] = conv; continue; }
+            s_own_depth = ENG_INVALID;
             if (eng_zdepth_to_guest((u32)zsrc)) {
                 textures[u] = eng_texture_slot(t.location, t.offset, t.format,
                                                t.width, t.height, t.mipmaps, t.pitch,
@@ -4098,7 +4117,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (rs.color_mask) eng_surfaces_wrote(targets, n_targets);
     if (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) {
         g.zdepths[zslot].had_write = 1;
+        const int own = s_own_depth == zslot && g.zdepths[zslot].conv_own == g.zdepths[zslot].depth_serial;
         eng_zdepth_wrote(zslot, &sf);
+        if (own) g.zdepths[zslot].conv_own = g.zdepths[zslot].depth_serial;
     }
 }
 
@@ -4357,6 +4378,8 @@ int rsx_draw_engine_init(u32 width, u32 height)
       s_texhash_full_always = e && *e && strcmp(e, "0") != 0; }
     { const char* e = getenv("PS3RECOMP_ENG_DEPTH_VIA_GUEST");
       s_depth_via_guest = e && *e && strcmp(e, "0") != 0; }
+    { const char* e = getenv("PS3RECOMP_ENG_DEPTH_FEEDBACK");
+      s_depth_feedback = e && !strcmp(e, "1"); }
     { const char* e = getenv("PS3RECOMP_RSX_TARGET_CHURN");
       s_churn_on = e && !strcmp(e, "1");
       eng_churn_reset(s_churn_on ? eng_churn_now_ns() : 0); }
@@ -4428,6 +4451,8 @@ void rsx_draw_engine_method(u32 method, u32 arg)
      * (0xE9xx, 0xEBxx) encode the subchannel bits as part of the address;
      * preserve them with the wider mask. */
     u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
+    if (m == 0x1FD8u || m == 0x0110u)        /* texture cache invalidate, wait for idle */
+        for (u32 i = 0; i < g.n_zdepths; i++) g.zdepths[i].conv_own = 0;
     eng_texture_decode_invalidate(m, arg);
     rsx_dispatch_method(&g.rsx, m, arg);
 }
