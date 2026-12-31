@@ -184,11 +184,27 @@ static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
 
 static unsigned long long pad_now_ms(void);
 
+/* PS3RECOMP_PAD_RUMBLE=<percent>: how strong rumble is on the host, 100 = as
+ * the title asks, 0 = off, at most 1000. Some titles ask for little (Tokyo
+ * Jungle: 40 % of the large motor), which a Steam Deck hardly shows. */
+static int s_rumble_percent = -1;
+
+static u16 pad_rumble_scale(u32 level)
+{
+    if (s_rumble_percent < 0) {
+        const char* e = getenv("PS3RECOMP_PAD_RUMBLE");
+        const int v = e && *e ? atoi(e) : 100;
+        s_rumble_percent = v < 0 ? 0 : v > 1000 ? 1000 : v;
+    }
+    const u32 v = level * (u32)s_rumble_percent / 100u;
+    return (u16)(v > 0xFFFFu ? 0xFFFFu : v);
+}
+
 /* The two host motor levels (0-65535) for a PS3 actuator request. */
 static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
 {
-    *lo = (u16)(large * 257u);
-    *hi = small_on ? 0xFFFFu : 0u;
+    *lo = pad_rumble_scale(large * 257u);
+    *hi = pad_rumble_scale(small_on ? 0xFFFFu : 0u);
 }
 
 /* Keyboard fallback for port 0.
