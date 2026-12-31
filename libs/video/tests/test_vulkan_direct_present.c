@@ -175,7 +175,7 @@ int main(int argc, char** argv)
     }
     /* Every slot of the ring is idle once the GPU has finished. */
     vk_device_idle();
-    vk_present_wait_gpu();
+    vk_present_wait_gpu(VK_NULL_HANDLE);
 
     FILE* fo = fopen(argv[2], "wb");
     CHECK(fo && fwrite(out, 1, sizeof out, fo) == sizeof out, "frame written");

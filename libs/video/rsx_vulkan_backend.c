@@ -502,7 +502,7 @@ static int vk_create_image(vk_image* im, VkFormat fmt, u32 w, u32 h,
     return vk_create_image_levels(im, fmt, w, h, 1, usage, aspect);
 }
 
-static void vk_present_wait_gpu(void);
+static void vk_present_wait_gpu(VkImage img);   /* VK_NULL_HANDLE: every present */
 static double vk_now_seconds(void);
 
 /* VK_DRAW_BATCH (vk_eng_draw): draws recorded into s_vk.cmd and not yet
@@ -511,6 +511,7 @@ static double vk_now_seconds(void);
  * all earlier work has completed. */
 static u32 s_eb_pending;
 static void vk_eng_flush(void);
+static void vk_eb_turn(void);        /* as vk_eng_flush for the rings, usually without a wait */
 static int vk_eb_active(void);       /* batching decided on and on */
 static u32 vk_eb_max(void);
 static void vk_eb_recorded(void);   /* one more command in the open batch */
@@ -755,7 +756,10 @@ fail:
  * PS3RECOMP_VK_DEFER_DESTROY=0 goes back to flushing. */
 #define VK_GRAVE_MAX 256
 static vk_image s_grave[VK_GRAVE_MAX];
+static unsigned long long s_grave_turn[VK_GRAVE_MAX];   /* s_eb.turns when it was released */
 static u32 s_grave_n;
+static unsigned long long vk_eb_turns(void);
+static void vk_eb_which(u32* part, u32* parts);
 
 static int vk_defer_on(void)
 {
@@ -769,12 +773,18 @@ static int vk_defer_on(void)
 
 static void vk_destroy_image_now(vk_image* im);
 
-/* Only once nothing submitted or recorded uses them. */
-static void vk_grave_drain(void)
+/* Only once nothing submitted or recorded uses them: those released up to that turn. */
+static void vk_grave_drain(unsigned long long turn)
 {
     const u32 n = s_grave_n;
+    u32 kept = 0;
     s_grave_n = 0;
-    for (u32 i = 0; i < n; i++) vk_destroy_image_now(&s_grave[i]);
+    for (u32 i = 0; i < n; i++) {
+        if (s_grave_turn[i] <= turn) { vk_destroy_image_now(&s_grave[i]); continue; }
+        s_grave_turn[kept] = s_grave_turn[i];
+        s_grave[kept++] = s_grave[i];
+    }
+    s_grave_n = kept;
 }
 
 static void vk_destroy_image(vk_image* im)
@@ -782,6 +792,7 @@ static void vk_destroy_image(vk_image* im)
     if (!im->img && !im->view && !im->mem) { memset(im, 0, sizeof *im); return; }
     if (s_eb_pending) {
         if (vk_defer_on() && s_grave_n < VK_GRAVE_MAX) {
+            s_grave_turn[s_grave_n] = vk_eb_turns();
             s_grave[s_grave_n++] = *im;
             memset(im, 0, sizeof *im);
             return;
@@ -794,7 +805,7 @@ static void vk_destroy_image(vk_image* im)
 static void vk_destroy_image_now(vk_image* im)
 {
     /* Never under a present's copy that may still read it. */
-    if (im->img) vk_present_wait_gpu();
+    if (im->img) vk_present_wait_gpu(im->img);
     if (im->view) pvkDestroyImageView(s_vk.device, im->view, NULL);
     if (im->img)  pvkDestroyImage(s_vk.device, im->img, NULL);
     if (im->mem)  pvkFreeMemory(s_vk.device, im->mem, NULL);
@@ -980,9 +991,10 @@ static struct {
     VkCommandBuffer cb[VK_KICK_MAX];
     VkFence         fence[VK_KICK_MAX];
     int             pending[VK_KICK_MAX];
+    unsigned long long number[VK_KICK_MAX];  /* `kicks` when it was submitted */
     u32             since, every, min, buffers;
     int             stats;
-    double          t_submit, t_wait, t_full;
+    double          t_submit, t_wait, t_full, t_turn;
     unsigned long long waits;
     unsigned long long kicks;
 } s_kick;
@@ -2674,16 +2686,18 @@ static int vk_present_direct_wanted(void)
     return !(s_vk.dump_path && ((s_vk.presented + 1u) % s_vk.dump_every) == 0);
 }
 
-/* Wait until the GPU is done with every present in flight (an image is about
- * to be destroyed). Safe from any thread: a slot's fence is reset only when a
- * present starts, which never runs alongside the walker. */
-static void vk_pt_wait_stages(void);
-static void vk_present_wait_gpu(void)
+/* Wait until the GPU is done with every present that may use this image (it is
+ * about to be destroyed; VK_NULL_HANDLE: any). Safe from any thread: a slot's fence is reset only
+ * when a present starts, which never runs alongside the walker. A present
+ * thread's copy reads one surface; waiting for the newest, just submitted, is
+ * waiting for the whole GPU. */
+static void vk_pt_wait_stages(VkImage img);
+static void vk_present_wait_gpu(VkImage img)
 {
     for (u32 i = 0; i < VK_PRESENT_SLOTS; i++)
         if (__atomic_load_n(&s_vk.present_busy[i], __ATOMIC_ACQUIRE) && s_vk.present_fences[i])
             pvkWaitForFences(s_vk.device, 1, &s_vk.present_fences[i], VK_TRUE, UINT64_MAX);
-    vk_pt_wait_stages();   /* a present thread's copies out of a surface */
+    vk_pt_wait_stages(img);
 }
 
 /* present_mu held: finish a read-back present -- wait for its copy, keep the
@@ -3370,6 +3384,7 @@ static struct {
     VkCommandBuffer stage_cmds[VK_PT_STAGE_CMDS];
     VkFence stage_fences[VK_PT_STAGE_CMDS];
     int stage_busy[VK_PT_STAGE_CMDS];               /* atomic: submitted, not yet waited */
+    VkImage stage_src[VK_PT_STAGE_CMDS], stage_dst[VK_PT_STAGE_CMDS];  /* what it copies */
     u32 stage_next;
     unsigned long long staged;                      /* presenting thread: frames staged */
     vk_image img[RSX_PRESENT_THREAD_MAX_DEPTH];     /* the staging images */
@@ -3383,12 +3398,13 @@ static struct {
     u32 show_next;
 } s_vpt;
 
-/* Any thread: every stage copy submitted so far has finished (a surface is
- * about to be destroyed). */
-static void vk_pt_wait_stages(void)
+/* Any thread: the stage copies submitted so far that use this image have
+ * finished (it is about to be destroyed); VK_NULL_HANDLE: all of them. */
+static void vk_pt_wait_stages(VkImage img)
 {
     for (u32 i = 0; i < VK_PT_STAGE_CMDS; i++)
-        if (__atomic_load_n(&s_vpt.stage_busy[i], __ATOMIC_ACQUIRE) && s_vpt.stage_fences[i])
+        if ((!img || s_vpt.stage_src[i] == img || s_vpt.stage_dst[i] == img) &&
+            __atomic_load_n(&s_vpt.stage_busy[i], __ATOMIC_ACQUIRE) && s_vpt.stage_fences[i])
             pvkWaitForFences(s_vk.device, 1, &s_vpt.stage_fences[i], VK_TRUE, UINT64_MAX);
 }
 
@@ -3435,6 +3451,7 @@ static int vk_pt_stage(void* user, uint32_t slot, uint32_t surface)
         VK_LOG("present thread: stage recording failed\n");
         return 0;
     }
+    s_vpt.stage_src[c] = o->im.img; s_vpt.stage_dst[c] = s_vpt.img[slot].img;
     vk_cmd_after_everything(cb);
     vk_barrier_image_on(cb, o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     vk_barrier_image_on(cb, s_vpt.img[slot].img, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3649,13 +3666,13 @@ static void vk_eng_present(void* user, u32 surface)
     (void)user;
     if (!s_vk.device) return;
     if (s_vpt.pt) {   /* present thread: stage the surface and return (above) */
-        if (s_eb_pending) vk_eng_flush();
+        vk_eb_turn();            /* the stage copy is ordered after it on the GPU */
         (void)rsx_present_thread_submit(s_vpt.pt, surface);
         s_g.last_draws = s_g.draws;
         s_g.draws = 0;
         return;
     }
-    if (s_eb_pending) vk_eng_flush();   /* the present records on its own buffer */
+    vk_eb_turn();            /* the present records on its own buffer, ordered after this one */
     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
     pthread_mutex_lock(&s_vk.present_mu);
     VkCommandBuffer cb = vk_present_record_begin();
@@ -3818,7 +3835,7 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     if ((batch && s_eb_pending) ? 0 : vk_begin()) goto fail;
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
     if (batch) {
-        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+        if (++s_eb_pending >= vk_eb_max()) vk_eb_turn();
     } else if (vk_submit_and_wait()) goto fail;
     return hd;
 fail:
@@ -3946,7 +3963,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
     /* The copy, made visible to whatever samples it next. */
     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     if (batch) {
-        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+        if (++s_eb_pending >= vk_eb_max()) vk_eb_turn();
     } else if (vk_submit_and_wait()) { vk_eng_release(user, hd); return 0; }
     return hd;
 }
@@ -4034,7 +4051,7 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
         pvkCmdCopyBufferToImage(s_vk.cmd, st.buf, t->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &in);
         if (batch) {
             vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-            if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+            if (++s_eb_pending >= vk_eb_max()) vk_eb_turn();
         } else
             rc = vk_submit_and_wait();
     }
@@ -4092,7 +4109,7 @@ static int vk_eng_copy_region(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 
     /* The copy, visible to whatever draws into or samples the target next. */
     vk_barrier_image(b->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
     if (batch) {
-        if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+        if (++s_eb_pending >= vk_eb_max()) vk_eb_turn();
     } else if (vk_submit_and_wait()) {
         return 0;
     }
@@ -4109,7 +4126,7 @@ static int vk_eng_copy_region(void* user, u32 src, u32 sx, u32 sy, u32 dst, u32 
  * order, into an RGBA8 colour copy the engine takes a crossbar view of. At a
  * render scale the copy keeps the scaled size. DEPTH16 reads still go
  * through guest memory. */
-#define VK_DAC_SETS 32
+#define VK_DAC_SETS 192             /* Tokyo Jungle: ~24 conversions a frame; a third for each part of the rings */
 static struct {
     int tried, on;
     VkDescriptorSetLayout dsl;
@@ -4118,6 +4135,7 @@ static struct {
     VkDescriptorPool pool;
     VkDescriptorSet set[VK_DAC_SETS];
     u32 next;
+    unsigned long long turn;         /* s_eb.turns that `next` belongs to */
     vk_buffer st;
 } s_dac;
 
@@ -4203,8 +4221,15 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
         }
     }
     /* A set is rewritten only once the batch that used it has finished. */
-    if (s_dac.next >= VK_DAC_SETS) { if (s_eb_pending) vk_eng_flush(); s_dac.next = 0; }
-    const VkDescriptorSet set = s_dac.set[s_dac.next++];
+    u32 part, parts;
+    vk_eb_which(&part, &parts);
+    if (s_dac.turn != vk_eb_turns()) { s_dac.turn = vk_eb_turns(); s_dac.next = 0; }
+    if (s_dac.next >= VK_DAC_SETS / parts) {
+        if (parts > 1 && s_eb_pending) vk_eb_turn(); else if (s_eb_pending) vk_eng_flush();
+        vk_eb_which(&part, &parts);
+        s_dac.turn = vk_eb_turns(); s_dac.next = 0;
+    }
+    const VkDescriptorSet set = s_dac.set[part * (VK_DAC_SETS / parts) + s_dac.next++];
 
     const u32 hd = vk_eng_alloc();
     if (!hd) return 0;
@@ -4263,7 +4288,7 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
         /* The texels, visible to the draws that sample them next. */
         vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
         if (batch) {
-            if (++s_eb_pending >= vk_eb_max()) vk_eng_flush();
+            if (++s_eb_pending >= vk_eb_max()) vk_eb_turn();
         } else
             rc = vk_submit_and_wait();
     }
@@ -5070,16 +5095,34 @@ static VkImageView vk_eng_dummy_2d_view(void)
 #define VK_EB_UB_BYTES   (32u << 20)
 #define VK_EB_SB_BYTES   (64u << 20)   /* texture upload staging */
 #define VK_EB_MAX_SETS   1024u
+#define VK_EB_PARTS      3u
 
 static struct {
     int              on;            /* -1 undecided, 0 off, 1 on */
     u32              max_draws;
     vk_buffer        vb, ib, ub, sb;
     VkDeviceSize     vb_head, ib_head, ub_head, sb_head, ub_align;
-    VkDescriptorPool pool;
+    VkDescriptorPool pool;          /* pools[part] */
     u32              sets;
     unsigned long long draws, flushes;
+    /* The rings in up to three parts, one per frame, so that a frame's end
+     * need not wait for the GPU: see vk_eb_turn. parts = 1: no parts. */
+    u32              parts, part;
+    unsigned long long turns;       /* 1, 2, ...: which use of a part this is */
+    VkDescriptorPool pools[VK_EB_PARTS];
+    u32              used[VK_EB_PARTS];     /* sets taken from pools[] */
+    int              slot[VK_EB_PARTS];     /* the last kick that uses a part */
+    unsigned long long kick[VK_EB_PARTS];   /* and its number; 0: idle */
 } s_eb = { .on = -1 };
+static VkDeviceSize vk_eb_part(VkDeviceSize all) { return s_eb.parts > 1 ? all / 4u : all; }
+static VkDeviceSize vk_eb_end(VkDeviceSize all) { return vk_eb_part(all) * (s_eb.part + 1u); }
+static void vk_eb_rewind(void)
+{
+    s_eb.vb_head = vk_eb_part(VK_EB_VB_BYTES) * s_eb.part;
+    s_eb.ib_head = vk_eb_part(VK_EB_IB_BYTES) * s_eb.part;
+    s_eb.ub_head = vk_eb_part(VK_EB_UB_BYTES) * s_eb.part;
+    s_eb.sb_head = vk_eb_part(VK_EB_SB_BYTES) * s_eb.part;
+}
 
 static int vk_eb_on(void)
 {
@@ -5104,11 +5147,25 @@ static int vk_eb_on(void)
         vk_create_host_buffer(&s_eb.ib, VK_EB_IB_BYTES, VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !s_eb.ib.coherent ||
         vk_create_host_buffer(&s_eb.ub, VK_EB_UB_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_eb.ub.coherent ||
         vk_create_host_buffer(&s_eb.sb, VK_EB_SB_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !s_eb.sb.coherent ||
-        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.pool) != VK_SUCCESS) {
+        pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.pools[0]) != VK_SUCCESS) {
         VK_LOG("draw batching: no host-coherent ring memory, staying off\n");
         return 0;
     }
-    VK_LOG("draw batching: on (up to %u draws per submission)\n", s_eb.max_draws);
+    s_eb.pool = s_eb.pools[0];
+    s_eb.parts = 1;
+    /* PS3RECOMP_VK_RING_FRAMES=1: wait for the GPU at every frame's end as before */
+    const char* rf = getenv("PS3RECOMP_VK_RING_FRAMES");
+    if (vk_kick_on() && s_kick.ready && vk_defer_on() && !(rf && rf[0] == '1')) {
+        u32 n = 1;
+        while (n < VK_EB_PARTS && pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_eb.pools[n]) == VK_SUCCESS) n++;
+        if (n == VK_EB_PARTS) {
+            s_eb.parts = n;
+            if (!m) s_eb.max_draws = VK_EB_MAX_SETS;
+        }
+    }
+    s_eb.turns = 1;
+    VK_LOG("draw batching: on (up to %u draws per submission, rings for %u frame%s)\n",
+           s_eb.max_draws, s_eb.parts, s_eb.parts > 1 ? "s" : "");
     s_eb.on = 1;
     return 1;
 }
@@ -5122,14 +5179,17 @@ static void vk_eb_release(void)
     vk_destroy_buffer(&s_eb.ib);
     vk_destroy_buffer(&s_eb.ub);
     vk_destroy_buffer(&s_eb.sb);
-    if (s_eb.pool) pvkDestroyDescriptorPool(s_vk.device, s_eb.pool, NULL);
+    for (u32 i = 0; i < VK_EB_PARTS; i++)
+        if (s_eb.pools[i]) pvkDestroyDescriptorPool(s_vk.device, s_eb.pools[i], NULL);
     memset(&s_eb, 0, sizeof s_eb);
     s_eb.on = -1;
 }
 
 static int vk_eb_active(void) { return s_eb.on == 1; }
 static u32 vk_eb_max(void) { return s_eb.max_draws; }
-static void vk_eb_recorded(void) { if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush(); }
+static unsigned long long vk_eb_turns(void) { return s_eb.turns; }
+static void vk_eb_which(u32* part, u32* parts) { *part = s_eb.part; *parts = s_eb.parts ? s_eb.parts : 1u; }
+static void vk_eb_recorded(void) { if (++s_eb_pending >= s_eb.max_draws) vk_eb_turn(); }
 
 static VkDeviceSize vk_eb_take(VkDeviceSize* head, VkDeviceSize cap, VkDeviceSize bytes, VkDeviceSize align);
 
@@ -5143,11 +5203,11 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
 {
     if (!vk_eb_active()) return -2;
     const VkDeviceSize bytes = (VkDeviceSize)tight * rows;
-    if (!bytes || bytes > VK_EB_SB_BYTES) return -2;
-    VkDeviceSize off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
+    if (!bytes || bytes > vk_eb_part(VK_EB_SB_BYTES)) return -2;
+    VkDeviceSize off = vk_eb_take(&s_eb.sb_head, vk_eb_end(VK_EB_SB_BYTES), bytes, 16u);
     if (off == (VkDeviceSize)-1) {
-        vk_eng_flush();
-        off = vk_eb_take(&s_eb.sb_head, VK_EB_SB_BYTES, bytes, 16u);
+        vk_eb_turn();
+        off = vk_eb_take(&s_eb.sb_head, vk_eb_end(VK_EB_SB_BYTES), bytes, 16u);
         if (off == (VkDeviceSize)-1) return -2;
     }
     for (u32 y = 0; y < rows; y++)
@@ -5157,7 +5217,7 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
     region->bufferOffset = off;
     pvkCmdCopyBufferToImage(s_vk.cmd, s_eb.sb.buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, region);
     vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+    if (++s_eb_pending >= s_eb.max_draws) vk_eb_turn();
     return 0;
 }
 
@@ -5178,7 +5238,7 @@ static void vk_kick(void)
     }
     const double t1 = s_kick.stats ? vk_kick_now() : 0.0;
     s_kick.pending[s_kick.cur] = 1;
-    s_kick.kicks++;
+    s_kick.number[s_kick.cur] = ++s_kick.kicks;
     const int nx = (s_kick.cur + 1) % (int)(s_kick.buffers ? s_kick.buffers : VK_KICK_MAX);
     if (s_kick.pending[nx]) {            /* the oldest: reuse it once done */
         if (s_kick.stats && pvkWaitForFences(s_vk.device, 1, &s_kick.fence[nx], VK_TRUE, 0) != VK_SUCCESS)
@@ -5190,9 +5250,9 @@ static void vk_kick(void)
         s_kick.t_submit += t1 - t0;
         s_kick.t_wait += vk_kick_now() - t1;
         if ((s_kick.kicks & 0xFFFu) == 0) {
-            VK_LOG("kicks: 4096, submit %.0f ms, %llu waited for the oldest buffer %.0f ms, full waits %.0f ms\n",
-                   s_kick.t_submit, s_kick.waits, s_kick.t_wait, s_kick.t_full);
-            s_kick.t_submit = s_kick.t_wait = s_kick.t_full = 0.0; s_kick.waits = 0;
+            VK_LOG("kicks: 4096, submit %.0f ms, %llu waited for the oldest buffer %.0f ms, full waits %.0f ms, ring waits %.0f ms\n",
+                   s_kick.t_submit, s_kick.waits, s_kick.t_wait, s_kick.t_full, s_kick.t_turn);
+            s_kick.t_submit = s_kick.t_wait = s_kick.t_full = s_kick.t_turn = 0.0; s_kick.waits = 0;
         }
     }
     s_kick.cur = nx;
@@ -5210,11 +5270,52 @@ static void vk_eng_flush(void)
     if (!s_eb_pending) return;
     s_eb_pending = 0;               /* first: the submit below must not re-enter */
     vk_submit_and_wait();
-    vk_grave_drain();
-    s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
-    if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
+    vk_grave_drain(~0ull);
+    vk_eb_rewind();
+    s_eb.used[s_eb.part] = s_eb.sets;
+    for (u32 i = 0; i < s_eb.parts; i++) {      /* all of it is idle now */
+        if (s_eb.used[i]) pvkResetDescriptorPool(s_vk.device, s_eb.pools[i], 0);
+        s_eb.used[i] = 0; s_eb.kick[i] = 0;
+    }
+    s_eb.sets = 0;
     if ((++s_eb.flushes & 0x3FFFu) == 0)
         VK_LOG("draw batching: %llu draws in %llu submissions\n", s_eb.draws, s_eb.flushes);
+}
+
+/* The next part of the rings. The end of a frame, or a full ring, used to be
+ * vk_eng_flush: submit, then wait until the GPU has finished everything. In
+ * Tokyo Jungle that was 4 ms of each frame on a Steam Deck. Instead the batch
+ * is kicked and recording goes on in the part the GPU used longest ago; only
+ * that part's last kick is waited for, two turns back and so normally done.
+ * The batch stays open (s_eb_pending is never 0 here): whatever needs the GPU
+ * idle still calls vk_eng_flush, which waits for all of it. */
+static void vk_eb_turn(void)
+{
+    if (!s_eb_pending) return;
+    const unsigned long long before = s_kick.kicks;
+    const int slot = s_kick.cur;
+    if (s_eb.parts > 1) vk_kick();
+    if (s_kick.kicks == before) { vk_eng_flush(); return; }
+    s_eb.slot[s_eb.part] = slot;
+    s_eb.kick[s_eb.part] = s_kick.kicks;
+    s_eb.used[s_eb.part] = s_eb.sets;
+    s_eb.part = (s_eb.part + 1u) % s_eb.parts;
+    s_eb.turns++;
+    const u32 p = s_eb.part;
+    /* A slot kicked again since then was waited for already. */
+    if (s_eb.kick[p] && s_kick.pending[s_eb.slot[p]] && s_kick.number[s_eb.slot[p]] == s_eb.kick[p]) {
+        const double t0 = s_kick.stats ? vk_kick_now() : 0.0;
+        pvkWaitForFences(s_vk.device, 1, &s_kick.fence[s_eb.slot[p]], VK_TRUE, UINT64_MAX);
+        if (s_kick.stats) s_kick.t_turn += vk_kick_now() - t0;
+    }
+    s_eb.kick[p] = 0;
+    if (s_eb.used[p]) pvkResetDescriptorPool(s_vk.device, s_eb.pools[p], 0);
+    s_eb.used[p] = 0;
+    s_eb.pool = s_eb.pools[p];
+    s_eb.sets = 0;
+    vk_eb_rewind();
+    if (s_eb.turns > s_eb.parts) vk_grave_drain(s_eb.turns - s_eb.parts);
+    s_eb_pending = 1;
 }
 
 static VkDeviceSize vk_eb_take(VkDeviceSize* head, VkDeviceSize cap, VkDeviceSize bytes, VkDeviceSize align)
@@ -5342,7 +5443,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     VkDescriptorSet set = VK_NULL_HANDLE;
     const u32 vsb = s_e2.vs_bytes ? s_e2.vs_bytes : 16u, psb = s_e2.ps_bytes ? s_e2.ps_bytes : 16u;
     int joined = 0;                            /* continues the open render pass */
-    int batched = vk_eb_on() && vbytes <= VK_EB_VB_BYTES && ibytes <= VK_EB_IB_BYTES;
+    int batched = vk_eb_on() && vbytes <= vk_eb_part(VK_EB_VB_BYTES) && ibytes <= vk_eb_part(VK_EB_IB_BYTES);
     /* The unbound-unit dummies are made on first use, which submits and may
      * flush a batch: before any slice, and before either path records. */
     if (P->cube_mask && !vk_eng_dummy_cube_view()) return;
@@ -5352,10 +5453,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
          * batch (which empties them all) and the draw takes its slices again. */
         for (int tries = 0; tries < 2; tries++) {
             VkDeviceSize vh = s_eb.vb_head, ih = s_eb.ib_head, uh = s_eb.ub_head;
-            voff = vk_eb_take(&vh, VK_EB_VB_BYTES, vbytes, 16u);
-            ioff = ibytes ? vk_eb_take(&ih, VK_EB_IB_BYTES, ibytes, 16u) : 0;
-            const VkDeviceSize uvs = vk_eb_take(&uh, VK_EB_UB_BYTES, vsb, s_eb.ub_align);
-            const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, VK_EB_UB_BYTES, psb, s_eb.ub_align);
+            voff = vk_eb_take(&vh, vk_eb_end(VK_EB_VB_BYTES), vbytes, 16u);
+            ioff = ibytes ? vk_eb_take(&ih, vk_eb_end(VK_EB_IB_BYTES), ibytes, 16u) : 0;
+            const VkDeviceSize uvs = vk_eb_take(&uh, vk_eb_end(VK_EB_UB_BYTES), vsb, s_eb.ub_align);
+            const VkDeviceSize ups = uvs == (VkDeviceSize)-1 ? uvs : vk_eb_take(&uh, vk_eb_end(VK_EB_UB_BYTES), psb, s_eb.ub_align);
             if (voff != (VkDeviceSize)-1 && ioff != (VkDeviceSize)-1 && ups != (VkDeviceSize)-1 &&
                 s_eb.sets < VK_EB_MAX_SETS) {
                 VkDescriptorSetLayout lay = P->cube_mask ? s_e2.split_layout : s_g.set_layout;
@@ -5373,7 +5474,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                 set = VK_NULL_HANDLE;
             }
             if (tries || !s_eb_pending) { batched = 0; break; }
-            vk_eng_flush();
+            vk_eb_turn();
         }
         if (batched && !set) batched = 0;
     }
@@ -5449,7 +5550,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     else { s_pass_fb = VK_NULL_HANDLE; pvkCmdEndRenderPass(s_vk.cmd); }
     if (!batched) { vk_submit_and_wait(); return; }
     s_eb.draws++;
-    if (++s_eb_pending >= s_eb.max_draws) { vk_eng_flush(); return; }
+    if (++s_eb_pending >= s_eb.max_draws) { vk_eb_turn(); return; }
     if (vk_kick_on() && ++s_kick.since >= s_kick.every) vk_kick();
 }
 
