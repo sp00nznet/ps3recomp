@@ -113,7 +113,7 @@ u32 rsx_fp_read_word(const u8* p)
     return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
 }
 
-u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
+static u32 fp_program_size_walk(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
     u32 off = 0;
@@ -132,6 +132,67 @@ u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
         if (w0 & FP_END) return off;
     }
     return 0;
+}
+
+/* ---- What the engine asks about a program on every draw ------------------
+ *
+ * The draw path wants a program's length, its sampled units, its structural
+ * hash and its constants each time, and each was a walk of the whole program.
+ * Titles draw the same few programs again and again and patch only the inline
+ * constants in between, so the answers are kept per program address and used
+ * while every instruction word is unchanged. Per thread: no locking. */
+#define FP_SHAPES 256u              /* power of two */
+#define FP_SHAPE_MAX_BYTES 8192u
+typedef struct {
+    const u8* uc;
+    u32 size;                       /* 0: empty */
+    u32 draw;                       /* the draw it was last compared in */
+    u32 capacity;
+    u32 n_constants;
+    u32 tex_units;                  /* rsx_fp_texture_units */
+    u32 gamma_units, expand_units;  /* the most the two can answer */
+    u64 hash;                       /* structural hash from the FNV basis */
+    u16 constant_at[FP_SHAPE_MAX_BYTES / 32u];
+    u8* code;                       /* size bytes, constants zeroed */
+    u8* mask;                       /* 0xFF per instruction byte, 0 per constant */
+} fp_shape;
+static _Thread_local fp_shape s_fp_shapes[FP_SHAPES];
+
+#define FP_SHAPE_SEED 1469598103934665603ull
+static int fp_shape_build(fp_shape* s, const u8* ucode, u32 max_bytes);
+
+/* One draw asks up to five times; its program is compared with the kept one
+ * the first time only. 0: not in a draw, compare always. */
+static _Thread_local u32 s_fp_draw, s_fp_draws;
+void rsx_fp_draw_begin(void) { if (!++s_fp_draws) s_fp_draws = 1; s_fp_draw = s_fp_draws; }
+void rsx_fp_draw_end(void) { s_fp_draw = 0; }
+
+static const fp_shape* fp_shape_get(const u8* ucode, u32 max_bytes)
+{
+    const u64 a = (u64)(uintptr_t)ucode >> 4;
+    fp_shape* s = &s_fp_shapes[(a ^ (a >> 8)) & (FP_SHAPES - 1u)];
+    if (s->uc == ucode && s->size && s->size <= max_bytes) {
+        if (s_fp_draw && s->draw == s_fp_draw) return s;
+        u64 differ = 0;
+        for (u32 i = 0; i < s->size; i += 16) {
+            u64 now[2], was[2], mask[2];
+            memcpy(now, ucode + i, 16);
+            memcpy(was, s->code + i, 16);
+            memcpy(mask, s->mask + i, 16);
+            differ |= ((now[0] & mask[0]) ^ was[0]) | ((now[1] & mask[1]) ^ was[1]);
+        }
+        if (!differ) { s->draw = s_fp_draw; return s; }
+    }
+    if (!fp_shape_build(s, ucode, max_bytes)) return NULL;
+    s->draw = s_fp_draw;
+    return s;
+}
+
+u32 rsx_fp_program_size(const u8* ucode, u32 max_bytes)
+{
+    if (!ucode) return 0;
+    const fp_shape* s = fp_shape_get(ucode, max_bytes);
+    return s ? s->size : fp_program_size_walk(ucode, max_bytes);
 }
 
 static int fp_instruction_has_constant(u32 w1, u32 w2, u32 w3)
@@ -161,7 +222,7 @@ u32 rsx_fp_sanitize_constant_word(u32 w)
     return 0;
 }
 
-int rsx_fp_collect_constants(
+static int fp_collect_constants_walk(
     const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
 {
     if (!ucode || !out)
@@ -192,6 +253,19 @@ int rsx_fp_collect_constants(
     return -1;
 }
 
+int rsx_fp_collect_constants(
+    const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out)
+{
+    const fp_shape* s = ucode && out ? fp_shape_get(ucode, max_bytes) : NULL;
+    if (!s) return fp_collect_constants_walk(ucode, max_bytes, out);
+    for (u32 i = 0; i < s->n_constants; i++)
+        for (u32 component = 0; component < 4; ++component)
+            out->values[i][component] = rsx_fp_sanitize_constant_word(
+                rsx_fp_read_word(ucode + s->constant_at[i] + component * 4));
+    out->count = s->n_constants;
+    return (int)out->count;
+}
+
 static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
 {
     const u8* bytes = (const u8*)data;
@@ -202,7 +276,7 @@ static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
     return hash;
 }
 
-u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
+static u64 fp_structural_hash_walk(const u8* ucode, u32 max_bytes, u64 seed)
 {
     if (!ucode)
         return 0;
@@ -235,6 +309,12 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
         }
     }
     return 0;
+}
+
+u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
+{
+    const fp_shape* s = ucode && seed == FP_SHAPE_SEED ? fp_shape_get(ucode, max_bytes) : NULL;
+    return s ? s->hash : fp_structural_hash_walk(ucode, max_bytes, seed);
 }
 
 u64 rsx_fp_literal_source_hash(
@@ -374,7 +454,7 @@ static const char* input_expr(u32 input_src)
      * Texture coordinates and the vertex output registers remain unbounded. */
     case 0x1: return "saturate(input.col0)"; /* COL0 */
     case 0x2: return "saturate(input.col1)"; /* COL1 */
-    case 0x3: return "input.fog";      /* FOGC */
+    case 0x3: return "_fogc";         /* fixed-function FOGC */
     case 0xC: return "input.tc8";      /* TC8 (VP o15) */
     case 0xD: return "input.tc9";      /* TC9 (VP o6) */
     /* FACING: +1 on a front face, -1 on a back face (RPCS3's `ssa`). Two-sided
@@ -491,7 +571,7 @@ void rsx_fp_shadow_desc_from_texture(rsx_fp_shadow_desc* out, u32 format,
     out->unnormalized = (u8)((format & 0x40u) != 0);
 }
 
-u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+static u32 fp_texture_units_walk(const u8* ucode, u32 max_bytes)
 {
     u32 units = 0;
     if (!ucode) return 0;
@@ -558,7 +638,7 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
 
 /* EXP_TEX overrides gamma on compatible normalized color formats. Metadata
  * has already excluded formats without gamma support. */
-u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
+static u32 fp_texture_gamma_units_walk(const u8* ucode, u32 max_bytes,
                                 const u8 gamma_masks[16])
 {
     if (!ucode || !gamma_masks) return 0;
@@ -598,7 +678,7 @@ static void fp_gamma_helper(Out* out)
 
 /* Texture sign expansion: units a TEX/TXP/TXB/TXL fetches from whose
  * expand mask is set. The same walk as the gamma one. */
-u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+static u32 fp_texture_expand_units_walk(const u8* ucode, u32 max_bytes,
                                  const u8 expand_masks[16])
 {
     if (!ucode || !expand_masks) return 0;
@@ -620,6 +700,84 @@ u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
 }
 
 /* Units a TEX/TXP/TXB/TXL reads with EXP_TEX (OPDEST bit 21, _bx2). */
+static int fp_shape_build(fp_shape* s, const u8* ucode, u32 max_bytes)
+{
+    static const u8 all[16] = {1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1};
+    s->size = 0;
+    const u32 size = fp_program_size_walk(ucode, max_bytes);
+    if (!size || size > FP_SHAPE_MAX_BYTES) return 0;
+    if (size > s->capacity) {
+        u8* p = (u8*)realloc(s->code, (size_t)size * 2u);
+        if (!p) return 0;
+        s->code = p;
+        s->capacity = size;
+    }
+    s->mask = s->code + s->capacity;
+    /* Every answer below comes from this copy, not from memory the guest may
+     * be writing. */
+    memcpy(s->code, ucode, size);
+    memset(s->mask, 0xFF, size);
+    s->n_constants = 0;
+    u32 off = 0, ended = 0;
+    while (off + 16 <= size && !ended) {
+        const u32 w0 = rsx_fp_read_word(s->code + off);
+        const int constant = fp_instruction_has_constant(
+            rsx_fp_read_word(s->code + off + 4), rsx_fp_read_word(s->code + off + 8),
+            rsx_fp_read_word(s->code + off + 12));
+        off += 16;
+        /* The unit walks read a branch's operand bits differently. */
+        if (constant && (rsx_fp_read_word(s->code + off - 8) & FP_BRANCH)) return 0;
+        if (constant) {
+            if (off + 16 > size || s->n_constants >= RSX_FP_MAX_INLINE_CONSTANTS) return 0;
+            s->constant_at[s->n_constants++] = (u16)off;
+            memset(s->code + off, 0, 16);
+            memset(s->mask + off, 0, 16);
+            off += 16;
+        }
+        ended = (w0 & FP_END) != 0;
+    }
+    if (!ended || off != size) return 0;
+    s->hash = fp_structural_hash_walk(s->code, size, FP_SHAPE_SEED);
+    s->tex_units = fp_texture_units_walk(s->code, size);
+    s->gamma_units = fp_texture_gamma_units_walk(s->code, size, all);
+    s->expand_units = fp_texture_expand_units_walk(s->code, size, all);
+    s->uc = ucode;
+    s->size = size;
+    return 1;
+}
+
+static u32 fp_units_with_mask(u32 units, const u8 masks[16])
+{
+    u32 out = 0;
+    for (u32 u = 0; u < 16; u++)
+        if (masks[u]) out |= units & (1u << u);
+    return out;
+}
+
+u32 rsx_fp_texture_units(const u8* ucode, u32 max_bytes)
+{
+    const fp_shape* s = ucode ? fp_shape_get(ucode, max_bytes) : NULL;
+    return s ? s->tex_units : fp_texture_units_walk(ucode, max_bytes);
+}
+
+u32 rsx_fp_texture_gamma_units(const u8* ucode, u32 max_bytes,
+                                const u8 gamma_masks[16])
+{
+    if (!ucode || !gamma_masks) return 0;
+    const fp_shape* s = fp_shape_get(ucode, max_bytes);
+    return s ? fp_units_with_mask(s->gamma_units, gamma_masks)
+             : fp_texture_gamma_units_walk(ucode, max_bytes, gamma_masks);
+}
+
+u32 rsx_fp_texture_expand_units(const u8* ucode, u32 max_bytes,
+                                 const u8 expand_masks[16])
+{
+    if (!ucode || !expand_masks) return 0;
+    const fp_shape* s = fp_shape_get(ucode, max_bytes);
+    return s ? fp_units_with_mask(s->expand_units, expand_masks)
+             : fp_texture_expand_units_walk(ucode, max_bytes, expand_masks);
+}
+
 u32 rsx_fp_texture_bx2_units(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;
@@ -711,6 +869,21 @@ static int rsx_fp_decompile_internal(
         /* Condition-code registers for exec_if predication / set_cond. Reset
          * to 0 (NV40 CC power-up state). Dead in non-predicated programs. */
         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
+    /* Same RSX fixed fog control as the patched Windows decompiler.
+     * Parameters remain dynamic uniforms; they do not split pipelines. */
+    if (buffered)
+        out_puts(&o,
+        "    float4 _fogc = float4(input.fog.x, 0.0, 0.0, 0.0);\n"
+        "    { float _fx = input.fog.x; int _fm = (int)fp_fog.z;\n"
+        "      if (_fm == 1) _fogc.y = fp_fog.y * _fx + (fp_fog.x - 1.0);\n"
+        "      else if (_fm == 2) _fogc.y = exp(11.084 * (fp_fog.y * _fx + fp_fog.x - 1.5));\n"
+        "      else if (_fm == 3) { float _q = 4.709 * (fp_fog.y * _fx + fp_fog.x - 1.5); _fogc.y = exp(-_q * _q); }\n"
+        "      else if (_fm == 4) _fogc.y = exp(11.084 * (fp_fog.y * abs(_fx) + fp_fog.x - 1.5));\n"
+        "      else if (_fm == 5) { float _q = 4.709 * (fp_fog.y * abs(_fx) + fp_fog.x - 1.5); _fogc.y = exp(-_q * _q); }\n"
+        "      else if (_fm == 6) _fogc.y = fp_fog.y * abs(_fx) + (fp_fog.x - 1.0);\n"
+        "      if (_fm != 0) _fogc.y = saturate(_fogc.y); }\n");
+    else
+        out_puts(&o, "    float4 _fogc = input.fog;\n");
     /* RSX_FP_DEBUG=<structural hash hex>:<n>:<reg[.swz]>: in the program
      * with that structural hash (rsx_fp_structural_hash with the FNV offset
      * basis as seed, the "fp" the engine's pipeline log and shader dump
@@ -1398,6 +1571,7 @@ static int rsx_fp_decompile_internal(
             "cbuffer PSConstants : register(b1) {\n"
             "    float4 fp_constants[%u];\n"
             "    float4 fp_alpha;\n"
+            "    float4 fp_fog;\n"
             "};\n",
             buffered_constant_count ? buffered_constant_count : 1u);
         out_puts(&p, constants_decl);

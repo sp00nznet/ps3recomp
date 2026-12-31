@@ -795,6 +795,16 @@ static void test_texture_sparse_rehash(void)
     const int late = frames_to_notice(10);
     CHECK(late == 7, "a write between the sampled blocks is noticed by the full hash (%d frames)", late);
 
+    /* A texture eight full hashes found unchanged gets one every 32 frames. */
+    for (int i = 0; i < 100; i++) { rsx_draw_engine_present(); draw_triangle(); }
+    tex[3 * 2048 + 100] ^= 0xFF;
+    const int steady = frames_to_notice(40);
+    CHECK(steady > 0 && steady < 32, "in a steady texture too, within 32 frames (%d frames)", steady);
+    rsx_draw_engine_present();
+    tex[3 * 2048 + 100] ^= 0xFF;
+    const int again = frames_to_notice(10);
+    CHECK(again == 7, "and every 8 frames again after a change (%d frames)", again);
+
     /* A small texture is still hashed in full every frame. */
     rsx_draw_engine_present();
     bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
@@ -2279,6 +2289,53 @@ static void test_depth_read_as_argb_on_gpu(void)
     engine_down();
 }
 
+/* PS3RECOMP_ENG_DEPTH_FEEDBACK=1: draws that read the depth they write (soft
+ * particles) read it as it was before the first of them. */
+static void depth_feedback_run(const char* set, int want_run)
+{
+    setenv("PS3RECOMP_ENG_DEPTH_FEEDBACK", set, 1);
+    engine_up();
+    rsx_draw_backend be = g_stub_backend;
+    be.depth_as_color = stub_depth_as_color;
+    rsx_draw_engine_set_backend(&be);
+    g_argb_calls = 0; g_argb_fail = 0;
+
+    depth_pass_then_read_ex(256u * 4u, 1);     /* the scene; the zeta stays bound */
+    m(M_DEPTH_TEST, 1u);
+    m(M_DEPTH_WRITE, 1u);
+    for (int i = 0; i < 4; i++) draw_triangle();
+    CHECK(g_argb_calls == want_run, "=%s: 4 draws that read and write it: %d conversions", set, g_argb_calls);
+    int n = g_argb_calls;
+
+    m(0x1FD8 /* texture cache invalidate */, 1u);
+    draw_triangle();
+    CHECK(g_argb_calls == n + 1, "=%s: converted again after an invalidate (%d)", set, g_argb_calls);
+    n = g_argb_calls;
+
+    m(M_DEPTH_WRITE, 0u);                      /* a reader that does not write */
+    draw_triangle();
+    CHECK(g_argb_calls == n + 1, "=%s: another reader sees what they wrote (%d)", set, g_argb_calls);
+    n = g_argb_calls;
+
+    m(M_TEX_UNIT + 0x0C, 0u);                  /* a writer that does not read */
+    m(M_DEPTH_WRITE, 1u);
+    draw_triangle();
+    bind_texture_unit(RSX_LOCATION_LOCAL, ZETA_OFFSET);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | ((0x85u | 0x20u) << 8) | (1u << 16));
+    m(0x1840 /* control3: pitch */, 256u * 4u);
+    draw_triangle();
+    CHECK(g_argb_calls == n + 1, "=%s: converted again after another writer (%d)", set, g_argb_calls);
+    engine_down();
+    unsetenv("PS3RECOMP_ENG_DEPTH_FEEDBACK");
+}
+
+static void test_depth_feedback(void)
+{
+    printf("-- draws that read the depth they write\n");
+    depth_feedback_run("0", 4);
+    depth_feedback_run("1", 1);
+}
+
 static void test_z16_read_as_depth16_on_gpu(void)
 {
     printf("-- Z16 zeta read as DEPTH16, converted by the backend\n");
@@ -3082,6 +3139,7 @@ int main(int argc, char** argv)
     test_depth_snapshot_release();
     test_depth_snapshot_refilled_in_place();
     test_depth_read_as_argb_on_gpu();
+    test_depth_feedback();
     test_z16_read_as_depth16_on_gpu();
     test_full_tables_evict_the_oldest();
     test_color_read_as_float();
