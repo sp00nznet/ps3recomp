@@ -1895,6 +1895,13 @@ static inline uint32_t mfc_channel_read(mfc_engine* mfc, spu_context* spu,
          * handler's IhcLoop then drains every set bit, acking each via ch26. */
         uint32_t m = spu->list_stall_stat;
         spu->list_stall_stat = 0;
+        /* A handler acknowledges Sn before it gets here, and that ack was held
+         * back for the unread mask (SPU_WrEventAck). Left set, Sn interrupted
+         * once more after the iret, for nothing. */
+        if (spu->list_stall_sn_acked) {
+            spu->list_stall_sn_acked = 0;
+            SPU_EVENT_CLEAR(spu, 0x2u);
+        }
         return m;
     }
     case MFC_RdAtomicStat:
