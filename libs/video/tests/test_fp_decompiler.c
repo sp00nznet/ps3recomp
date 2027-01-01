@@ -254,6 +254,18 @@ int main(void)
         check("mrt_alpha_type", hlsl, "PSOutput _rsx_out = _out;");
         check("mrt_alpha_cmp",  hlsl, "if (!(_rsx_out.t0.a > _rsx_alpha_ref)) discard;");
 
+        /* The alpha reference value is read in the colour target's format:
+         * SET_SURFACE_FORMAT 0xB is half float, 0xC and 0xD are float, and the
+         * remaining formats take the low byte as UNORM8. */
+        check_true("alpha_ref_half_fmt",
+                   rsx_fp_alpha_ref(0x3800u, 0xBu) == 0.5f);
+        check_true("alpha_ref_float_fmt",
+                   rsx_fp_alpha_ref(0x3F000000u, 0xCu) == 0.5f &&
+                   rsx_fp_alpha_ref(0x3F800000u, 0xDu) == 1.0f);
+        check_true("alpha_ref_unorm_fmt",
+                   rsx_fp_alpha_ref(0x80u, 0x85u) > 0.50f &&
+                   rsx_fp_alpha_ref(0x80u, 0x85u) < 0.51f);
+
         /* The same program under 16-bit exports: r2 is a plain temp there, so
          * the colour is h0 alone and nothing about the output changes. */
         rsx_fp_decompile(prog, sizeof(prog), CTRL_16BIT, hlsl, sizeof(hlsl));
