@@ -1,6 +1,7 @@
 #version 450
 // Host post-process anti-aliasing for the Vulkan present (PS3RECOMP_VK_POST_AA=fxaa).
-// A compact FXAA-style edge filter: local luma contrast
+// A compact form of FXAA 3.11's quality path (Timothy Lottes, NVIDIA; 3-clause
+// BSD, third_party/fxaa/LICENSE.txt): local luma contrast
 // picks edge pixels, a short search along the edge finds its ends, and the
 // pixel is resampled across the edge by its distance to the nearer end, with
 // a sub-pixel term for single-pixel features. For a game whose own

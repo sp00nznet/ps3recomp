@@ -1272,6 +1272,10 @@ First release here, 1 PR in **v0.22.0**.
   [SMAA](https://github.com/iryoku/smaa), MIT. The AreaTex and SearchTex
   tables and the MSL generated from the reference shader.
 
+- **FXAA** (behind `PS3_AA=fxaa` on Metal and `PS3RECOMP_VK_POST_AA=fxaa` on
+  Vulkan) — Timothy Lottes's FXAA 3.11, NVIDIA, BSD-3-Clause. Both are compact
+  forms of it; the notice is in `third_party/fxaa/LICENSE.txt`.
+
 ---
 
 ## A note on AI-assisted contributions
