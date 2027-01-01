@@ -197,6 +197,25 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
 }
 
 /* ---------------------------------------------------------------------------
+ * Host side: a title's own pop-up and trophy list
+ * -----------------------------------------------------------------------*/
+
+static void (*s_unlock_hook)(int id);
+
+void sceNpTrophySetHostUnlockHook(void (*hook)(int id)) { s_unlock_hook = hook; }
+
+/* When the first registered set's trophy was unlocked, or 0 if it is locked. */
+u64 sceNpTrophyHostUnlockTime(int id)
+{
+    if (id < 0 || id >= SCE_NP_TROPHY_MAX_NUM_TROPHIES) return 0;
+    for (int i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++)
+        if (s_contexts[i].in_use && s_contexts[i].registered)
+            return !s_contexts[i].unlocked[id] ? 0 :
+                   s_contexts[i].unlock_time[id] ? s_contexts[i].unlock_time[id] : 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
  * API implementations
  * -----------------------------------------------------------------------*/
 
@@ -542,6 +561,7 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
 
     /* Save immediately */
     trophy_save(&s_contexts[context]);
+    if (s_unlock_hook) s_unlock_hook(trophyId);
 
     /* Check if all non-platinum trophies are unlocked -> platinum */
     if (platinumId) {
