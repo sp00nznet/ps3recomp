@@ -3363,6 +3363,40 @@ static void test_shown_lines(void)
     rsx_draw_engine_set_video_mode(0, 0);
 }
 
+/* ---- a depth-only pass over a real surface's address ---------------------- */
+
+static void test_depth_only_target(void)
+{
+    printf("-- depth-only target\n");
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);               /* A8R8G8B8, no zeta, linear */
+    m(M_COLOR_A_PITCH, 1024u);
+    draw_triangle();
+    const u32 real = stub.bound_surface;
+
+    m(M_COLOR_A_PITCH, 64u);                   /* 256 pixels do not fit in 64 bytes */
+    draw_triangle();
+    const u32 own = stub.bound_surface;
+    CHECK(own != real && stub.alive[real], "a pitch too small for the width draws into an image of its own");
+    draw_triangle();
+    CHECK(stub.bound_surface == own, "the next such draw keeps it");
+
+    m(M_COLOR_A_PITCH, 1024u);
+    m(M_COLOR_A_OFFSET, 0xC0000u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | (0xA5u << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+    m(0x1840, 1024u);
+    draw_triangle();
+    CHECK(stub.bound_tex[0] == real, "a texture at that address is the real surface");
+
+    m(M_TEX_UNIT + 0x0C, 0);
+    m(M_COLOR_A_OFFSET, 0x40000u);
+    draw_triangle();
+    CHECK(stub.bound_surface == real, "and the real surface is drawn to again");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3382,6 +3416,7 @@ int main(int argc, char** argv)
         return g_failures ? 1 : 0;
     }
     test_surface_set();
+    test_depth_only_target();
     test_surface_aliasing();
     test_mrt_set();
     test_texture_cache();
