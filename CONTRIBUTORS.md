@@ -1200,12 +1200,14 @@ First release here, 5 PRs in **v0.22.0**.
   skipped and logged instead of crashing the host (#971).
 
 ### kannibalk1w1 — [@kannibalk1w1](https://github.com/kannibalk1w1)
-First release here, 6 PRs in **v0.22.0**, written while bringing *Tokyo Jungle*
-to the Steam Deck.
+First release here, 6 PRs and three commits of #978 in **v0.22.0**, written
+while bringing *Tokyo Jungle* to the Steam Deck.
 - **Controllers**: SDL calls and the Vulkan window's event pump share a lock,
   which fixes a crash at launch on the Steam Deck (#937). Opt-in
   `PS3RECOMP_PAD_THREAD=1` polls and rumbles on a thread of its own (#979), and
   `PS3RECOMP_PAD_RUMBLE=<percent>` sets the strength (#982).
+- **Draw engine** (from #978): a cheaper check for changed textures, a fragment
+  program's analysis kept until its code changes, and an SSE4.1 vertex fetch.
 - `vperm` lifts to two `pshufb` on SSSE3 hosts (#975).
 - `PS3_MODS_ROOT` reads replacement files from a mods folder (#980), and a port
   can hook trophy unlocks to draw its own pop-up (#976).
