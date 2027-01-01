@@ -3659,7 +3659,7 @@ static struct {
     int          have_vp, have_sc;
     u32          stencil_ref;
     float        depth_bounds[2];     /* min, max for the next draw */
-    float        depth_bias[2];       /* constant, slope for the next draw */
+    float        depth_slope;         /* polygon offset's slope part for the next draw */
     float        blend_color[4];      /* r, g, b, a blend constant for the next draw */
     vk_buffer    indices;
     u32          warned;
@@ -3954,7 +3954,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
                                                                            : VK_CULL_MODE_BACK_BIT,
         .frontFace = (rs->front_face == 0x0901u) ? VK_FRONT_FACE_COUNTER_CLOCKWISE
                                                  : VK_FRONT_FACE_CLOCKWISE,
-        .depthBiasEnable = VK_TRUE,   /* the values are dynamic (vk_eng_set_depth_bias) */
+        .depthBiasEnable = VK_TRUE,   /* the slope is dynamic (vk_eng_set_depth_slope) */
         .lineWidth = 1.0f };
     VkPipelineMultisampleStateCreateInfo ms = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -4166,17 +4166,7 @@ static void vk_eng_set_depth_bounds(void* user, float min, float max)
     s_e2.depth_bounds[1] = vk_depth_bound(max, 1.0f);
 }
 
-/* Polygon offset. glPolygonOffset's units are steps of the guest depth buffer,
- * 2^-16 for Z16 and 2^-24 for Z24S8. On the D32F targets a Vulkan unit is
- * 2^(e-23) for a primitive whose largest depth has exponent e: 2^-24 over
- * [0.5, 1), where nearly all of a perspective scene's depth sits, so Z24 units
- * carry over as they are and a Z16 unit is 256 of them. */
-static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
-{
-    (void)user;
-    s_e2.depth_bias[0] = depth_bits == 16u ? units * 256.0f : units;
-    s_e2.depth_bias[1] = slope;
-}
+static void vk_eng_set_depth_slope(void* user, float slope) { (void)user; s_e2.depth_slope = slope; }
 
 static inline u32 vk_eng_fb_hash(const u32 key[RSX_BE_MAX_COLOR_TARGETS + 1])
 {
@@ -4645,7 +4635,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
     if (s_vk.depth_bounds_ok)
         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
-    pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
+    pvkCmdSetDepthBias(s_vk.cmd, 0.0f, 0.0f, s_e2.depth_slope);
     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                              P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
                              0, 1, &set, 0, NULL);
@@ -4689,7 +4679,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .set_scissor          = vk_eng_set_scissor,
     .set_stencil_ref      = vk_eng_set_stencil_ref,
     .set_depth_bounds     = vk_eng_set_depth_bounds,
-    .set_depth_bias       = vk_eng_set_depth_bias,
+    .set_depth_slope      = vk_eng_set_depth_slope,
     .set_blend_color      = vk_eng_set_blend_color,
     .draw                 = vk_eng_draw,
     .clear_color          = vk_eng_clear_color,

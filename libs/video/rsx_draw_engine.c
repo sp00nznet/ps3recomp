@@ -4107,6 +4107,26 @@ static void sink_end(void* user, const rsx_dispatch* r)
         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
         xf[6] = vp.translate[2];
     }
+    /* Polygon offset: the enable that applies is the one for what the
+     * primitive rasterises as. BIAS counts steps of the guest's fixed-point
+     * depth buffer (Z16 or Z24S8), the same size at every depth. A rasteriser's
+     * constant bias on a D32F target shrinks with the depth's exponent, which
+     * starves an orthographic shadow map, so it goes into the depth translate. */
+    float po_slope = 0.0f;
+    {
+        const u32 en = topology == RSX_TOPOLOGY_POINTS ? M_POLY_OFFSET_POINT
+                     : (topology == RSX_TOPOLOGY_LINES || topology == RSX_TOPOLOGY_LINE_STRIP)
+                       ? M_POLY_OFFSET_LINE : M_POLY_OFFSET_FILL;
+        if (eng_poly_offset_on() && (rsx_dsp_reg(&g.rsx, en) & 1u)) {
+            const u32 f = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FACTOR);
+            const u32 b = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
+            float units;
+            memcpy(&po_slope, &f, sizeof po_slope);
+            memcpy(&units, &b, sizeof units);
+            if (po_slope != po_slope) po_slope = 0.0f;   /* NaN */
+            if (units == units) xf[6] += units / (sf.depth_format == 1u ? 65536.0f : 16777216.0f);
+        }
+    }
     rsx_vp_set_epilogue_branch_bits(xf, rsx_dsp_reg(&g.rsx, 0x1FF8u));
     memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
     memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
@@ -4206,25 +4226,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
         g.be->set_blend_color(g.be->user, k);
     }
 
-    /* Polygon offset: dynamic state, like the stencil reference. The
-     * enable that applies is the one for what the primitive rasterises as. */
-    if (g.be->set_depth_bias) {
-        float slope = 0.0f, units = 0.0f;
-        const u32 en = topology == RSX_TOPOLOGY_POINTS ? M_POLY_OFFSET_POINT
-                     : (topology == RSX_TOPOLOGY_LINES || topology == RSX_TOPOLOGY_LINE_STRIP)
-                       ? M_POLY_OFFSET_LINE : M_POLY_OFFSET_FILL;
-        if (eng_poly_offset_on() && (rsx_dsp_reg(&g.rsx, en) & 1u)) {
-            const u32 f = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_FACTOR);
-            const u32 b = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
-            memcpy(&slope, &f, sizeof slope);
-            memcpy(&units, &b, sizeof units);
-            if (slope != slope) slope = 0.0f;   /* NaN */
-            if (units != units) units = 0.0f;
-        }
-        g.be->set_depth_bias(g.be->user, slope, units,
-                             /* SURFACE_FORMAT depth: 1 Z16, 2 Z24S8 */
-                             sf.depth_format == 1u ? 16u : 24u);
-    }
+    if (g.be->set_depth_slope) g.be->set_depth_slope(g.be->user, po_slope);
 
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
     rsx_vc_entry* vc_e = vc_hit;

@@ -240,15 +240,13 @@ typedef struct rsx_draw_backend {
      * (0x8001..0x8004) multiply by; a backend that leaves this NULL must not
      * map those factors. */
     void (*set_blend_color)(void* user, const float rgba[4]);
-    /* Optional. The NV4097 polygon offset for the next draw, called before
-     * every draw like the stencil reference (SET_POLY_OFFSET_{POINT,LINE,
-     * FILL}_ENABLE 0x0A60/0x0A64/0x0A68, SCALE_FACTOR 0x0A78, BIAS 0x0A7C).
-     * glPolygonOffset's terms: `slope` multiplies the primitive's maximum
-     * depth slope and `units` the smallest resolvable difference of a depth
-     * buffer of `depth_bits` bits (16 for Z16, 24 for Z24S8), so a backend
-     * whose depth format is another converts the units. Both are 0 when the
-     * offset is off. Left NULL, every draw is drawn without it. */
-    void (*set_depth_bias)(void* user, float slope, float units, u32 depth_bits);
+    /* Optional. The slope part of the NV4097 polygon offset for the next
+     * draw, called before every draw like the stencil reference
+     * (SET_POLY_OFFSET_{POINT,LINE,FILL}_ENABLE 0x0A60/0x0A64/0x0A68,
+     * SCALE_FACTOR 0x0A78): `slope` multiplies the primitive's maximum depth
+     * slope, 0 when the offset is off. The constant part (BIAS 0x0A7C) needs
+     * nothing from a backend: it is in the vertex program's depth translate. */
+    void (*set_depth_slope)(void* user, float slope);
     /* One draw. `indices` is NULL for a non-indexed one. Everything the
      * hardware has and the host does not -- quads, quad strips, fans,
      * polygons -- has already been expanded into a triangle list by the time

@@ -1794,76 +1794,78 @@ static void test_custom_guest_mapping(void)
 
 static u32 po_bits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
-/* What the backend was told before the last draw. */
-static float po_slope = -99.0f, po_units = -99.0f;
-static u32 po_depth_bits, po_calls;
-static void stub_set_depth_bias(void* u, float slope, float units, u32 bits)
-{ (void)u; po_slope = slope; po_units = units; po_depth_bits = bits; po_calls++; }
+/* The slope the backend was told before the last draw. */
+static float po_slope = -99.0f;
+static u32 po_calls;
+static void stub_set_depth_slope(void* u, float slope) { (void)u; po_slope = slope; po_calls++; }
 
-/* SET_POLY_OFFSET_FILL_ENABLE with SCALE_FACTOR and BIAS reaches the backend
- * as set_depth_bias(slope, units, depth bits) before each draw, Z16 or Z24
- * by the zeta format, and 0/0 while the offset is off. A title draws its
- * shadow casters, decals and projected shadows with an offset so they do
- * not fight the depth they sit on; the engine used to drop it. */
+/* SET_POLY_OFFSET_FILL_ENABLE with SCALE_FACTOR and BIAS: the slope reaches the
+ * backend before each draw, the bias the vertex program's depth translate in
+ * steps of the zeta format, Z16 or Z24, so that it is the same at every depth.
+ * Both are 0 while the offset is off. A title draws its shadow casters, decals
+ * and projected shadows with an offset so they do not fight the depth they sit
+ * on. */
 static void test_polygon_offset(void)
 {
     printf("-- polygon offset\n");
     engine_up();
     static rsx_draw_backend be;
     be = g_stub_backend;
-    be.set_depth_bias = stub_set_depth_bias;
+    be.set_depth_slope = stub_set_depth_slope;
     rsx_draw_engine_set_backend(&be);
     po_calls = 0;
 
     draw_triangle();
+    const float z0 = stub.vp_xf[6];
+#define PO_BIAS() (stub.vp_xf[6] - z0)
     CHECK(stub.n_draw == 1, "the draw executed");
-    CHECK(po_calls == 1 && po_slope == 0.0f && po_units == 0.0f,
-          "no offset: the backend is told 0/0 (%u calls, slope %g units %g)",
-          po_calls, po_slope, po_units);
+    CHECK(po_calls == 1 && po_slope == 0.0f,
+          "no offset: the backend is told 0 (%u calls, slope %g)", po_calls, po_slope);
 
     m(M_POLY_OFFSET_FACTOR, po_bits(-1.0f));
     m(M_POLY_OFFSET_BIAS, po_bits(-256.0f));
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f,
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f,
           "factor and bias alone change nothing while FILL is off");
 
     m(M_POLY_OFFSET_FILL, 1u);
     draw_triangle();
-    CHECK(po_slope == -1.0f && po_units == -256.0f && po_depth_bits == 24u,
-          "FILL on: -1/-256 against a Z24S8 zeta (slope %g units %g bits %u)",
-          po_slope, po_units, po_depth_bits);
+    CHECK(po_slope == -1.0f && PO_BIAS() == -256.0f / 16777216.0f,
+          "FILL on: -1, and -256 steps of a Z24S8 zeta (slope %g bias %g)", po_slope, PO_BIAS());
 
     m(M_SURFACE_FORMAT, 8u | (1u << 5));          /* A8R8G8B8, Z16 */
     m(M_POLY_OFFSET_FACTOR, po_bits(0.25f));
-    m(M_POLY_OFFSET_BIAS, po_bits(200.0f));
+    m(M_POLY_OFFSET_BIAS, po_bits(128.0f));
     draw_triangle();
-    CHECK(po_slope == 0.25f && po_units == 200.0f && po_depth_bits == 16u,
-          "a Z16 zeta says 16 bits (slope %g units %g bits %u)",
-          po_slope, po_units, po_depth_bits);
-    m(M_SURFACE_FORMAT, 8u | (2u << 5));          /* back to Z24S8 */
+    CHECK(po_slope == 0.25f && PO_BIAS() == 128.0f / 65536.0f,
+          "a Z16 zeta's steps are 2^-16 (slope %g bias %g)", po_slope, PO_BIAS());
 
     /* The enable for what the primitive rasterises as: LINE for lines. */
     m(M_POLY_OFFSET_FILL, 0u);
     m(M_POLY_OFFSET_LINE, 1u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f,
-          "LINE alone does not offset a triangle (slope %g units %g)", po_slope, po_units);
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f,
+          "LINE alone does not offset a triangle (slope %g bias %g)", po_slope, PO_BIAS());
     m(M_BEGIN_END, RSX_PRIMITIVE_LINES);
     m(M_DRAW_ARRAYS, 0u | ((2u - 1u) << 24));
     m(M_BEGIN_END, 0u);
-    CHECK(po_slope == 0.25f && po_units == 200.0f,
-          "LINE offsets a line list (slope %g units %g)", po_slope, po_units);
+    CHECK(po_slope == 0.25f && PO_BIAS() == 128.0f / 65536.0f,
+          "LINE offsets a line list (slope %g bias %g)", po_slope, PO_BIAS());
     m(M_POLY_OFFSET_LINE, 0u);
 
-    /* A NaN factor is no offset, not a NaN bias. */
+    /* A NaN is no offset, not a NaN depth. */
     m(M_POLY_OFFSET_FILL, 1u);
     m(M_POLY_OFFSET_FACTOR, 0x7FC00000u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 200.0f, "a NaN factor reads 0 (slope %g)", po_slope);
+    CHECK(po_slope == 0.0f && PO_BIAS() == 128.0f / 65536.0f, "a NaN factor reads 0 (slope %g)", po_slope);
+    m(M_POLY_OFFSET_BIAS, 0x7FC00000u);
+    draw_triangle();
+    CHECK(PO_BIAS() == 0.0f, "a NaN bias reads 0 (bias %g)", PO_BIAS());
 
     m(M_POLY_OFFSET_FILL, 0u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f, "FILL off again: 0/0");
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f, "FILL off again: none");
+#undef PO_BIAS
     engine_down();
 }
 
