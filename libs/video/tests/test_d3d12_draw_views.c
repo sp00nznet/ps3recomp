@@ -134,6 +134,27 @@ int main(void)
     assert(visible[14] == DRAW_VIEW_LIMIT + 1);
     draw_views_retire(&cache);
     assert(!refs);
+    /* Reuse across gaps, including a deliberate polynomial collision:
+     * 1*33+34 == 2*33+1. Neither direct writes nor pending nulls may
+     * alias even when the staged IDs happen to compare equal. */
+    DrawTable tables[256] = {0};
+    cache.active = 1;
+    cache.pending = 2;
+    cache.table[1] = 1;
+    cache.table[2] = 34;
+    assert(draw_table_source(tables, &cache, 0) == 0 && cache.pending == 2);
+    cache.direct = 1;
+    assert(draw_table_source(tables, &cache, 1) == 1 && cache.pending == 2);
+    cache.direct = 0;
+    assert(draw_table_source(tables, &cache, 2) == 0 && !cache.pending);
+    cache.pending = 2;
+    cache.table[1] = 2;
+    cache.table[2] = 1;
+    assert(draw_table_source(tables, &cache, 3) == 3 && cache.pending == 2);
+    assert(draw_table_source(tables, &cache, 4) == 3 && !cache.pending);
+    memset(tables, 0, sizeof tables);
+    cache.pending = 2;
+    assert(draw_table_source(tables, &cache, 5) == 5 && cache.pending == 2);
     puts("PASS draw views, references, contiguous and scattered copies, full heap and retirement");
     return 0;
 }
