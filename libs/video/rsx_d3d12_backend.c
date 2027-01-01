@@ -125,7 +125,6 @@ typedef struct {
         int set;
         u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
     } tex[16];
-    u32 rt_pitch;
     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
     int tex_ds[16];     /* pre-pass: OffDS read through unit u (its colour copy is tex_rt), -1 = none */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
@@ -166,6 +165,7 @@ typedef struct {
     int   indexed;
     u32   ib_first, index_count;
     u32   fp_sampled_units; /* actual FP reads; stale bound units are not dependencies */
+    u32   rt_pitch;     /* guest pitch of the colour target, for the CPU readback */
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -1804,7 +1804,9 @@ static void cpu_readback_written_surfaces(u32 fi)
             if (!rt->res || rt->off != target->offset || rt->w != size.width || rt->h != size.height ||
                 rt->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
             CPUReadbackDest dest = {cellGcmResolveLocated(1, rt->off), target->pitch};
-            if (readback_surface(rt->res, rt->w, rt->h, rt->dxgi, rt->st, fi, readback_guest_sink, &dest))
+            static int _log = 0;
+            if (readback_surface(rt->res, rt->w, rt->h, rt->dxgi, rt->st, fi, readback_guest_sink, &dest) &&
+                PS3_LOG_FIRST(_log, 8))
                 fprintf(stderr, "[D3D12] CPU surface readback 0x%08X %ux%u pitch=%u\n",
                         dest.guest, rt->w, rt->h, dest.pitch);
             break;
@@ -4251,6 +4253,18 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     return slot;
 }
 
+/* The target of a recorded surface copy, or -1 to skip the copy. off_rt_get
+ * replaces a target whose size or format differs, but this frame's draws and
+ * command list may already use it. */
+static int copy_dst_get(u32 off, u32 w, u32 h)
+{
+    int i = off_rt_find(off);
+    if (i >= 0 && s_d3d.off_rt[i].used &&
+        (s_d3d.off_rt[i].w != w || s_d3d.off_rt[i].h != h ||
+         s_d3d.off_rt[i].dxgi != DXGI_FORMAT_R8G8B8A8_UNORM)) return -1;
+    return off_rt_get(off, w, h, 8);
+}
+
 static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE rh;
@@ -5238,14 +5252,14 @@ static void render_frame(void)
         if (cellGcmOffsetIsDisplay(op->src) && op->width == s_d3d.width &&
             op->height == s_d3d.height && op->pitch == 4 * op->width) {
             op->from = -2;
-            op->to = off_rt_get(op->dst, op->width, op->height, 8);
+            op->to = copy_dst_get(op->dst, op->width, op->height);
             continue;
         }
         op->from=off_rt_find(op->src);
         if (op->from < 0 || op->width != op->pitch/4) continue;
         OffRT* src=&s_d3d.off_rt[op->from];
         if (src->h != op->height || (src->w != op->width && 2*src->w != op->width) || src->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
-        op->to=off_rt_get(op->dst,src->w,src->h,8);
+        op->to = copy_dst_get(op->dst, src->w, src->h);
     }
 
 #ifdef PS3RECOMP_D3D12_TARGET_INDEX

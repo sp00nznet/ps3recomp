@@ -135,6 +135,17 @@ int main(void)
     record_surface_copy(96, 576, 128, 16, 4);
     if (s_copy_count != 1 || s_copies[0].width != 32) return 1;
     s_copy_count = 0;
+    {
+        OffRT* rt = &s_d3d.off_rt[0];
+        rt->res = (ID3D12Resource*)rt; /* sentinel, never dereferenced */
+        rt->off = 512; rt->w = 32; rt->h = 4; rt->used = 1;
+        rt->dxgi = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s_d3d.rt_rtv_heap = s_d3d.srv_heap = (ID3D12DescriptorHeap*)rt;
+        CHECK(copy_dst_get(512, 32, 4) == 0, "copy into a target of the same size");
+        CHECK(copy_dst_get(512, 16, 4) < 0 && rt->res, "no copy replaces a target in use");
+        memset(rt, 0, sizeof *rt);
+        s_d3d.rt_rtv_heap = s_d3d.srv_heap = NULL;
+    }
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);

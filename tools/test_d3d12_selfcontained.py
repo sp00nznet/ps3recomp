@@ -14,6 +14,7 @@ from msvc_env import environ
 # tests that are in the tree.
 TESTS = {
     "test_d3d12_bc_heap": [],
+    "test_d3d12_cpu_readback": [],
     "test_d3d12_fp_source": [],
     "test_d3d12_pipeline_cache": [],
     "test_dxbc_producer": [],
