@@ -2,12 +2,13 @@
  * something reads that state: the vtable backend, or the walker without the
  * draw engine. With the draw engine up and no vtable, only the methods
  * rsx_process_method acts on beyond its state reach it (cellGcmSys.c,
- * gcm_legacy_method_has_effect). Subchannel 1 (not 2D by default) reaches
- * rsx_state the same way and is filtered the same way.
+ * gcm_legacy_method_has_effect).
  *
- * The draw engine is handed every subchannel, as some titles bind 3D to another
- * one (argument "subchannels"); PS3RECOMP_GCM_FIXED_SUBCHANNELS=1 (argument
- * "fixed") keeps 2D words, whose offsets alias 3D state, from it.
+ * Which subchannels are 3D is rsx_subchannel.h's rule. The others' offsets
+ * alias 3D state, so neither rsx_state nor the draw engine gets them: NV0039's
+ * copy command on subchannel 1 moves memory and nothing else, and a subchannel
+ * bound to subchannel 0's object is 3D (argument "subchannels").
+ * GCM_SUBCH1_2D=0 makes subchannel 1 3D (argument "one3d").
  *
  * cc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_legacy_state_filter.c
@@ -101,15 +102,17 @@ static void check(int ok, const char* what)
 static const u32 methods[] = { 0x0050u, 0x0A74u, 0x1EFCu, 0x1F00u, 0x0180u, 0x01A4u, 0x1D6Cu,
                                0x0208u, 0x1D70u, 0x2000u | 0x0104u, 0x2000u | 0x0300u, 0x1D74u };
 enum { N_METHODS = sizeof methods / sizeof methods[0] };
-/* What rsx_process_method is handed: the method without its subchannel. */
+/* What rsx_process_method is handed: the 3D ones. */
 static u32 bare[N_METHODS];
+static u32 n_bare;
 
 /* One single-word command per method, walked in one pass. */
 static void walk(u32 ctrl)
 {
     u32 io = 0;
+    n_bare = 0;
     for (u32 i = 0; i < N_METHODS; i++) {
-        bare[i] = methods[i] & 0x1FFCu;
+        if (methods[i] < 0x2000u) bare[n_bare++] = methods[i];
         gw32(IO_ADDR + io, (1u << 18) | methods[i]);
         gw32(IO_ADDR + io + 4, 0x10u + i);
         io += 8;
@@ -127,30 +130,64 @@ static int seen_exactly(const u32* want, u32 n)
     return 1;
 }
 
-/* What the draw engine gets of a 2D surface pitch (0x0304 on subchannel 3:
- * alpha test enable in 3D) between a 3D method and a driver one. */
-static void check_engine(u32 ctrl, int fixed)
+/* Walk `n` words; what the draw engine and rsx_state were handed is in
+ * engine_seen and legacy_seen. */
+static void walk_words(u32 ctrl, const u32* words, u32 n)
 {
-    static const u32 words[] = { (1u << 18) | 0x0A74u, 1, (1u << 18) | 0x6304u, 1, (1u << 18) | 0xE944u, 1 };
-    for (u32 i = 0; i < 6; i++) gw32(IO_ADDR + i * 4, words[i]);
-    engine_on = 1;
-    vm_write32(ctrl + 0, sizeof words);
+    for (u32 i = 0; i < n; i++) gw32(IO_ADDR + i * 4, words[i]);
+    engine_n = legacy_n = 0;
+    s_fifo_getoff = 0;
+    vm_write32(ctrl + 4, 0);
+    vm_write32(ctrl + 0, n * 4);
     cellGcm_rsx_process_fifo();
-    if (fixed)
-        check(engine_n == 2 && engine_seen[0] == 0x0A74u && engine_seen[1] == 0xE944u,
-              "fixed subchannels: the draw engine gets no 2D words");
-    else
-        check(engine_n == 3 && engine_seen[0] == 0x0A74u && engine_seen[1] == 0x6304u && engine_seen[2] == 0xE944u,
-              "the draw engine gets every subchannel");
+}
+#define WALK(...) do { static const u32 w_[] = { __VA_ARGS__ }; walk_words(ctrl, w_, sizeof w_ / sizeof w_[0]); } while (0)
+#define CMD(subch, method, count) (((u32)(count) << 18) | ((u32)(subch) << 13) | (method))
+
+static void check_engine(u32 ctrl)
+{
+    /* A 2D surface pitch (0x0304: alpha test enable in 3D) between a 3D method
+     * and a driver one. */
+    WALK(CMD(0, 0x0A74, 1), 1, CMD(3, 0x0304, 1), 1, CMD(7, 0x0944, 1), 1);
+    check(engine_n == 2 && engine_seen[0] == 0x0A74u && engine_seen[1] == 0xE944u,
+          "the draw engine gets the 3D and the driver words, not the 2D ones");
+
+    /* cellGcmSetTransferData, as libgcm emits it: 16 rows of 64 bytes, each row
+     * 128 apart, from one place in main memory to another. */
+#define SRC 0x00020000u
+#define DST 0x00030000u
+    for (u32 i = 0; i < 16 * 128; i++) { vm_base[IO_ADDR + SRC + i] = (u8)(1 + i * 7u); vm_base[IO_ADDR + DST + i] = 0; }
+    WALK(CMD(1, 0x0184, 2), 0xFEED0001u, 0xFEED0001u,
+         CMD(1, 0x030C, 8), SRC, DST, 128, 128, 64, 16, 0x101, 0,
+         CMD(1, 0x0310, 1), 0);
+    u32 wrong = 0;
+    for (u32 i = 0; i < 16 * 128; i++)
+        wrong += vm_base[IO_ADDR + DST + i] != (i % 128 < 64 ? vm_base[IO_ADDR + SRC + i] : 0);
+    check(wrong == 0, "a transfer on subchannel 1 copies exactly its rows");
+    check(engine_n == 0 && legacy_n == 0, "and writes no 3D state, neither the draw engine's nor rsx_state's");
+
+    /* The same through the parts libgcm also offers: the format once, then
+     * offsets, each pair started by its own notify. */
+    WALK(CMD(1, 0x0314, 5), 0, 0, 32, 1, 0x101,
+         CMD(1, 0x030C, 1), SRC + 4, CMD(1, 0x0310, 1), DST + 0x1000, CMD(1, 0x0328, 1), 0,
+         CMD(1, 0x030C, 1), SRC + 8, CMD(1, 0x0310, 1), DST + 0x2000, CMD(1, 0x0328, 1), 0);
+    check(!memcmp(vm_base + IO_ADDR + DST + 0x1000, vm_base + IO_ADDR + SRC + 4, 32) &&
+          !memcmp(vm_base + IO_ADDR + DST + 0x2000, vm_base + IO_ADDR + SRC + 8, 32),
+          "the registers keep their values from copy to copy");
+
+    /* Bound to subchannel 0's object, subchannel 2 is 3D too; rebound, not. */
+    WALK(CMD(0, 0x0000, 1), 0x31337000u, CMD(2, 0x0000, 1), 0x31337000u, CMD(2, 0x0A74, 1), 1,
+         CMD(2, 0x0000, 1), 0x31337001u, CMD(2, 0x0A74, 1), 0);
+    check(engine_n == 3 && engine_seen[2] == 0x0A74u, "a subchannel bound to subchannel 0's object is 3D");
 }
 
 int main(int argc, char** argv)
 {
     /* "trace": run under RSX_TRACE, which must keep the full stream. */
     const int trace = argc > 1 && strcmp(argv[1], "trace") == 0;
-    const int fixed = argc > 1 && strcmp(argv[1], "fixed") == 0;
+    const int one3d = argc > 1 && strcmp(argv[1], "one3d") == 0;
     if (trace) setenv("RSX_TRACE", "1", 1); else unsetenv("RSX_TRACE");
-    if (fixed) setenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS", "1", 1); else unsetenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS");
+    if (one3d) setenv("GCM_SUBCH1_2D", "0", 1); else unsetenv("GCM_SUBCH1_2D");
     setvbuf(stdout, NULL, _IONBF, 0);
     const uint32_t vm_size = ppu_hle_inject_base + 0x10000u;
     vm_base = (uint8_t*)calloc(1, vm_size);
@@ -161,21 +198,28 @@ int main(int argc, char** argv)
     const uint32_t ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
 
     /* On its own: the walker looks for a draw engine once. */
-    if (argc > 1 && !trace) { check_engine(ctrl, fixed); return fails; }
+    if (argc > 1 && !trace) {
+        engine_on = 1;
+        if (one3d) {
+            WALK(CMD(1, 0x0A74, 1), 1);
+            check(engine_n == 1 && engine_seen[0] == 0x0A74u, "GCM_SUBCH1_2D=0 makes subchannel 1 3D");
+        } else check_engine(ctrl);
+        return fails;
+    }
 
     engine_on = 0; vtable = NULL; walk(ctrl);
-    check(seen_exactly(bare, N_METHODS), "without the draw engine every method reaches rsx_state");
+    check(seen_exactly(bare, n_bare), "without the draw engine every 3D method reaches rsx_state");
 
     static rsx_backend dummy;
     engine_on = 1; vtable = &dummy; walk(ctrl);
-    check(seen_exactly(bare, N_METHODS), "with a vtable backend every method reaches rsx_state");
+    check(seen_exactly(bare, n_bare), "with a vtable backend every 3D method reaches rsx_state");
 
-    static const u32 effects[] = { 0x0050u, 0x0180u, 0x01A4u, 0x1D6Cu, 0x1D70u, 0x0104u, 0x1D74u };
+    static const u32 effects[] = { 0x0050u, 0x0180u, 0x01A4u, 0x1D6Cu, 0x1D70u, 0x1D74u };
     engine_on = 1; vtable = NULL; walk(ctrl);
     if (trace)
-        check(seen_exactly(bare, N_METHODS), "RSX_TRACE keeps every method with the draw engine and no vtable");
+        check(seen_exactly(bare, n_bare), "RSX_TRACE keeps every 3D method with the draw engine and no vtable");
     else
-        check(seen_exactly(effects, 7), "draw engine without a vtable: only reference, notify, DMA context and label methods");
+        check(seen_exactly(effects, 6), "draw engine without a vtable: only reference, notify, DMA context and label methods");
 
     printf("[gcm_legacy_state_filter] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     free(vm_base);

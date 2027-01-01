@@ -1343,15 +1343,15 @@ static void test_scissor(void)
 
 /* The subchannel is a binding slot: SET_OBJECT (method 0) binds an object to
  * it. Where subchannel k and subchannel 0 are both bound, k is 3D if it holds
- * the same object and keeps its own bank if not. Otherwise k is routed as the
- * FIFO walker routes it (cellGcmSys.c): subchannel 1 is 3D, subchannels 2..6
- * keep their own bank. A 2D or transfer engine's methods share offsets with
- * NV4097 state (NV3062's pitch and offsets, 0x0304-0x030C, are the 3D alpha
- * test enable, function and reference): stripped into the 3D bank, a transfer
- * between two draws switched the alpha test off and alpha-tested sprites drew
- * as black boxes. Both GCM_SUBCH1_2D and GCM_SUBCH_UNBOUND_3D are read once
- * into statics, so only the default routing is tested here. The handles are
- * arbitrary: only whether two of them are equal matters. */
+ * the same object and keeps its own bank if not. Otherwise libgcm's layout
+ * holds (rsx_subchannel.h): only subchannel 0 is 3D. A 2D or transfer engine's
+ * methods share offsets with NV4097 state (NV3062's pitch and offsets,
+ * 0x0304-0x030C, are the 3D alpha test enable, function and reference):
+ * stripped into the 3D bank, a transfer between two draws switched the alpha
+ * test off and alpha-tested sprites drew as black boxes. Both GCM_SUBCH1_2D and
+ * GCM_SUBCH_UNBOUND_3D are read once into statics, so only the default routing
+ * is tested here. The handles are arbitrary: only whether two of them are equal
+ * matters. */
 #define OBJ_3D    0x0000A3D0u
 #define OBJ_2D    0x0000B2D0u
 
@@ -1403,7 +1403,7 @@ static void check_3d(u32 sc, const char* what)
 
 static void test_2d_subchannels(void)
 {
-    printf("-- subchannels: bound objects, else the walker's split\n");
+    printf("-- subchannels: bound objects, else libgcm's layout\n");
 
     /* Subchannel 0 is the 3D object; 1..6 each have a different object.
      * Subchannel 7 is not tested: its methods are all >= 0xE000, which take the
@@ -1434,16 +1434,16 @@ static void test_2d_subchannels(void)
     check_3d(2, "bound back to subchannel 0's object");
     engine_down();
 
-    /* No SET_OBJECT seen at all, which is what the HLE init gives: the walker's
-     * split. */
+    /* No SET_OBJECT seen at all, which is what the HLE init gives: libgcm's
+     * layout. */
     engine_up();
+    check_own_bank(1, "unbound");
     check_own_bank(2, "unbound");
     check_own_bank(3, "unbound");
-    check_3d(1, "unbound");
     engine_down();
 
     /* Bound, but subchannel 0 never was: there is nothing to compare with, so
-     * the walker's split again. A title binding its 2D objects itself must not
+     * libgcm's layout again. A title binding its 2D objects itself must not
      * put their methods back on the 3D state. */
     engine_up();
     m((2u << 13) | 0x0000, OBJ_2D);
@@ -1451,14 +1451,14 @@ static void test_2d_subchannels(void)
     m((1u << 13) | 0x0000, OBJ_2D + 1u);
     check_own_bank(2, "bound, subchannel 0 not bound");
     check_own_bank(4, "bound, subchannel 0 not bound");
-    check_3d(1, "bound, subchannel 0 not bound");
+    check_own_bank(1, "bound, subchannel 0 not bound");
     engine_down();
 
-    /* Subchannel 0 bound, subchannel k not: the walker's split too. */
+    /* Subchannel 0 bound, subchannel k not: libgcm's layout too. */
     engine_up();
     m((0u << 13) | 0x0000, OBJ_3D);
     check_own_bank(3, "subchannel 0 bound, this one not");
-    check_3d(1, "subchannel 0 bound, this one not");
+    check_own_bank(1, "subchannel 0 bound, this one not");
     engine_down();
 }
 
@@ -1538,6 +1538,36 @@ static void test_transfer_coherence(void)
     CHECK(rd[0] == 0x44 && rd[1] == 0x11 && rd[2] == 0x22 && rd[3] == 0x33 &&
           rd[4] == 0x44 && rd[7] == 0x33,
           "the surface's R,G,B,A pixels land in guest memory as A8R8G8B8");
+
+    /* Pitch 0 is one unbroken run, as libgcm sends an NV0039 copy of whole rows:
+     * three rows from row 2 on, then four pixels of row 7. */
+    memset(vm_base + GUEST_LOCAL_EA + 0x40000u, 0, 8u * 1024u);
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x40000u + 2u * 1024u, 0u, 3u * 256u, 1u);
+    const u8* run = vm_base + GUEST_LOCAL_EA + 0x40000u;
+    CHECK(run[2u * 1024u - 1u] == 0 && run[2u * 1024u] == 0x44 && run[5u * 1024u - 1u] == 0x33 && run[5u * 1024u] == 0,
+          "an unbroken run reads back exactly its rows");
+    memset(&g_written, 0, sizeof g_written);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x40000u + 2u * 1024u, 0u, 3u * 256u, 1u);
+    CHECK(g_written.n == 1 && g_written.surface == surface && g_written.x == 0 && g_written.y == 2 &&
+          g_written.w == 256 && g_written.h == 3, "and is pushed as rows (%u,%u %ux%u)",
+          g_written.x, g_written.y, g_written.w, g_written.h);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x40000u + 7u * 1024u + 16u, 0u, 4u, 1u);
+    CHECK(g_written.n == 2 && g_written.x == 4 && g_written.y == 7 && g_written.w == 4 && g_written.h == 1,
+          "a run shorter than a row is part of one (%u,%u %ux%u)",
+          g_written.x, g_written.y, g_written.w, g_written.h);
+
+    /* A texture whose bytes a transfer moved within the frame is read again on
+     * its next use, not on the next frame. */
+    const u32 tex = 0x000C0000u;
+    memset(vm_base + GUEST_LOCAL_EA + tex, 0x11, 64);
+    bind_texture_unit(RSX_LOCATION_LOCAL, tex);
+    draw_triangle();
+    const int uploads = stub.n_texture_upload;
+    memset(vm_base + GUEST_LOCAL_EA + tex, 0x22, 64);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, tex, 0u, 16u, 1u);
+    draw_triangle();
+    CHECK(stub.n_texture_upload == uploads + 1 && g_upload_first[0] == 0x22,
+          "a texture a transfer wrote is uploaded again in the same frame (%d -> %d)", uploads, stub.n_texture_upload);
     engine_down();
 }
 

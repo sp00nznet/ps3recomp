@@ -10,6 +10,7 @@
 
 #include "rsx_live_draw.h"
 #include "rsx_draw_engine.h"
+#include "rsx_subchannel.h"
 #include "rsx_tiling.h"
 #include "gcm_report_clock.h"
 #include "ps3emu/ps3_env_once.h"
@@ -1249,6 +1250,16 @@ static struct {
                      * an NV309E offset, breaking every inline transfer. */
 } s_nv309e;
 
+/* NV0039 memory-to-memory copy (cellGcmSetTransferData), its registers from
+ * 0x030C on in order. */
+static struct {
+    u32 src_dma, dst_dma;
+    u32 off_in, off_out, pitch_in, pitch_out, line_len, lines, format;
+} s_nv0039;
+
+/* What each FIFO subchannel drives (rsx_subchannel.h). */
+static rsx_subchannels s_subch;
+
 /* Execute one NV3089 blit into the currently-bound NV3062 destination surface.
  * Point-sampled: ds/dx and dt/dy are 20.12 fixed point and are 0x100000 (1.0)
  * for the straight uploads this exists for; a scaled blit still lands, just
@@ -1616,6 +1627,48 @@ static void nv3089_blit(void)
                out_w, out_h, f, src, in_pitch, dst, dst_pitch, out_x, out_y); } }
 }
 
+/* Copy `lines` lines of `line_len` bytes, one byte every `format & 0xFF` from
+ * the source to one every `format >> 8` of the destination. It is how a title
+ * moves memory the PPU should not touch: Starhawk closes the gaps in its
+ * texture pool with it, and with the copy missing every moved texture was read
+ * from an address its bytes had never reached. libgcm also patches fragment
+ * program constants in local memory this way. Both pitches are signed. */
+static void nv0039_copy(void)
+{
+    const u32 n = s_nv0039.line_len, step_in = s_nv0039.format & 0xFFu, step_out = (s_nv0039.format >> 8) & 0xFFu;
+    const u32 sloc = s_nv0039.src_dma != 0xFEED0001u ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+    const u32 dloc = s_nv0039.dst_dma != 0xFEED0001u ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+    if (!n || !s_nv0039.lines) return;
+    u8* row = gcm_rows(n);
+    if (!row) return;
+    /* Whole pixels may be a surface only the GPU holds.
+     * ponytail: not for a copy that runs bottom up (negative pitch). */
+    const int pixels = !((s_nv0039.off_in | s_nv0039.off_out | n) & 3u) && step_in == 1 && step_out == 1 &&
+                       (s32)(s_nv0039.pitch_in | s_nv0039.pitch_out) >= 0;
+    if (pixels && rsx_draw_engine_enabled())
+        rsx_draw_engine_guest_read(sloc, s_nv0039.off_in, s_nv0039.pitch_in, n / 4u, s_nv0039.lines);
+    if (pixels && rsx_live_draw_enabled())
+        rsx_live_draw_blit(sloc, s_nv0039.off_in, s_nv0039.pitch_in, dloc, s_nv0039.off_out, s_nv0039.pitch_out,
+                           n / 4u, s_nv0039.lines);
+    for (u32 y = 0; y < s_nv0039.lines; y++) {
+        const u32 from = s_nv0039.off_in + y * s_nv0039.pitch_in, to = s_nv0039.off_out + y * s_nv0039.pitch_out;
+        if (step_in == 1 && step_out == 1) {
+            if (rsx_tiled_read(&s_gcm_mem, sloc, from, row, n)) rsx_tiled_write(&s_gcm_mem, dloc, to, row, n);
+        } else for (u32 x = 0; x < n; x++) {
+            if (rsx_tiled_read(&s_gcm_mem, sloc, from + x * step_in, row, 1))
+                rsx_tiled_write(&s_gcm_mem, dloc, to + x * step_out, row, 1);
+        }
+    }
+    if (pixels && rsx_draw_engine_enabled())
+        rsx_draw_engine_guest_wrote(dloc, s_nv0039.off_out, s_nv0039.pitch_out, n / 4u, s_nv0039.lines);
+    { static int logged = 0, cap = -1;
+      if (cap < 0) { const char* e = getenv("NV0039_DBG"); cap = e ? atoi(e) : 0; }
+      if (logged < cap) { logged++;
+        printf("[NV0039] %u:0x%08X/%d -> %u:0x%08X/%d, %u bytes x %u, format 0x%X\n", sloc, s_nv0039.off_in,
+               (int)s_nv0039.pitch_in, dloc, s_nv0039.off_out, (int)s_nv0039.pitch_out, n, s_nv0039.lines,
+               s_nv0039.format); } }
+}
+
 static void gcm_2d_method(u32 subch, u32 method, u32 data)
 {
     /* GCM2D_TRACE=1: histogram of (subchannel, method) actually seen. The
@@ -1642,10 +1695,25 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
               printf("---%c", 10);
           }
       } }
-    /* Subchannel bindings are libgcm-version-specific (SET_OBJECT binds are
-     * not tracked): demosaic's SDK emits dest-surface on sub 3 and image-from-
-     * CPU on sub 5 (cellGcmSetInlineTransfer: 0x4630C / 0xCA304 / 0xA400
-     * headers); other versions use the classic 2 / 4. Accept both. */
+    if (subch == 1) {                       /* NV0039 memory-to-memory copy */
+        switch (method) {
+        case 0x0184: s_nv0039.src_dma   = data; return;
+        case 0x0188: s_nv0039.dst_dma   = data; return;
+        case 0x030C: s_nv0039.off_in    = data; return;
+        case 0x0310: s_nv0039.off_out   = data; return;
+        case 0x0314: s_nv0039.pitch_in  = data; return;
+        case 0x0318: s_nv0039.pitch_out = data; return;
+        case 0x031C: s_nv0039.line_len  = data; return;
+        case 0x0320: s_nv0039.lines     = data; return;
+        case 0x0324: s_nv0039.format    = data; return;
+        case 0x0328: nv0039_copy(); return;         /* BUFFER_NOTIFY starts it */
+        }
+        return;
+    }
+    /* Subchannel bindings are libgcm-version-specific: demosaic's SDK emits
+     * dest-surface on sub 3 and image-from-CPU on sub 5
+     * (cellGcmSetInlineTransfer: 0x4630C / 0xCA304 / 0xA400 headers); other
+     * versions use the classic 2 / 4. Accept both. */
     if (subch == 2 || subch == 3) {         /* NV3062 context surface 2D */
         switch (method) {
         case 0x0184: case 0x0188: s_gcm2d.dst_dma = data; return;
@@ -1672,9 +1740,10 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
         case 0x0308: s_gcm2d.size_out = data; return;
         case 0x030C: return;                /* SIZE_IN */
         }
-        if (method >= 0x0400 && method <= 0x07FC) {
-            /* COLOR data word: write into the destination surface. Inline
-             * transfers use format Y32 (4 bytes/px, one row per point.y).
+        if (method >= 0x0400) {
+            /* COLOR data word (0x0400-0x1FFC, 1792 of them): write into the
+             * destination surface. Inline transfers use format Y32 (4 bytes/px,
+             * one row per point.y).
              * DMA 0xFEED0000 = local memory, 0xFEED0001 = main memory. */
             u32 idx = (method - 0x0400) >> 2;
             u32 px  = (s_gcm2d.point & 0xFFFF) + idx;
@@ -1727,7 +1796,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
         }
         return;
     }
-    /* NV0039 / NV309E: not implemented yet -- log first sightings. */
+    /* No engine here: log first sightings. */
     /* GCM2D_DBG=<N> raises the cap and adds the data word: the fixed 8 showed
      * only that SOMETHING was unhandled, not enough to implement it. */
     static int warned = 0, wcap = -1;
@@ -2398,9 +2467,9 @@ static int gcm_word_diag(void)
     return on;
 }
 
-/* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
- * plus the methods whose answer the walker writes itself. `end_off`: the IO
- * offset just past the command the word belongs to. */
+/* One data word for the 3D engine, plus the methods whose answer the walker
+ * writes itself. `end_off`: the IO offset just past the command the word
+ * belongs to. */
 static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
 {
     extern u32 g_rsx_last_reference;
@@ -2976,15 +3045,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_fifo_getoff += 4 + count * 4;
                 continue;
             }
-            static int s1_2d = -1;
-            if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
+            const u32 bind_ea = method == 0 ? gcm_io2ea(s_fifo_getoff + 4) : 0;
+            const int is_3d = count && rsx_subchannel_is_3d(&s_subch, subch, method, bind_ea ? vm_read32(bind_ea) : 0);
             /* A run of 3D methods inside one 1 MB IO page, with no per-word
              * diagnostic on: its words are contiguous in guest memory, so the
              * offset is translated once and the per-word checks below, none of
              * which can match, are skipped. Most of a frame's words come this
              * way (God of War HD: about five million vertex-program microcode and
              * constant words a second). */
-            if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
+            if (!wdiag && is_3d &&
                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
                 if (dea) {
@@ -3025,16 +3094,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     if (s_user_handler_opd) cellGcmQueueUserCommand(vm_read32(dea));
                     continue;
                 }
-                /* GCM_SUBCH1_3D=1: treat subchannel 1 as the 3D object too.
-                 * The title issues NV4097 methods on it -- 0x1A80..0x1AC0 is
-                 * SET_TEXTURE_OFFSET for units 4-6 -- and the 2D path silently
-                 * discards whatever it does not recognise, so that state never
-                 * reaches the renderer. SET_OBJECT binds are not tracked, which
-                 * is what makes the subchannel-to-engine mapping a guess. */
                 /* GCM_OBJDBG=1: log every SET_OBJECT (method 0). The handle a
                  * title binds to a subchannel is what says which engine that
-                 * subchannel drives; comparing subchannel 1 against subchannel 0
-                 * turns the routing below from a guess into a reading. */
+                 * subchannel drives (rsx_subchannel.h). */
                 if (wdiag) { static int od = -1;
                   if (od < 0) { const char* e = getenv("GCM_OBJDBG"); od = e ? 1 : 0; }
                   if (od && m == 0) {
@@ -3045,20 +3107,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           printf("[GCM-OBJ] subch=%u SET_OBJECT handle=0x%08X%c",
                                  subch, h, 10); fflush(stdout);
                       } } }
-                /* The subchannel is a binding slot, not an engine selector: a
-                 * title may bind NV4097 to something other than subchannel 0.
-                 * Twisted Metal uses subchannel 1, and caner (canersaka) hit
-                 * the same thing in Yakuza Dead Souls, where SPU-built command
-                 * lists bind NV4097 elsewhere -- his rsx_live_draw.c masks the
-                 * subchannel out of the method for exactly this reason.
-                 *
-                 * gcm_2d_method only ever handles subchannels 2..7 (NV3062,
-                 * NV308A/NV309E, NV3089), so anything arriving on 1 was being
-                 * dropped on the floor -- for this title that included
-                 * SET_SHADER_PROGRAM, leaving one stale fragment program bound
-                 * for every draw in the game. Treat the subchannels the 2D path
-                 * does not claim as 3D. GCM_SUBCH1_2D=1 restores the old split.
-                 */
                 /* GCM_SUBCH_GATE=<file>: while <file> exists, log every method on a
                  * non-zero subchannel -- what each binding slot actually carries. */
                 if (wdiag) { static const char* sg = (const char*)-1; static unsigned poll; static int open_g;
@@ -3083,11 +3131,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   } }
                 /* Mirror the whole method stream into the live NV4097->D3D12
                  * engine (caner / canersaka). Inert unless RSX_LIVE_DRAW is set.
-                 * It wants the raw method with its subchannel bits -- it
-                 * canonicalises with & 0x1FFC itself. */
+                 * A 3D word goes in as subchannel 0's, any other with its
+                 * subchannel bits, which keep it out of the 3D state. */
                 if (wdiag) { static int live = -1;
                   if (live < 0) live = rsx_live_draw_enabled();
-                  if (live) rsx_live_draw_method((subch << 13) | m, vm_read32(dea)); }
+                  if (live) rsx_live_draw_method(is_3d ? m : (subch << 13) | m, vm_read32(dea)); }
                 /* GCM_METHOD_HIST=<secs>: every <secs>, the most frequent
                  * (subchannel, method) pairs dispatched since the last report --
                  * what a frame is actually made of when nothing draws. */
@@ -3115,18 +3163,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
 
                 /* And into the platform-neutral register-file draw engine,
                  * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
-                 * It wants the raw method with its subchannel bits for the
-                 * same reason the live engine does, and masks them itself. */
-                if (wdiag) { static int eng = -1, fixed = -1;
+                 * It gets the 3D words, as subchannel 0's, and the driver
+                 * methods; the other engines' work is done here. */
+                if (wdiag) { static int eng = -1;
                   if (eng < 0) eng = rsx_draw_engine_enabled();
-                  /* PS3RECOMP_GCM_FIXED_SUBCHANNELS=1, only for a known FIFO
-                   * layout: 2D offsets alias NV4097 state, but other titles
-                   * bind 3D to different slots. Keep the full driver method
-                   * range in either layout. */
-                  if (fixed < 0) { const char* e = getenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS"); fixed = e ? atoi(e) : 0; }
                   const u32 full = (subch << 13) | m;
-                  if (eng && (!fixed || !subch || (subch == 1 && !s1_2d) || full >= 0xE000u))
-                      rsx_draw_engine_method(full, vm_read32(dea)); }
+                  if (eng && (is_3d || full >= 0xE000u))
+                      rsx_draw_engine_method(is_3d ? m : full, vm_read32(dea)); }
 
                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                  * for any run, live engine or not, so the method stream and the
@@ -3153,7 +3196,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     cellGcmQueueUserCommand(vm_read32(dea));
                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
-                } else if (subch == 0 || (subch == 1 && !s1_2d)) {
+                } else if (is_3d) {
                     gcm_3d_method(&s_state, m, vm_read32(dea), legacy_state_live, s_fifo_getoff + 4 + count * 4);
                 } else
                     gcm_2d_method(subch, m, vm_read32(dea));

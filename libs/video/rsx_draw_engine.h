@@ -369,10 +369,9 @@ void rsx_draw_engine_set_guest_memory(rsx_vertex_guest_ptr_fn reader, void* user
 int  rsx_draw_engine_init(u32 width, u32 height);
 void rsx_draw_engine_shutdown(void);
 
-/* One FIFO method, with its subchannel bits still on: the engine masks them
- * out itself, as rsx_live_draw_method (6902-6976) does, because a title whose
- * SPU-built command lists bind NV4097 to another subchannel would otherwise
- * write its state into the wrong register bank. */
+/* One FIFO method, with its subchannel bits still on, or already stripped by a
+ * walker that routes (cellGcmSys.c). rsx_subchannel.h says which subchannels
+ * are 3D; the others' words stay out of the 3D state. */
 void rsx_draw_engine_method(u32 method, u32 arg);
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
@@ -395,17 +394,19 @@ void rsx_draw_engine_present_buffer(u32 buffer_id);
 void rsx_draw_engine_note_flip(u32 buffer_id);
 
 /* Guest memory and the surfaces the engine renders on the host GPU, kept
- * coherent around a 2D transfer (NV3089) that the FIFO walker performs on
- * guest memory. A title copies its rendered scene out to main memory for
+ * coherent around a 2D transfer (NV3089, NV0039) that the FIFO walker performs
+ * on guest memory. A title copies its rendered scene out to main memory for
  * post-processing, back into VRAM, and into its display buffer with such
  * transfers; on the engine those pixels exist only on the GPU.
  *
  * Before the transfer reads guest bytes, guest_read writes the pixels of any
  * engine surface in that rectangle back to guest memory. After it writes,
  * guest_wrote pushes the guest bytes into any engine surface the rectangle
- * falls in. `offset` is the rectangle's first byte, `pitch` the guest row
- * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
- * out with the same pitch take part; anything else is left alone. */
+ * falls in, and has cached textures there checked again on their next use.
+ * `offset` is the rectangle's first byte, `pitch` the guest row pitch, `w` and
+ * `h` in 32-bit pixels; pitch 0 is one unbroken run of `w`. Only
+ * 8-bit-per-channel surfaces laid out with the same pitch take part; anything
+ * else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 

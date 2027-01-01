@@ -15,6 +15,7 @@
 #include "rsx_fp_decompiler.h"
 #include "rsx_primitives.h"
 #include "rsx_restart_cuts.h"
+#include "rsx_subchannel.h"
 #include "rsx_point_sprite.h"
 #include "rsx_tiling.h"
 #include "rsx_vertex_formats.h"
@@ -246,10 +247,7 @@ static struct {
     u64 vc_bypass, vc_stats_frame;
     u64 vc_new_indices, vc_new_vertices;  /* misses: indices not seen, or bytes/state changed */
 
-    /* The object a title bound to each FIFO subchannel (SET_OBJECT, method 0),
-     * and whether it has bound one: see rsx_draw_engine_method. */
-    u32 subch_object[8];
-    u8  subch_bound[8];
+    rsx_subchannels subch;      /* what each FIFO subchannel drives */
 } g;
 
 /* The decompilers' HLSL. The VP decompiler builds bodies up to 192 KB. */
@@ -1053,6 +1051,28 @@ static u32 eng_surface_at(u32 location, u32 offset, u32 pitch, u32* xb, u32* y)
     return best;
 }
 
+/* An unbroken run of `w` pixels (pitch 0) as rows of the surface it starts in:
+ * libgcm folds an NV0039 copy of whole rows into one line.
+ * ponytail: whole rows, or part of one; the tail of a run that ends inside a
+ * row stays guest memory. */
+static void eng_run_to_rows(u32 location, u32 offset, u32* pitch, u32* w, u32* h)
+{
+    const eng_surface* best = NULL;
+    for (u32 i = 0; i < g.n_surfaces; i++) {
+        const eng_surface* s = &g.surfaces[i];
+        if (s->handle && s->pitch && s->location == location && offset >= s->offset &&
+            offset - s->offset < s->pitch * s->h && (!best || s->offset > best->offset)) best = s;
+    }
+    if (!best) return;
+    *pitch = best->pitch;
+    *h = 1;
+    if (*w * 4u < best->pitch) return;
+    *h = *w * 4u / best->pitch;
+    *w = best->pitch / 4u;
+}
+
+static void eng_textures_touch(u32 location, u32 offset, u32 bytes);
+
 static u8* s_coherence_rows;
 static u32 s_coherence_cap;
 
@@ -1151,7 +1171,9 @@ static void eng_surface_store(u32 slot, u32 xb, u32 y, u32 bytes, u32 h)
 
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
-    if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+    if (!g.ready || !g.be->readback) return;
+    if (!pitch) eng_run_to_rows(location, offset, &pitch, &w, &h);
+    if (!pitch || !w || !h) return;
     u32 xb = 0, y = 0;
     const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y);
     if (slot == ENG_INVALID) {
@@ -1173,7 +1195,10 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
 
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
-    if (!g.ready || !g.be->color_target_write || !pitch || !w || !h) return;
+    if (!g.ready || !w || !h) return;
+    eng_textures_touch(location, offset, pitch * (h - 1u) + w * 4u);
+    if (!pitch) eng_run_to_rows(location, offset, &pitch, &w, &h);
+    if (!g.be->color_target_write || !pitch || !h) return;
     u32 x = 0, y = 0;
     const u32 slot = eng_surface_at(location, offset, pitch, &x, &y);
     /* color_target_write takes R,G,B,A bytes: an A8R8G8B8 surface only. */
@@ -4589,47 +4614,6 @@ void rsx_draw_engine_shutdown(void)
     g.be = be;
 }
 
-/* Does a method on this FIFO subchannel belong to the 3D object (NV4097)?
- *
- * The subchannel is a binding slot, not an engine selector: SET_OBJECT (method
- * 0) binds an object to it. A 2D or transfer engine's methods share offsets
- * with NV4097 state: NV3062's pitch and offsets (0x0304-0x030C) are the 3D
- * alpha test enable, function and reference, so stripped into the 3D bank a
- * transfer between two draws switched the alpha test off (Folklore's leaf
- * cards drew as black boxes).
- *
- *   subchannel 0                      3D
- *   it and subchannel 0 both bound    3D if they hold the same object, else
- *                                     its own bank
- *   anything else                     as the FIFO walker routes it
- *                                     (cellGcmSys.c): subchannel 1 is 3D
- *                                     unless GCM_SUBCH1_2D=1, subchannels
- *                                     2..6 keep their own bank
- *
- * The HLE cellGcmInit never sends SET_OBJECT, so for most titles nothing is
- * bound and the walker's split is the rule that applies. A binding is only
- * trusted when there is a subchannel 0 binding to compare it with, so a title
- * that binds its own 2D objects cannot put their methods back on 3D state.
- * GCM_SUBCH_UNBOUND_3D=1 makes subchannels 2..6 3D wherever the walker's split
- * applies, for a title that sends NV4097 methods there without both bindings.
- * Known limits: methods on subchannel 1 under the walker's split go to the 3D
- * bank, so a transfer object there (NV0039) writes 0x0184-0x0188 and
- * 0x030C-0x0328 (alpha reference, blend enable, factors, colour and equation,
- * colour mask, stencil test enable), as the walker treats it. And a title that
- * binds NV4097 on a second subchannel under a different handle from subchannel
- * 0's has that subchannel kept apart from the 3D state. */
-static int eng_subch_is_3d(u32 subch)
-{
-    if (subch == 0) return 1;
-    if (g.subch_bound[subch] && g.subch_bound[0])
-        return g.subch_object[subch] == g.subch_object[0];
-    static int s1_2d = -1, unbound_3d = -1;
-    if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e && atoi(e) != 0; }
-    if (unbound_3d < 0) { const char* e = getenv("GCM_SUBCH_UNBOUND_3D"); unbound_3d = e && atoi(e) != 0; }
-    if (subch == 1) return !s1_2d;
-    return unbound_3d;
-}
-
 void rsx_draw_engine_method(u32 method, u32 arg)
 {
     if (!g.ready) return;
@@ -4638,15 +4622,11 @@ void rsx_draw_engine_method(u32 method, u32 arg)
      * the address, and everything on subchannel 7 is one. */
     u32 m = method & 0xFFFCu;
     if (m < 0xE000u) {
-        if ((m & 0x1FFCu) == 0u) {          /* SET_OBJECT */
-            g.subch_object[subch] = arg;
-            g.subch_bound[subch] = 1;
-        }
         /* A 3D subchannel's methods strip the subchannel and land in the
          * NV4097 bank; any other subchannel keeps its own registers: the full
          * method, subchannel bits included, which is also how
          * rsx_live_draw_method feeds rsx_dispatch_method. */
-        if (eng_subch_is_3d(subch)) m &= 0x1FFCu;
+        if (rsx_subchannel_is_3d(&g.subch, subch, m, arg)) m &= 0x1FFCu;
     }
     if (m == 0x0050u || m == 0x006Cu ||     /* NV406E reference, semaphore release */
         m == 0x1D70u || m == 0x1D74u ||     /* NV4097 back-end, texture-read release */

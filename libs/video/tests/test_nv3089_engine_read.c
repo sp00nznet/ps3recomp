@@ -17,9 +17,9 @@
  * its tiled address. A source there is read through it, by NV3089 and by NV309E's swizzled copy, and an NV308A inline
  * word into it lands at its tiled address.
  *
- * clang -std=gnu17 -I include -I libs/video libs/video/tests/test_nv3089_engine_read.c -Wl,-dead_strip -pthread
- *   -o /tmp/test_nv3089_engine_read && /tmp/test_nv3089_engine_read
- *   (gcc: -ffunction-sections -fdata-sections -Wl,--gc-sections)
+ * NV0039's memory copy moves bytes, not pixels, and asks the engine for its rectangle the same way.
+ *
+ * tools/test_nv3089_engine_read.py builds and runs it.
  */
 #include "../cellGcmSys.c"
 #include "../rsx_tiling.c"
@@ -55,7 +55,9 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
 void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
 /* guest_read is defined below: it plays the engine's part. */
-void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+static u32 s_wrote[6];              /* location, offset, pitch, w, h, calls */
+void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h)
+{ s_wrote[0] = l; s_wrote[1] = o; s_wrote[2] = p; s_wrote[3] = w; s_wrote[4] = h; s_wrote[5]++; }
 int  rsx_live_draw_enabled(void) { return 0; }
 void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
 int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
@@ -92,6 +94,7 @@ static u32 s_src_off = SRC_OFF;     /* the blit source's first pixel */
 void rsx_draw_engine_guest_read(u32 loc, u32 off, u32 pitch, u32 w, u32 h)
 {
     s_reads++;
+    if (!pitch) pitch = w * 4u;                                 /* an unbroken run */
     for (u32 y = 0; y < h; y++)
         for (u32 x = 0; x < w; x++) {
             const u32 at = off + y * pitch + x * 4u;
@@ -233,6 +236,44 @@ static void inline_tiled_case(void)
     fails += !ok;
 }
 
+/* NV0039: `lines` lines of `n` bytes, one every `in` bytes of the source to one every `out` of the destination. */
+static void copy_case(const char* what, int from_main, u32 src, int pin, int to_main, u32 dst, int pout,
+                      u32 n, u32 lines, u32 in, u32 out, int engine)
+{
+    memset(vm_base + MAIN_EA, 0, 0x100000u);
+    memset(vm_base + LOCAL_BASE, 0, 0x200000u);
+#define AT(main, off) (vm_base + ((main) ? main_ea(off) : LOCAL_BASE + (off)))
+#define BYTE(y, x) (u8)(1u + (y) * 31u + (x) * 7u)
+    for (u32 y = 0; y < lines; y++)
+        for (u32 x = 0; x < n; x++) *AT(from_main, src + y * (u32)pin + x * in) = BYTE(y, x);
+    s_reads = 0;
+    s_src_off = src;
+    memset(s_wrote, 0, sizeof s_wrote);
+    const u32 words[][2] = { { 0x0184, from_main ? 0xFEED0001u : 0xFEED0000u }, { 0x0188, to_main ? 0xFEED0001u : 0xFEED0000u },
+                             { 0x030C, src }, { 0x0310, dst }, { 0x0314, (u32)pin }, { 0x0318, (u32)pout },
+                             { 0x031C, n }, { 0x0320, lines }, { 0x0324, (out << 8) | in }, { 0x0328, 0 } };
+    for (u32 i = 0; i < sizeof words / sizeof words[0]; i++) gcm_2d_method(1, words[i][0], words[i][1]);
+    s_src_off = SRC_OFF;
+
+    /* The source as it is now: the engine's part wrote its pixels there. */
+    u32 wrong = 0, want = 0, got = 0;
+    for (u32 y = 0; y < lines; y++)
+        for (u32 x = 0; x < n; x++) {
+            const u8 b = *AT(from_main, src + y * (u32)pin + x * in);
+            wrong += *AT(to_main, dst + y * (u32)pout + x * out) != b;
+            want += b != 0;
+        }
+    for (u32 i = 0; i < 0x200000u; i++) got += vm_base[LOCAL_BASE + i] != 0;
+    const int stray = from_main && !to_main && got != want;
+    const int hooks = engine ? s_reads == 1 && s_wrote[5] == 1 && s_wrote[0] == (to_main ? 1u : 0u) && s_wrote[1] == dst &&
+                                   s_wrote[2] == (u32)pout && s_wrote[3] == n / 4u && s_wrote[4] == lines
+                             : s_reads == 0 && s_wrote[5] == 0;
+    const int ok = wrong == 0 && !stray && hooks;
+    printf("[%s] NV0039 %s: %u of %u bytes wrong%s%s\n", ok ? "PASS" : "FAIL", what, wrong, n * lines,
+           stray ? ", others written" : "", hooks ? "" : ", engine not told of the rectangle");
+    fails += !ok;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -257,6 +298,13 @@ int main(void)
     blit_tiled_source_case("1:1 copy out of a tile in main memory", 16, 1, 0);
     blit_tiled_source_case("NV309E swizzled 2:1 copy out of a tile in main memory", 16, 2, 1);
     inline_tiled_case();
+    copy_case("rows from main to local", 1, 0x1000, 256, 0, 0x8004, 512, 128, 20, 1, 1, 1);
+    copy_case("one unbroken run within local memory", 0, 0x20000, 0, 0, 0x8000, 0, 0xAAB0, 1, 1, 1, 1);
+    copy_case("an unaligned run, which is no surface's pixels", 1, 0x1001, 0, 0, 0x8003, 0, 777, 1, 1, 1, 0);
+    copy_case("bottom up (negative destination pitch)", 1, 0x1000, 256, 0, 0x9000, -256, 128, 16, 1, 1, 0);
+    copy_case("every byte to every fourth", 1, 0x1000, 64, 0, 0x8000, 256, 64, 16, 1, 4, 0);
+    copy_case("rows into a tile in main memory", 0, 0x1000, 2048, 1, TILE_IO + 64, 2048, 512, 64, 1, 1, 1);
+    copy_case("rows out of a tile in main memory", 1, TILE_IO + 2048, 2048, 0, 0x1000, 512, 512, 64, 1, 1, 1);
     printf("[nv3089_engine_read] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     free(vm_base);
     return fails ? 1 : 0;
