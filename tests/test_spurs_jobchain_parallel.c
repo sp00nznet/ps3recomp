@@ -94,6 +94,7 @@ static long s_running, s_max_running, s_total;
 static double s_start[MAXJ], s_end[MAXJ];
 static unsigned s_dur_ms[MAXJ];   /* how long each job runs */
 static int s_spu[MAXJ];           /* the SPU number each job ran as */
+static int s_hold;                /* while set, a started job does not finish */
 
 static double now_s(void)
 {
@@ -124,6 +125,7 @@ static void fake_job(spu_context* ctx)
         s_spu[k] = (int)g_spurs_job_spu_num;
         s_start[k] = now_s();
         nap_ms(s_dur_ms[k]);
+        while (__atomic_load_n(&s_hold, __ATOMIC_ACQUIRE)) nap_ms(1);
         s_end[k] = now_s();
     }
     __atomic_sub_fetch(&s_running, 1, __ATOMIC_ACQ_REL);
@@ -197,15 +199,17 @@ static void check_done_order(u32 jc, int njobs)
 }
 
 /* Every SPU number is held when the chain starts, so all of its jobs queue for
- * one; the numbers are then released one at a time, lowest first, slower than
- * a job claims one and faster than it finishes. Taking the chain's jobs in
- * order, job k must get SPU k. */
+ * one; the numbers are then released one at a time, lowest first, each once the
+ * job before has claimed its own. No job finishes until all have claimed, so no
+ * number comes free a second time however slow the host is. Taking the chain's
+ * jobs in order, job k must get SPU k. */
 static void check_claim_order(void)
 {
     u32 pc = CHAIN2;
     for (int k = 0; k < NSPUS; k++, pc += 8) put64(pc, JOBS + (u64)k * 0x100u);
     put64(pc, 7u | (15u << 3));                                               /* END */
-    for (int k = 0; k < NSPUS; k++) s_dur_ms[k] = 500;
+    for (int k = 0; k < NSPUS; k++) s_dur_ms[k] = 0;
+    __atomic_store_n(&s_hold, 1, __ATOMIC_RELEASE);
 
     AcquireSRWLockExclusive(&s_jc_spu_lock);
     s_jc_spu_busy = (1u << NSPUS) - 1u;           /* hold every SPU number */
@@ -214,8 +218,9 @@ static void check_claim_order(void)
     nap_ms(100);                                  /* every job waits for an SPU */
     for (int n = 0; n < NSPUS; n++) {
         jc_release_spu((u32)n);
-        nap_ms(20);
+        for (int i = 0; i < 2000 && __atomic_load_n(&s_running, __ATOMIC_ACQUIRE) <= n; i++) nap_ms(5);
     }
+    __atomic_store_n(&s_hold, 0, __ATOMIC_RELEASE);
     finish_chain(JC2, NSPUS);
     if (s_total != NSPUS) FAIL("claim order: %ld of %d jobs ran", s_total, NSPUS);
     for (int k = 0; k < NSPUS; k++)
