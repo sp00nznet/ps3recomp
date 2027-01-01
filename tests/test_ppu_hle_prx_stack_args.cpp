@@ -31,6 +31,8 @@ void vm_write64(uint64_t a,uint64_t x) { x=__builtin_bswap64(x);std::memcpy(vm_b
 extern "C" void ppu_dump_guest_stack(ppu_context*,const char*) {}
 extern "C" void ppu_dump_bctrl_ring(uint32_t,const char*) {}
 extern "C" void ppu_guest_callstack(const char*) {}
+extern "C" int ppu_prof_snapshot(int, unsigned*, unsigned*, const char**) { return 0; }
+extern "C" uint32_t cellGcm_flip_request_count(void) { return 0; }
 uint32_t g_ydkj_real_spurs_ea=0,g_ydkj_real_taskset_ea=0;
 
 
