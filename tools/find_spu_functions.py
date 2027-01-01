@@ -293,7 +293,7 @@ def collect_computed_branch_targets(insns, window=8):
 
 
 def collect_jump_table_targets(insns, code, code_start, code_end,
-                               window=48, max_entries=32):
+                               window=48, max_entries=1024):
     """Targets reached through an in-code JUMP TABLE:
 
         ila  $r14, 0x1724C          <- TABLE base (an LS address in .text)
@@ -332,6 +332,9 @@ def collect_jump_table_targets(insns, code, code_start, code_end,
     while at least one interpretation is a 4-aligned VALID INSTRUCTION START
     (the first word where neither is — adjacent float/data constants —
     terminates the table); bases yielding fewer than 2 entries are ignored.
+    Past 32 words only a reading that has held for every one of them goes on:
+    switches are longer than that (56 cases in Twisted Metal's physics job, 257
+    in a You Don't Know Jack codec), and cases beyond a fixed cap ran interpreted.
     """
     del window                       # kept in the signature for compatibility
     valid_starts = {ins.addr for ins in insns}
@@ -355,6 +358,7 @@ def collect_jump_table_targets(insns, code, code_start, code_end,
         seen_bases.add(tbl)
         off = tbl - code_start
         entries = set()
+        abs_all = rel_all = True
         for k in range(max_entries):
             o = off + 4 * k
             if o + 4 > len(code):
@@ -370,6 +374,10 @@ def collect_jump_table_targets(insns, code, code_start, code_end,
             # the 18-bit LS space is what the hardware add does anyway.
             rel = (tbl + wrd) & 0x3FFFF
             rel_ok = (rel & 3) == 0 and rel in valid_starts
+            abs_all &= abs_ok
+            rel_all &= rel_ok
+            if k >= 32:
+                abs_ok, rel_ok = abs_all, rel_all
             if not abs_ok and not rel_ok:
                 break           # neither reading decodes as code -- table end
             if abs_ok:
@@ -519,8 +527,21 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
     opcodes encode high bits far above code_end, and float/vector constants
     almost never form a 3+ aligned-in-range sequence. A distinct-value guard
     stops a filled/repeated constant region from seeding.
+
+    A shorter run counts too where the code says so: a C++ vtable often has one
+    or two entries, and the instruction before a function (alignment padding
+    aside) returns or branches away.  Twisted Metal's audio mixer calls 27
+    functions only through such tables, and ran all of them interpreted.
     """
     targets = set()
+
+    def starts_a_function(w):
+        w -= 4
+        while w in insns_by_addr and insns_by_addr[w].mnemonic in ("nop", "lnop"):
+            w -= 4
+        before = insns_by_addr.get(w)
+        return before is not None and (is_return(before) or before.mnemonic in ("br", "bra", "iret"))
+
     for ph in phs:
         if ph.get("type") != 1:            # PT_LOAD only
             continue
@@ -531,6 +552,8 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
         def _flush(r):
             if len(r) >= min_run and len(set(r)) >= 2:
                 targets.update(r)
+            else:
+                targets.update(filter(starts_a_function, r))
         i = skew
         while i + 4 <= len(seg):
             w = int.from_bytes(seg[i:i + 4], "big")
