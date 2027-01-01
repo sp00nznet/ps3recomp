@@ -5316,7 +5316,9 @@ static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
     const u32 divider_mask = rsx_dsp_reg(&g.rsx, 0x1FC0);
     if (a.frequency >= 2)
         g_ld_divider_fetches++;
-    const u32 source_element = rsx_vertex_element_index(
+    /* An INLINE_ARRAY vertex n reads element n of the stream: no divider,
+     * modulo or base index (see rsx_vertex_fetch_attr_value). */
+    const u32 source_element = dc.inl ? vertex_id : rsx_vertex_element_index(
         vertex_id, base_index, a.frequency,
         (divider_mask >> i) & 1u);
     const u8* p;
