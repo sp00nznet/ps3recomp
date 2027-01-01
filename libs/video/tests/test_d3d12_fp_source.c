@@ -53,6 +53,7 @@ int main(int argc, char** argv)
     assert(CALL(129, 2, 3) == 7 && calls == 5);
     assert(CALL(129, 2, 3) == 7 && calls == 5);
     assert(CALL(sizeof code, 2, 3) == 7 && CALL(sizeof code, 2, 3) == 7 && calls == 7);
+    assert(!strcmp(out, "0_0_4097_2"));   /* the whole program, not its first 4096 bytes */
     code[0] = 254;
     assert(CALL(128, 2, 3) == 7 && CALL(128, 2, 3) == 7 && calls == 9);
     code[0] = 255;
