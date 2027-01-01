@@ -4296,16 +4296,21 @@ u32 cellGcmResolveOffset(u32 offset)
  * right for a title that really does keep the data in VRAM but wrong for one
  * that builds its textures in main memory on pages whose numbers happen to
  * collide. Returns 0 when the IO table has no mapping, so a caller can tell
- * "not IO-mapped" from "IO-mapped at 0". */
+ * "not IO-mapped" from "IO-mapped at 0".
+ *
+ * The RSX's IO window is 512 MB, and the address bits above it do not take
+ * part. Starhawk's decal job writes its index buffer's EA (0x407BFA80) where
+ * the offset (0x007BFA80) belongs. Sent to VRAM as unmapped, that wrapped
+ * around to the game's own code, and its instructions drew as indices. */
 u32 cellGcmResolveIO(u32 offset)
 {
-    u32 page = offset >> 20;
-    if (page < 65536) {
-        u16 ea_page = s_ea_address_table[page];
+    for (;;) {
+        const u16 ea_page = s_ea_address_table[offset >> 20];
         if (ea_page != 0 && ea_page != 0xFFFF)
             return ((u32)ea_page << 20) | (offset & 0xFFFFF);
+        if (offset < 0x20000000u) return 0;
+        offset &= 0x1FFFFFFFu;
     }
-    return 0;
 }
 
 /* Location-aware resolve. RSX offsets are TWO overlapping number spaces --
