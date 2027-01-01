@@ -349,7 +349,6 @@ typedef struct rsx_state {
      * BEGIN/END; the backend concatenates those and must not merge across a
      * boundary, where the transform constants can change. */
     u32 begin_epoch;
-    u32 restart_enabled, restart_index;
     u32 index_array_offset;
     u32 index_array_dma;
 
@@ -399,6 +398,9 @@ typedef struct rsx_state {
     int stencil_dirty;
     int texture_dirty;
     int vertex_dirty;
+
+    /* SET_RESTART_INDEX_ENABLE and SET_RESTART_INDEX. */
+    u32 restart_enabled, restart_index;
 
     /* Legacy INLINE_ARRAY is consumed synchronously at END. An oversized
      * packet is discarded as a whole. No guest address backs these bytes. */

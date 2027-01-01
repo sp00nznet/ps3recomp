@@ -1996,6 +1996,7 @@ static u32 vp_hash_ucode(const u8* p, u32 n)
 static int vp_get_vs(const rsx_state* st, int point_quad)
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
+    extern void rsx_vp_set_branch_base(u32);
     if (!st || st->vp_ucode_bytes < 16) return -1;
     /* Start at the instruction SET_TRANSFORM_PROGRAM_START selects, not at 0.
      * The microcode store holds every resident program -- this title keeps its
@@ -2029,7 +2030,9 @@ static int vp_get_vs(const rsx_state* st, int point_quad)
         }
 
     static char hlsl[262144];
+    rsx_vp_set_branch_base(vstart / 16u);   /* branch targets are absolute slots */
     int ni = rsx_vp_decompile(vuc, vlen, hlsl, sizeof hlsl);
+    rsx_vp_set_branch_base(0);
     if (ni <= 0) return -1;
     if (sprite_key && rsx_d3d12_point_quad_patch(hlsl,sizeof hlsl,sprite_key)<0) return -1;
     if (getenv("VP_DUMP")) { static int _d=0; if (PS3_LOG_FIRST(_d, 4)) {
@@ -3239,6 +3242,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (!cube && !vp_tex_span(&tl, w, off)) return -1;
     /* Do not expose the old key if allocation or mapping fails. */
     t->key = 0;
+    /* Before the decode: if the guest writes in between, the next frame
+     * sees a difference and uploads again. */
+    if (!cube) t->csum = vp_tex_hash(vm_base + off, &tl, w);
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
@@ -3667,7 +3673,6 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = cube; t->used = 1;
     t->pitch = pitch_arg; t->requested_mips = mips;
-    if (!cube) t->csum = vp_tex_hash(vm_base + off, &tl, w);
     return slot;
 }
 
