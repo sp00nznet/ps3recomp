@@ -206,8 +206,10 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     /* The whole job: DMA in, the run, DMA out. Its run and waits nest inside. */
     PS3_TRACE_SCOPE(PS3_TR_SPU_JOB, job_ea, (uint32_t)image_id);
 
-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return -1;
+    /* Stage directly into the context's zero-initialized local store. */
+    spu_context ctx;
+    spu_context_init(&ctx, 0);
+    uint8_t* ls = ctx.ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
@@ -395,10 +397,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
     ctx.image_id = image_id;
-    memcpy(ctx.ls, ls, SPU_LS_SIZE);
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -497,6 +496,5 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
-    free(ls);
     return 0;
 }
