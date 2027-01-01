@@ -346,6 +346,14 @@ typedef struct rsx_draw_backend {
                         u32 vb_off, u32 vertex_count, u32 stride,
                         u32 ib_off, u32 index_count);
     u64  (*commit_serial)(void* user, u64* completed);
+
+    /* Optional. bind_vs_constants for a program whose constants are known in
+     * advance: bit r of `used` says it reads constants[r], and `tail` is the
+     * three rows after them (viewport transform, point size). The rows are
+     * read when the draw that follows is recorded; they do not change before
+     * that. Returns 1, or 0 to get the whole block instead. */
+    int  (*bind_vs_constant_rows)(void* user, const u32 (*constants)[4], const u64 used[8],
+                                  const float tail[12]);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */

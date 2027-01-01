@@ -2274,6 +2274,27 @@ static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
     rsx_vertex_layout_plan_init(layout, mask);
 }
 
+/* Which transform constants the active vertex program names, a bit per row.
+ * 0 when they are not known in advance (an address register picks one, or
+ * there is no guest program): then it may read any of them. */
+static int eng_vs_rows(u64 used[8])
+{
+    const u8* uc = NULL;
+    u32 instrs = 0;
+    if (!eng_guest_programs(&uc, &instrs, NULL, NULL)) return 0;
+    memset(used, 0, 8u * sizeof used[0]);
+    for (u32 i = 0; i < instrs; i++) {
+        u32 d[4];
+        memcpy(d, uc + (size_t)i * 16u, sizeof d);
+        /* Register type 3 in any of the three sources (rsx_vp_decompiler.c). */
+        if (((d[2] >> 23) & 3u) != 3u && ((d[2] >> 6) & 3u) != 3u && ((d[3] >> 21) & 3u) != 3u) continue;
+        if ((d[3] >> 1) & 1u) return 0;
+        const u32 row = (d[1] >> 12) & 511u;
+        used[row >> 6] |= 1ull << (row & 63u);
+    }
+    return 1;
+}
+
 /* What a draw runs before a title has loaded programs of its own.
  *
  * The reference engine has no fallback and drops such a draw, because a title
@@ -4213,13 +4234,18 @@ static void sink_end(void* user, const rsx_dispatch* r)
         }
     }
     rsx_vp_set_epilogue_branch_bits(xf, rsx_dsp_reg(&g.rsx, 0x1FF8u));
-    memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
-    memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, xf, sizeof xf);
-    {
-        float ps[RSX_VP_POINT_SIZE_ROW_FLOATS];
-        eng_point_row(ps);
-        ps[3] = (float)(sf.aa_sx > sf.aa_sy ? sf.aa_sx : sf.aa_sy);
-        memcpy(g.vp_cb + (RSX_DSP_NUM_CONSTANTS + 2) * 16u, ps, sizeof ps);
+    float vs_tail[12];
+    memcpy(vs_tail, xf, sizeof xf);
+    eng_point_row(vs_tail + 8);
+    vs_tail[11] = (float)(sf.aa_sx > sf.aa_sy ? sf.aa_sx : sf.aa_sy);
+    /* The block is 8 KB and most programs read a few rows of it: a backend
+     * that can takes those straight from the registers when it draws. */
+    u64 vs_used[8];
+    const int vs_rows = g.be->bind_vs_constant_rows && !pipeline_is_fixed && eng_vs_rows(vs_used) &&
+        g.be->bind_vs_constant_rows(g.be->user, (const u32 (*)[4])g.rsx.constants, vs_used, vs_tail);
+    if (!vs_rows) {
+        memcpy(g.vp_cb, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16u);
+        memcpy(g.vp_cb + RSX_DSP_NUM_CONSTANTS * 16u, vs_tail, sizeof vs_tail);
     }
 
     /* The buffered fragment constants, then fp_alpha: the layout
@@ -4269,7 +4295,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     for (u32 i = 0; i < n_targets; i++) handles[i] = g.surfaces[targets[i]].handle;
     g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
     g.be->bind_pipeline(g.be->user, pipeline);
-    g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
+    if (!vs_rows) g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
