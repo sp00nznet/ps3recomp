@@ -129,6 +129,8 @@ void     vm_write64(uint64_t addr, uint64_t val);
  * threads -- a plain conditional write races and corrupts under real concurrency. */
 int      ppu_stwcx32(uint64_t addr, uint32_t expected, uint32_t val);
 int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
+/* n raw bytes into one 128-byte line an SPU has reserved (vm_line_resv). */
+void     vm_store_line(uint32_t addr, const void* src, uint32_t n);
 #ifdef __cplusplus
 }
 #endif
@@ -146,6 +148,15 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
 extern "C" {
 #endif
 extern uint8_t* vm_base;
+extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
+/* A store to a line an SPU holds a reservation on has to take the lock-line
+ * lock and raise the lost-reservation event: it goes out of line. */
+static inline int vm_line_resv(uint32_t ea)
+{
+    const unsigned char* bits = g_spu_coh_bits;
+    const uint32_t line = ea >> 7;
+    return __builtin_expect(bits && ((bits[line >> 3] >> (line & 7)) & 1u), 0);
+}
 /* Raw (guest byte order) accesses for the byte-reversed and vector forms:
  * aligned ones single-copy atomic, as on Cell -- the same rule as
  * runtime/memory/guest_mem_atomic.h, which the generated code cannot include. */
@@ -153,14 +164,25 @@ extern uint8_t* vm_base;
     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
     else memcpy(&_v, _p, sizeof(T)); _v; })
 #define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
-    if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
+    if (vm_line_resv((uint32_t)(ea))) vm_store_line((uint32_t)(ea), &_v, sizeof(T)); \
+    else if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
     else memcpy(_p, &_v, sizeof(T)); } while (0)
 static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
 static inline void vm_raw_st16(uint64_t ea, const void* src) {
     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
-    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+    if (vm_line_resv((uint32_t)ea)) { vm_store_line((uint32_t)ea, src, 16); return; }
+    uint64_t* p = (uint64_t*)(vm_base + (uint32_t)ea);
+    __atomic_store_n(p, lo, __ATOMIC_RELAXED); __atomic_store_n(p + 1, hi, __ATOMIC_RELAXED); }
+static inline void vm_raw_stn(uint64_t ea, const uint8_t* src, uint32_t n) {   /* n bytes in one quadword */
+    if (n && vm_line_resv((uint32_t)ea)) { vm_store_line((uint32_t)ea, src, n); return; }
+    uint8_t* m = vm_base + (uint32_t)ea;
+    for (uint32_t i = 0; i < n; i++) m[i] = src[i]; }
+static inline void vm_raw_zero128(uint64_t ea) {   /* dcbz */
+    static const uint8_t zero[128] = {0};
+    if (vm_line_resv((uint32_t)ea)) vm_store_line((uint32_t)ea, zero, 128);
+    else memset(vm_base + (uint32_t)ea, 0, 128); }
 extern int      vm_inline_ok;
 extern int      vm_inline_st_ok;
 extern uint32_t ppu_vm_size;
@@ -175,7 +197,6 @@ extern uint32_t ppu_hle_inject_base;
  * wake the FIFO walker. */
 extern uint32_t             g_barrier_sync_watch;
 extern uint32_t             g_null_sweep_hi;
-extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
 #ifdef __cplusplus
 }
 #endif
@@ -225,9 +246,7 @@ static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
     if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1) ||
         __builtin_expect((g_barrier_sync_watch | g_null_sweep_hi) != 0, 0))
         return 0;
-    const unsigned char* bits = g_spu_coh_bits;
-    if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
-    return 1;
+    return !vm_line_resv(ea);
 }
 static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
 {
@@ -3117,13 +3136,10 @@ class PPULifter:
         if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
             vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
             ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
-            if mn.startswith("stvl"):
-                loop = "for (uint32_t i = 0; i < 16u - sh; i++) m[sh + i] = s[i];"
-            else:
-                loop = "for (uint32_t i = 16u - sh; i < 16u; i++) m[i - (16u - sh)] = s[i];"
+            store = ("vm_raw_stn(ea, s, 16u - sh);" if mn.startswith("stvl") else
+                     "vm_raw_stn(ea & ~0xFULL, s + 16 - sh, sh);")
             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); "
-                    f"uint8_t* m = vm_base + (uint32_t)(ea & ~0xFULL); "
-                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} }}")
+                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {store} }}")
 
         if mn == "lwaux":
             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
@@ -3227,8 +3243,7 @@ class PPULifter:
         if mn == "dcbz":
             ra = _reg_idx(ops[0])
             rb = _reg_idx(ops[1])
-            return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
-                    f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
+            return f"vm_raw_zero128(({_xea(ra,rb)}) & ~0x7FULL);"
 
         if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
             return f"/* {mn}: cache hint, no-op */;"

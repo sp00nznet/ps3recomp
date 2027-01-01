@@ -1759,6 +1759,9 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
         }                                                                     \
     } while (0)
 
+/* Lifted code's vector, byte-reversed and dcbz stores (vm_line_resv). */
+extern "C" void vm_store_line(uint32_t addr, const void* src, uint32_t n) { VM_WRITE_COH(addr, src, n); }
+
 extern "C" {
 /* PPU_RWATCH=<hex>[,len] -- see the note in vm_read8. */
 /* -2 until PPU_RWATCH is read, -1 when unset. File scope so the gate below is
