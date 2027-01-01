@@ -3160,6 +3160,7 @@ static struct {
     volatile long kicked;    /* a Run/Kick that no walk has taken up yet      */
     volatile long from_entry;/* Join/Shutdown: the next walk starts at entry  */
     u8  spu_mask;     /* SPUs the priority table lets run the chain (0 = no table) */
+    volatile long stand_in;  /* a job of this chain could not report for itself */
 } s_jobchains[MAX_JOBCHAINS];
 
 static void jc_dump_commands(const char* tag, u32 ea, int max_words)
@@ -3240,6 +3241,7 @@ static s32 jc_register(u32 spurs_ea, u32 jc_ea, u32 entry_ea, u16 size_desc,
             s_jobchains[i].kicked     = 0;
             s_jobchains[i].from_entry = 0;
             s_jobchains[i].spu_mask  = 0;
+            s_jobchains[i].stand_in  = 0;
             return CELL_OK;
         }
     }
@@ -3369,7 +3371,8 @@ enum {                              /* CellSpursJobHeader (48 B) */
     JH_SIZE          = 0x30,
 };
 
-static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
+/* Returns 1 when the walker has to report the job to the PPU: see jc_signal_done. */
+static int jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
 {
     u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
     u32 ea_bin     = (u32)(ea_bin_raw & ~7ull);          /* low 3 bits = flags */
@@ -3393,7 +3396,7 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
         if (PS3_LOG_FIRST(_b, 4))
             printf("[cellSpurs]   job[%d]: implausible binary (ea=0x%08X size=%u) -- skipped\n",
                    idx, ea_bin, size_bin);
-        return;
+        return 1;
     }
     /* A jobchain job is NOT a SPURS task: Sony's jm2 stages the whole working
      * set in local store and enters the job's CRT with r3 = CellSpursJobContext2*
@@ -3402,7 +3405,7 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
      * DMA traffic at all. spu_workload_dispatch_job reproduces jm2's staging.
      * Synchronous by design: a job runs to completion, and the chain's own
      * NEXT/CALL/RET commands are what order them. */
-    spu_workload_dispatch_job(vm_base + ea_bin, size_bin, job_ea, size_desc);
+    return !spu_workload_dispatch_job(vm_base + ea_bin, size_bin, job_ea, size_desc);
 }
 
 /* Walk one chain's command stream. Bounded: a malformed or self-looping stream
@@ -3588,6 +3591,16 @@ static u64 spurs_event_data3_probe(void)
     return (u64)(unsigned)v;
 }
 
+/* Report a job to the PPU in its place.
+ *
+ * The job manager sends no event when a job ends: what the PPU waits for is the
+ * job's own send_event/throw_event, which spu_deliver_user_event routes to the
+ * attached queue. So this speaks only for a job that could not -- its code is
+ * not lifted, or its event reached no queue (jc_run_one_job) -- and for the end
+ * of a chain that has such jobs. On top of a job's own event it does harm: Wwise
+ * (Tornado Outbreak) takes one event per lap as "the jobs are done" and refills
+ * their descriptors, so two extra ones had it overwrite jobs still running, and
+ * in Tokyo Jungle's one-entry queue it took the place of the job's answer. */
 static void jc_signal_done(u32 jc_ea, int job_index)
 {
     /* Carry the job's mailbox answer in the completion event. On hardware the
@@ -3641,6 +3654,14 @@ static void jc_signal_done(u32 jc_ea, int job_index)
                    jc_ea, job_index, s_spurs_event_queue[i],
                    (unsigned long long)d2, rc);
     }
+}
+
+/* A job has finished. announce (from jc_run_one_job): the PPU has not heard of it. */
+static void jc_job_done(int slot, u32 jc_ea, int job_index, int announce)
+{
+    if (!announce) { g_spurs_job_mbox_valid = 0; return; }
+    _InterlockedExchange(&s_jobchains[slot].stand_in, 1);
+    jc_signal_done(jc_ea, job_index);
 }
 
 /* Where a walk stopped. halted: on an END/RET/ABORT word (cmd), which the next
@@ -3775,14 +3796,14 @@ static void jc_release_spu(u32 n)
     WakeAllConditionVariable(&s_jc_spu_cv);
 }
 
-/* Announce job idx of the chain in slot once every job before it has been. */
-static void jc_signal_done_in_order(int slot, u32 jc_ea, int idx)
+/* jc_job_done for job idx of the chain in slot, once every job before it has been. */
+static void jc_signal_done_in_order(int slot, u32 jc_ea, int idx, int announce)
 {
     AcquireSRWLockExclusive(&s_jc_spu_lock);
     while (s_jobchains[slot].done_next < idx)
         SleepConditionVariableSRW(&s_jc_spu_cv, &s_jc_spu_lock, INFINITE, 0);
     ReleaseSRWLockExclusive(&s_jc_spu_lock);
-    jc_signal_done(jc_ea, idx);
+    jc_job_done(slot, jc_ea, idx, announce);
     AcquireSRWLockExclusive(&s_jc_spu_lock);
     if (s_jobchains[slot].done_next <= idx) s_jobchains[slot].done_next = idx + 1;
     ReleaseSRWLockExclusive(&s_jc_spu_lock);
@@ -3811,9 +3832,9 @@ static DWORD WINAPI jc_worker(LPVOID p)
         const u32 spu = jc_claim_spu(w.slot, w.idx);
         spurs_job_set_spu_num(spu);
         spurs_job_set_ls_handle(w.jc_ea);
-        jc_run_one_job(w.job_ea, w.idx, w.size_desc);
+        const int announce = jc_run_one_job(w.job_ea, w.idx, w.size_desc);
         jc_release_spu(spu);
-        jc_signal_done_in_order(w.slot, w.jc_ea, w.idx);
+        jc_signal_done_in_order(w.slot, w.jc_ea, w.idx, announce);
 
         AcquireSRWLockExclusive(&s_jcq_lock);
         s_jobchains[w.slot].inflight--;
@@ -3903,13 +3924,13 @@ static void jc_execute(int slot)
                 pc += 8; continue;
             }
             spurs_job_set_ls_handle(jc_ea);
-            jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
+            const int announce = jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
             /* Signal per JOB, not per lap. The application waits once for each
              * unit of work it queued -- this title notified the guard 7 times
              * and sat in event_queue_receive 30 times -- so batching the
              * completion into one event per pass leaves it waiting for
              * completions that, from its point of view, never arrive. */
-            jc_signal_done(jc_ea, idx);
+            jc_job_done(slot, jc_ea, idx, announce);
             pc += 8; idle_pc = pc; continue;
         }
         if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
@@ -3924,7 +3945,7 @@ static void jc_execute(int slot)
                   if (++n_end <= 16 || (n_end & 4095) == 0)
                       printf("[cellSpurs] chain 0x%08X: END after %d job(s) (#%u)\n",
                              jc_ea, jobs, n_end); }
-                if (jobs) jc_signal_done(jc_ea, jobs - 1);
+                if (jobs && s_jobchains[slot].stand_in) jc_signal_done(jc_ea, jobs - 1);
                 jc_stop(slot, pc, ret_pc, 1, cmd);
                 return;
             }
@@ -4016,9 +4037,10 @@ static DWORD WINAPI jc_thread(LPVOID p)
             _InterlockedCompareExchange(&s_jobchains[slot].running, 1, 0) != 0)
             break;
     }
-    /* Tell the application the chain is done. Without this the walk finishes
-     * in silence and a thread waiting on the attached queue never runs again. */
-    jc_signal_done(s_jobchains[slot].jc_ea, -1);
+    /* Tell the application the chain is done, if its jobs could not. Without
+     * this the walk finishes in silence and a thread waiting on the attached
+     * queue never runs again. */
+    if (s_jobchains[slot].stand_in) jc_signal_done(s_jobchains[slot].jc_ea, -1);
     return 0;
 }
 

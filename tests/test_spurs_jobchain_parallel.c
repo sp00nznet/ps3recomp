@@ -23,7 +23,8 @@
  * In both modes job 0 runs longest, and the completions must still be announced
  * in chain order (data2 = 0, 1, 2, ...): on hardware each SPU takes the chain's
  * jobs in order, and a consumer that reads data2 as "done up to here" must not
- * hear of job 1 while job 0 is still writing. Both modes also notify one job
+ * hear of job 1 while job 0 is still writing. The walker announces these jobs
+ * because the event each sends goes to a port nobody bound. Both modes also notify one job
  * guard from several threads at once and check that no notify is lost. */
 #include <ps3emu/ps3types.h>
 
@@ -128,6 +129,7 @@ static void fake_job(spu_context* ctx)
         while (__atomic_load_n(&s_hold, __ATOMIC_ACQUIRE)) nap_ms(1);
         s_end[k] = now_s();
     }
+    spu_channel_write(&ctx->ch_out_intr_mbox, 64u << 24);   /* throw_event(port 0): nobody bound it */
     __atomic_sub_fetch(&s_running, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&s_total, 1, __ATOMIC_ACQ_REL);
 }

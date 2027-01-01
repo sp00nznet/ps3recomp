@@ -486,6 +486,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
           fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                   job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
+    /* A user event that reached a queue was consumed on delivery. */
+    const int event_lost = spu_channel_has_data(&ctx.ch_out_intr_mbox) ? 1 : 0;
 
     if (ps3_env_once("SPURS_JOB_DUMP")) {
         fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
@@ -507,5 +509,5 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
-    return 0;
+    return event_lost;
 }

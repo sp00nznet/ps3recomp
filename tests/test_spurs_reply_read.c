@@ -31,7 +31,8 @@ static void run(uint32_t block, uint32_t out, uint32_t interrupt, uint32_t expec
     put32(JOB_EA + 0x4c, block);
     reply = out;
     intr = interrupt;
-    assert(spu_run_spurs_job(post_reply, 19, JOB_EA, 256) == 0);
+    /* No queue is attached, so an event (the interrupt mailbox) is lost: 1. */
+    assert(spu_run_spurs_job(post_reply, 19, JOB_EA, 256) == (interrupt != 0));
     assert(g_spurs_job_mbox == out && g_spurs_job_mbox_intr == interrupt);
     assert(!!g_spurs_job_mbox_valid == !!(out || interrupt));
     assert(g_spurs_job_cmd == expected);

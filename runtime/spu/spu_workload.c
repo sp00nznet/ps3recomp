@@ -1438,7 +1438,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
         fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
         fflush(stderr);
     }
-    return 1;
+    return rc == 0;
 }
 
 /* ---- SPURS task signal channel (real WAIT_SIGNAL semantics) --------------

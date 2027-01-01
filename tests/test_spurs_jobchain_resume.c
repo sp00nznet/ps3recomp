@@ -37,14 +37,16 @@ enum { SPURS = 0x0800, PORT = 0x0900, CHAIN = 0x1000, ROOT = 0x2000,
 #define END       0x7Full                          /* op 7, ext 15 */
 #define NEXT(ea)  ((u64)(ea) | 3u)
 
-/* How many times each job descriptor was dispatched. */
+/* How many times each job descriptor was dispatched, and whether the jobs report
+ * to the PPU themselves (then the walker must not). */
 static atomic_uint runs[32];
+static atomic_int jobs_report;
 int fixture_dispatch_job(const uint8_t* image, uint32_t size, uint32_t job_ea, uint32_t desc)
 {
     (void)image; (void)size; (void)desc;
     assert(job_ea >= JOBS && (job_ea - JOBS) / 0x80u < 32);
     atomic_fetch_add(&runs[(job_ea - JOBS) / 0x80u], 1);
-    return 1;
+    return atomic_load(&jobs_report);
 }
 
 /* Completion events. The walker pushes one per job (data2 = the job's index in
@@ -201,9 +203,24 @@ int main(void)
     quiet();
     expect(8, 3, "Run after Join"); expect(9, 1, "Run after Join");
 
+    /* Jobs that reach the PPU themselves: the walker adds no event of its own,
+     * neither per job nor for the end of the chain. */
+    atomic_store(&jobs_report, 1);
+    LIST_OF(9, 10, 11);
+    assert(cellSpursCreateJobChain(SPURS, CHAIN, LIST(9), 256, 16, 0, 1, 0) == CELL_OK);
+    const unsigned before = atomic_load(&pushes);
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    quiet();
+    expect(10, 1, "jobs that report themselves"); expect(11, 1, "jobs that report themselves");
+    if (atomic_load(&pushes) != before) {
+        fprintf(stderr, "FAIL: %u event(s) on top of the jobs' own\n", atomic_load(&pushes) - before);
+        failed = 1;
+    }
+
     if (failed) return 1;
     free(vm_base);
     puts("PASS: job chain resumes at the END it stopped on; no Run lost while a walk finishes; "
-         "re-create, re-run of a fixed list and Join start at the entry");
+         "re-create, re-run of a fixed list and Join start at the entry; "
+         "jobs that report themselves get no event from the walker");
     return 0;
 }
