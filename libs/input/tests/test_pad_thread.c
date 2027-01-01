@@ -1,6 +1,7 @@
 /* cellPad's input thread: every controller call is made on one thread, a stall
  * in SDL's controller update does not hold up the title, input and rumble still
- * arrive, a report is never seen half-made, and cellPadEnd stops the thread.
+ * arrive, a rumble ends when the title stops polling, a report is never seen
+ * half-made, and cellPadEnd stops the thread.
  *
  *   clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) \
  *         -I "$(sdl2-config --prefix)/include" libs/input/tests/test_pad_thread.c \
@@ -119,6 +120,16 @@ int main(void)
     SET(s_stall_ms, 0);
     wait_updates(3);
     assert(GET(s_rumble_lo) == 65535 && GET(s_rumbles) > rumbles);
+
+    /* A title that stops polling lets its rumble run out; polling again
+     * renews it. */
+    usleep((PAD_RUMBLE_RENEW_MS + 200) * 1000);
+    const int sent = GET(s_rumbles);
+    usleep((PAD_RUMBLE_RENEW_MS + 200) * 1000);
+    assert(GET(s_rumbles) == sent);
+    read_digital2();
+    wait_updates(3);
+    assert(GET(s_rumbles) == sent + 1);
 
     /* No controller: the keyboard fills port 0. Each poll clears the port and
      * then fills it; the title sees only the filled one. */

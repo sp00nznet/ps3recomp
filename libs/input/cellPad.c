@@ -191,9 +191,9 @@ static u32 pad_status_take(u32 port)
  * SDL's rumble runs for a duration instead, so the last request per port is
  * kept and renewed from the pad poll while it is non-zero. If the title stops
  * polling (a hang, a closed window), the motors stop within
- * PAD_RUMBLE_HOLD_MS. Large -> the host's low-frequency motor, small -> the
- * high-frequency one, which is how DualShock 4, DualSense and Xbox pads are
- * laid out too.
+ * PAD_RUMBLE_HOLD_MS (PAD_RUMBLE_RENEW_MS later with the input thread).
+ * Large -> the host's low-frequency motor, small -> the high-frequency one,
+ * which is how DualShock 4, DualSense and Xbox pads are laid out too.
  * -------------------------------------------------------------------------*/
 
 #define PAD_RUMBLE_HOLD_MS     1000   /* one SDL request lasts this long ... */
@@ -206,6 +206,7 @@ typedef struct {
 static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
 #if PAD_BACKEND_SDL2
 static int s_rumble_req[PAD_MAX_HOST_PORTS];   /* set by a title, sent by the input thread */
+static unsigned long long s_title_poll_ms;     /* the title's last poll, for the input thread */
 #endif
 
 static unsigned long long pad_now_ms(void);
@@ -719,9 +720,12 @@ static void pad_poll_sdl2(void)
 
         s_poll_state[i].connected = 1;
 
-        /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
+        /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS) while
+         * the title polls: the input thread would go on without it. */
+        const int polling = s_poll_state == s_host_state ||
+            pad_now_ms() < __atomic_load_n(&s_title_poll_ms, __ATOMIC_RELAXED) + PAD_RUMBLE_RENEW_MS;
         if (__atomic_exchange_n(&s_rumble_req[i], 0, __ATOMIC_ACQUIRE) ||
-            (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS))
+            (polling && s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS))
             pad_sdl_rumble_send(i);
 
         u16 btns = 0;
@@ -857,8 +861,8 @@ static unsigned long long pad_now_ms(void)
  * takes 1-3 ms. On the guest thread that asked, usually the title's main
  * thread, each is a missed frame. So one thread makes every controller call
  * and publishes the state; a title reads the latest and leaves its rumble
- * requests to be sent. On by default on Linux; PS3RECOMP_PAD_THREAD=0 polls on
- * the calling thread as before, =1 turns the thread on elsewhere. */
+ * requests to be sent. Opt-in, PS3RECOMP_PAD_THREAD=1, until a title has been
+ * played with it; otherwise the calling thread polls. */
 static SDL_Thread*  s_pad_thread;               /* cellPadInit/End only */
 static int          s_pad_thread_on;            /* titles leave the polling to it */
 static int          s_pad_thread_stop;
@@ -886,14 +890,8 @@ static int SDLCALL pad_thread_main(void* arg)
 
 static void pad_thread_start(void)
 {
-#ifdef __linux__
-    int on = 1;
-#else
-    int on = 0;
-#endif
     const char* e = getenv("PS3RECOMP_PAD_THREAD");
-    if (e && *e) on = e[0] != '0';
-    if (!on || s_pad_thread) return;
+    if (!e || !*e || *e == '0' || s_pad_thread) return;
 #ifdef SDL_HINT_AUTO_UPDATE_JOYSTICKS
     /* or the window's event pump would run the controller update as well */
     SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
@@ -925,7 +923,10 @@ static void pad_thread_finish(void)
 static void pad_poll_backend(void)
 {
 #if PAD_BACKEND_SDL2
-    if (__atomic_load_n(&s_pad_thread_on, __ATOMIC_ACQUIRE)) return;   /* s_host_state is kept fresh */
+    if (__atomic_load_n(&s_pad_thread_on, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_title_poll_ms, pad_now_ms(), __ATOMIC_RELAXED);
+        return;   /* s_host_state is kept fresh */
+    }
 #endif
     static unsigned long long s_last_ms = 0;
     unsigned long long now = pad_now_ms();
