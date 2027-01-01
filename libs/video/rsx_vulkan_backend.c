@@ -511,6 +511,18 @@ static double vk_now_seconds(void);
  * results flushes them first, so everything else keeps the invariant that
  * all earlier work has completed. */
 static u32 s_eb_pending;
+/* The framebuffer whose render pass is open in s_vk.cmd, or none. Batched draws
+ * that follow each other into the same targets share one: Vulkan keeps their
+ * order, and none samples its own target (the engine hands it a copy), so they
+ * need no barrier between them. Whatever else is recorded starts with one of
+ * the barriers below, and those end the pass, as a submission does. */
+static VkFramebuffer s_eb_pass;
+static void vk_eb_end_pass(void)
+{
+    if (!s_eb_pass) return;
+    s_eb_pass = VK_NULL_HANDLE;
+    pvkCmdEndRenderPass(s_vk.cmd);
+}
 static void vk_eng_flush(void);
 static int vk_eb_active(void);       /* batching decided on and on */
 static u32 vk_eb_max(void);
@@ -636,6 +648,7 @@ static void vk_device_idle(void)
  * this command buffer, the present's copy included. */
 static void vk_cmd_after_everything(VkCommandBuffer cb)
 {
+    if (cb == s_vk.cmd) vk_eb_end_pass();
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
                            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
@@ -659,6 +672,7 @@ static int vk_begin(void)
 
 static int vk_submit_and_wait(void)
 {
+    vk_eb_end_pass();
     VK_CHECK(pvkEndCommandBuffer(s_vk.cmd), "vkEndCommandBuffer");
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = 1, .pCommandBuffers = &s_vk.cmd };
@@ -673,6 +687,7 @@ static int vk_submit_and_wait(void)
 static void vk_barrier_image_on(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
                                 VkImageLayout old_layout)
 {
+    if (cb == s_vk.cmd) vk_eb_end_pass();
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -4607,9 +4622,9 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
         vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
         if (!s_eb_pending && vk_begin()) return;
-        /* Earlier draws of this batch may have rendered what this one samples
-         * or blends over: order it after all of them. */
-        vk_cmd_after_everything(s_vk.cmd);
+        /* Earlier draws of this batch may have rendered what this one samples:
+         * order it after all of them, unless it goes on in their pass. */
+        if (s_eb_pass != fb) vk_cmd_after_everything(s_vk.cmd);
     } else {
         if (s_eb_pending) vk_eng_flush();
         if (vk_ensure_vertex_buffer(vbytes)) return;
@@ -4626,14 +4641,17 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (!set) return;
         if (vk_begin()) return;
     }
-    /* Everything submitted before is complete (each submission is waited
-     * on); this orders memory for the surfaces this draw touches. */
-    for (u32 i = 0; i < n; i++)
-        vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-                                  .renderPass = rp, .framebuffer = fb,
-                                  .renderArea = { { 0, 0 }, { w, h } } };
-    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    if (!batched || s_eb_pass != fb) {
+        /* Everything submitted before is complete (each submission is waited
+         * on); this orders memory for the surfaces this draw touches. */
+        for (u32 i = 0; i < n; i++)
+            vk_barrier_image(s_eobj[s_eng_bound.rt[i]].im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+        VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                      .renderPass = rp, .framebuffer = fb,
+                                      .renderArea = { { 0, 0 }, { w, h } } };
+        pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        s_eb_pass = fb;
+    }
     pvkCmdBindPipeline(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     VkViewport vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
     if (s_e2.have_vp && s_e2.vp[2] > 0.0f && s_e2.vp[3] > 0.0f) {
@@ -4665,7 +4683,6 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     } else {
         pvkCmdDraw(s_vk.cmd, vertex_count, 1, 0, 0);
     }
-    pvkCmdEndRenderPass(s_vk.cmd);
     if (!batched) { vk_submit_and_wait(); return; }
     s_eb.draws++;
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();

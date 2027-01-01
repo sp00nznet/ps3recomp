@@ -128,6 +128,7 @@ jobs:
             done
             cmp "dump-$batch-readback.ppm" "dump-$batch-thread.ppm" || { echo "::error::batch=$batch: threaded and read-back dumps differ"; fail=1; }
           done
+          cmp frame-0-0.bin frame-1-0.bin || { echo "::error::batched and unbatched frames differ"; fail=1; }
           exit $fail
 
       - name: Fixed-function path (no guest programs)

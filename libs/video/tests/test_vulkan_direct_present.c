@@ -5,11 +5,13 @@
  * thread mode the frame the show thread put into the offscreen target last
  * must also be the final frame, byte for byte.
  *
- * Each frame clears a target, draws blended full-screen quads into it and
- * presents it through the engine's present callback; the fixture times the
+ * Each frame clears a target, draws blended full-screen quads into it, half
+ * way through clears another target and draws into that, and presents the
+ * first through the engine's present callback; the fixture times the
  * present call alone. One mode per process: run it twice, with and without
  * PS3RECOMP_VK_DIRECT_PRESENT=1, and compare the two OUT files byte for
- * byte. Headless unless PS3RECOMP_VK_WINDOW=1 is set. Run it under the
+ * byte. With and without VK_DRAW_BATCH=1 they must be the same too: there the
+ * quads on either side of the other target's share one render pass each. Headless unless PS3RECOMP_VK_WINDOW=1 is set. Run it under the
  * Khronos validation layer to check the direct path's synchronisation.
  * Synthetic: no guest memory, no game data.
  *
@@ -73,6 +75,7 @@ int main(int argc, char** argv)
     const int direct = !threaded && vk_env_on("PS3RECOMP_VK_DIRECT_PRESENT");
 
     const u32 rt = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
+    const u32 other = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W, H, NULL, 0);
     rsx_be_render_state rs; memset(&rs, 0, sizeof rs);
     rs.color_mask = 0xFFFFFFFFu;
     rs.blend_enable = 1; rs.sf_rgb = rs.sf_a = 0x0302; rs.df_rgb = rs.df_a = 0x0303;
@@ -80,8 +83,8 @@ int main(int argc, char** argv)
     rsx_vertex_layout_plan lp; memset(&lp, 0, sizeof lp);
     lp.mask = 3; lp.stride = 32; lp.count = 2;
     const u32 pipe = vk_eng_pipeline_create(NULL, VS, PS, &rs, &lp, 32, RSX_BE_FMT_R8G8B8A8, 1);
-    CHECK(rt && pipe, "target and pipeline");
-    if (!rt || !pipe) { rsx_vulkan_backend_shutdown(); return 1; }
+    CHECK(rt && other && pipe, "targets and pipeline");
+    if (!rt || !other || !pipe) { rsx_vulkan_backend_shutdown(); return 1; }
 
     double* cost = calloc(frames, sizeof *cost);
     static float v[6 * 8];
@@ -100,6 +103,12 @@ int main(int argc, char** argv)
             for (int i = 0; i < 6; i++) {
                 v[i * 8] = p[i][0]; v[i * 8 + 1] = p[i][1]; v[i * 8 + 2] = 0; v[i * 8 + 3] = 1;
                 memcpy(v + i * 8 + 4, c, 16);
+            }
+            if (d == draws / 2) {
+                vk_eng_clear_color(NULL, other, clear);
+                vk_eng_bind_targets(NULL, &other, 1, 0);
+                vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
+                vk_eng_bind_targets(NULL, &rt, 1, 0);
             }
             vk_eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 6, 32, NULL, 0);
         }
@@ -188,6 +197,7 @@ int main(int argc, char** argv)
            cost[frames / 2] * 1e3, cost[frames * 9 / 10] * 1e3, sum / frames * 1e3, total / frames);
     free(cost);
     vk_eng_release(NULL, rt);
+    vk_eng_release(NULL, other);
     vk_eng_pipeline_release(NULL, pipe);
     rsx_vulkan_backend_shutdown();
     printf("%d checks, %d failures\n", checks, failures);

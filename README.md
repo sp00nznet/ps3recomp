@@ -558,6 +558,10 @@ the SPU helpers. The changes that are on by default are marked below.*
 - **The picture ends where the video mode does.** A display buffer can be taller
   than the mode. *Starhawk* registers 1280x768 in 720p, and all 768 lines were
   squeezed into the window (Vulkan; Metal still does it).
+- **Vulkan draws into the same targets share a render pass** under
+  `VK_DRAW_BATCH=1`. Each draw had a pass and a full barrier of its own, and the
+  GPU did little else: 2,000 test quads take 4 ms instead of 24. The dialogue
+  scenes of *Tornado Outbreak* go from 13-17 to 19-28 fps.
 - **Vulkan gives each sampler state its own sampler.** The table held 64, and
   every later state got nearest filtering without mip levels. Border colours are
   honoured too, as they are on Metal.
