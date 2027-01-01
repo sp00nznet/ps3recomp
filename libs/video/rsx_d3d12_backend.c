@@ -93,7 +93,6 @@ typedef struct {
     int textured;       /* 1 = sample the bound font/atlas texture (dbgfont) */
     int is_vp;          /* 1 = real VP path: vb_byte_offset indexes vp_vb (float4) */
     /* VP path per-draw shader/texture state, captured at draw_arrays time. */
-    u32 fp_sampled_units; /* actual FP reads; stale bound units are not dependencies */
     u32 fp_addr;        /* SET_SHADER_PROGRAM value (guest FP ucode location)   */
     u32 fp_ctrl;        /* SET_SHADER_CONTROL export bits at draw time (FP_CTRL_BITS) */
     u32 alpha_ctl;      /* alpha test: enable<<16 | (func&0xFF)<<8 | ref */
@@ -165,6 +164,7 @@ typedef struct {
      * indices into vp_ib, relative to the vertex at vb_byte_offset. */
     int   indexed;
     u32   ib_first, index_count;
+    u32   fp_sampled_units; /* actual FP reads; stale bound units are not dependencies */
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
@@ -265,7 +265,6 @@ typedef struct {
  * PS (fragment ucode at fp_addr). */
 typedef struct {
     u32 fp_addr;
-    u32 sampled_units;
     int vs_idx;             /* VPVSEntry slot this PSO's VS came from */
     u32 vs_hash;            /* validates the slot hasn't been evicted */
     u32 gen;
@@ -287,6 +286,7 @@ typedef struct {
     u32 unnorm_dim[16][3];  /* unnormalized dimensions for scaling */
     u64 zs;                 /* depth/stencil state, rsx_zs_key (PSO key) */
     ID3D12PipelineState* pso;
+    u32 sampled_units;
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
  * distinct (fp, vs, blend, rt, cmask, ucode-hash) combinations than that in a
