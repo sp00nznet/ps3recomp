@@ -570,12 +570,14 @@ When the HLE route does not fit (custom compute, or code you would rather run
 than rewrite), lift the SPU programs and let the runtime execute them.
 
 **Lifting.** `tools/extract_spu_images.py <ppu_elf> --output DIR` writes every
-embedded SPU ELF it finds. `tools/spu_lifter.py` lifts one image to C
+embedded SPU ELF it finds, and every raw SPURS job (code and data with no ELF
+header) as `spujob_<fingerprint>.elf`. `tools/spu_lifter.py` lifts one image to C
 (`spu_recomp.c` / `spu_recomp.h`); `tools/build_spu_workloads.py` lifts a whole
 directory (`--images DIR --lifted OUTDIR --out spu_workloads.c --constructor`)
-or discovers the images itself (`--input FILE`, repeatable), giving each image
-its own symbol prefix so they link together. The project template does this at
-configure time when `PORT_SPU_INPUTS` lists the files to scan
+or discovers the images itself (`--input FILE`, repeatable; ELFs only, not raw
+jobs), giving each image its own symbol prefix so they link together. The
+project template does this at configure time when `PORT_SPU_INPUTS` lists the
+files to scan
 (`templates/project/CMakeLists.txt`, `cmake/PS3RecompSPU.cmake`); set
 `PORT_ENABLE_SPU=OFF` to leave SPU lifting out. Details of the lifter:
 [SPU_LIFTER.md](SPU_LIFTER.md).
@@ -587,10 +589,10 @@ fingerprint of the image's bytes. cellSpurs looks the image the game passes in
 up by that fingerprint, so a table generated from a different release of the
 game never matches.
 
-**Job modules.** SPURS job modules that are streamed into local store are not
-separate ELFs, so `extract_spu_images.py` does not find them. Depending on the
-title they sit in the PPU binary's data, in the title's data files
-(`tools/extract_jobmods.py` handles modules in zlib streams inside SDATA
+**Job modules.** SPURS job modules that are streamed into local store are
+neither ELFs nor SPURS jobs, so `extract_spu_images.py` does not find them.
+Depending on the title they sit in the PPU binary's data, in the title's data
+files (`tools/extract_jobmods.py` handles modules in zlib streams inside SDATA
 archives), or exist only at run time: `SPU_DUMP_MISS=<dir>` writes every SPU
 image the runtime does not recognise to a file, one per fingerprint
 (`runtime/spu/spu_workload.c`). Lift the raw `.bin` files with
@@ -633,10 +635,16 @@ then prints, once per that many seconds, its step rate and the six busiest
 ### Performance Tuning
 
 1. **Compile with optimizations** — `-O2` or `/O2` makes a huge difference
-2. **Profile** — use perf/VTune/Instruments to find hotspots
-3. **Batch DMA** — if SPU DMA is a bottleneck, consider batching transfers
-4. **Reduce logging** — disable `log_hle_calls` for release builds
-5. **Memory access patterns** — the endian conversion can be a bottleneck; consider caching
+2. **Run with `SPU_FLOAT_RZ=1`** — in a SPURS title the lifted single precision is often most
+   of the host's work, because the SPU truncates where the host rounds to nearest and every op
+   has to emulate that. With this switch the runtime sets the host to round toward zero around
+   SPU code and an op is one host instruction, with the same result bit for bit (a
+   Twisted Metal level: 6.7 → 9.7 fps). Building the lifted SPU sources for AVX2 with FMA helps
+   further, if the players' CPUs have it
+3. **Profile** — use perf/VTune/Instruments to find hotspots
+4. **Batch DMA** — if SPU DMA is a bottleneck, consider batching transfers
+5. **Reduce logging** — disable `log_hle_calls` for release builds
+6. **Memory access patterns** — the endian conversion can be a bottleneck; consider caching
 
 ---
 
