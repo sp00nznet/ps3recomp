@@ -246,7 +246,10 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
         write_be32(attr_out + 0x00, 0);          /* attribute    (hi) */
         write_be32(attr_out + 0x04, 0x00040000); /* attribute    (lo) PROT_READ_WRITE-ish */
         write_be32(attr_out + 0x08, 0);          /* access_right (hi) */
-        write_be32(attr_out + 0x0C, 0x00000008); /* access_right (lo) PPU_THREAD-ish */
+        /* access_right (lo): PPU thread 8, handler 4, SPU thread 2, raw SPU 1.
+         * Ordinary memory grants all four; PPU stacks are PPU-only. A real
+         * libspurs_jq refuses to create its queue without the SPU thread bit. */
+        write_be32(attr_out + 0x0C, (addr >> 28) == 0xDu ? 0x8u : 0xFu);
         write_be32(attr_out + 0x10, page_size);  /* page_size */
         write_be32(attr_out + 0x14, 0);          /* pad */
     }
