@@ -195,6 +195,16 @@ int main(void)
     memset(w, 0, 16); memcpy(w, "lisa", 4); w += 16;
     *w++ = 127; *w++ = 0; *w++ = 0; *w++ = 1; w = psnr_put16(w, 3660); *w++ = 1;
     w = psnr_put16(w, 0);
+    /* Cut short anywhere, the frame is refused (and not read past its end: an
+     * exact-size copy, for a sanitizer). */
+    for (u32 n = 0; n < (u32)(w - r); n++) {
+        u8* cut = (u8*)malloc(n + !n);
+        memcpy(cut, r, n);
+        psnr_msg m = { PSNR_ROOM_JOINED, 1, cut, n };
+        m2_room room;
+        assert(parse_joined(&room, &m) == -1);
+        free(cut);
+    }
     reply(PSNR_ROOM_JOINED, r, (u32)(w - r));
     assert(s_cb[2] == 0x0101 && s_cb[4] == 0);
     assert(sceNpMatching2GetEventData(ctx2, (u32)s_cb[3], BUF, 4096) > 0);
