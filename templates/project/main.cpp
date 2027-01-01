@@ -271,7 +271,10 @@ static DWORD WINAPI frame_clock(LPVOID)
                  * presents the same frame again. */
                 (void)cellGcm_take_flip_pending();
                 present_guest_frame();
-                last_flip = cellGcm_flip_request_count();
+                /* fc, not the count now: a prepare flip raises the count
+                 * without the pending flag, so one that arrived during the
+                 * present is shown by the next pass or not at all. */
+                last_flip = fc;
             } else if (fc == 0) {
                 rsx_backend_present();
             }
@@ -376,8 +379,9 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  * -----------------------------------------------------------------------*/
 #if defined(__APPLE__)
 /* AppKit only runs on the process's main thread. The Metal backend creates
- * its window and pumps its events with dispatch_sync onto the main queue
- * when it is called from any other thread, as it is from the frame clock.
+ * its window with dispatch_sync onto the main queue when it is called from
+ * any other thread, as it is from the frame clock; the main thread pumps the
+ * window's events itself, in the loop below.
  * With the guest on the main thread nothing ever serviced that queue: the
  * frame clock blocked in its first rsx_backend_init, no vblank or flip was
  * ever delivered and the FIFO never drained. A title that waits for a flip
@@ -415,8 +419,8 @@ static int run_guest(uint32_t entry, uint32_t stack_top)
      * CFRunLoop block callback) so macOS 27's main-event-queue assertion
      * stays satisfied while Cmd+Q, window close, and Retina resize work. */
     while (!__atomic_load_n(&g.done, __ATOMIC_ACQUIRE)) {
+        rsx_backend_pump();   /* first: it tells the backend this thread pumps */
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.016, false);
-        rsx_backend_pump();
     }
     pthread_join(th, nullptr);
     return g.rc;

@@ -566,7 +566,9 @@ static DWORD WINAPI vblank_ticker(LPVOID)
                  * during boot. */
                 unsigned fc = cellGcm_flip_request_count();
                 if (fc != last_flip || fc == 0) {
-                    if (fc) present_guest_frame(); else rsx_present_frame();
+                    /* Take the flip being shown, or the next pass shows it again (#974). */
+                    if (fc) { (void)cellGcm_take_flip_pending(); present_guest_frame(); }
+                    else rsx_present_frame();
                     last_flip = fc;
                 } else if (fc == 0) {
                     rsx_backend_present();

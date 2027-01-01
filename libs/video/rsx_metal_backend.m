@@ -5638,16 +5638,28 @@ static int pump_messages_impl(void)
 
 int rsx_metal_backend_pump_messages(void)
 {
+#if !TARGET_OS_IPHONE
+    static atomic_int s_main_pumps;   /* the main thread pumps for itself */
+    const int on_main = [NSThread isMainThread];
+    if (on_main) atomic_store(&s_main_pumps, 1);
+#endif
     if (s_headless || !s_ready) return 0;
 #if !TARGET_OS_IPHONE
-    if ([NSThread isMainThread])
+    if (on_main)
         return pump_messages_impl();
     /* Calling [NSApp nextEventMatchingMask:] inside a dispatch_sync block on
      * the main queue (or a CFRunLoopPerformBlock callback) trips AppKit's
      * _NSAssertMainEventQueueIsCurrentEventQueue assertion (SIGTRAP) on
      * macOS 27+. The main thread's run loop pumps directly on the main thread;
      * worker threads only observe window closure. */
-    return atomic_load(&s_closed) ? -1 : 0;
+    if (atomic_load(&s_main_pumps)) return atomic_load(&s_closed) ? -1 : 0;
+    /* A port made from a template older than #941 pumps only from its frame
+     * clock. Without this its window would get no events at all. */
+    __block int result = 0;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        result = pump_messages_impl();
+    });
+    return result;
 #else
     return pump_messages_impl();
 #endif
