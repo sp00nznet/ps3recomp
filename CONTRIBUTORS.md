@@ -1152,6 +1152,9 @@ First release here, 1 PR in **v0.20.0**.
 ### Dysasm — [@dysasm](https://github.com/dysasm)
 First release here, 9 PRs in **v0.21.0**: a sweep of the HLE modules against
 the console's own layouts and codes, each with a test.
+- **v0.22.0, 1 PR.** `cellVideoOutGetDeviceInfo` and `cellAudioOutGetDeviceInfo`
+  in the console's layout: every display and sound mode a game read was shifted,
+  and the port type, state, latency and refresh rates were wrong (#858).
 - **Module error codes on the firmware's bases** across about 40 module
   headers: sysutil, NP, codecs, SPURS, input and network (#855).
 - **A differential firmware-call trace**: `PS3_CALLTRACE=<file>` writes every
@@ -1238,8 +1241,9 @@ First release here, 1 PR in **v0.22.0**.
 - Ported *Initial D Extreme Stage* on ps3recomp (#935).
 
 ### ksknsjekss-netizen — [@ksknsjekss-netizen](https://github.com/ksknsjekss-netizen)
-- **Issues #875 and #876**: the missing lv2 syscall 352 and a wrong
-  `cellVideoOutGetDeviceInfo` layout, each traced to its cause.
+- **Issues #875 and #876**: a fixed memory size from lv2 syscall 352 and a wrong
+  `cellVideoOutGetDeviceInfo` layout, each traced to its cause. Both are fixed
+  in **v0.22.0**.
 
 ---
 
