@@ -16,6 +16,10 @@
  * GCM_GET_EQ_PUT=1 (argument "eq-put") the RELEASE publishes nothing and get
  * is put at the end of the pass, as before.
  *
+ * Argument "acquire-bound" (with GCM_SEMA_ACQUIRE=1 GCM_SEMA_ACQUIRE_MS=300)
+ * checks the other half: the bound counts from the start of each wait, not
+ * from an earlier, satisfied wait for the same label and value.
+ *
  * gcc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_get_on_release.c -ffunction-sections
  *   -fdata-sections -Wl,--gc-sections -pthread -o /tmp/test_gcm_get_on_release
@@ -128,6 +132,34 @@ static u32 put_cmd(u32 io, u32 subch, u32 method, u32 count, const u32* args)
 }
 static u32 put_probe(u32 io, u32 arg) { return put_cmd(io, 7, 0x0B00u, 1, &arg); }
 
+static void wait_ms(unsigned ms) { const unsigned long long t0 = ps3_ms_now(); while (ps3_ms_now() - t0 < ms) usleep(1000); }
+static void acquire_bound(uint32_t ctrl)
+{
+    const u32 off = SEMA_OFF, zero = 0;
+    const u32 acq1 = put_cmd(0, 0, 0x64u, 1, &off), acq2 = put_cmd(acq1, 0, 0x68u, 1, &zero);
+    const u32 end = put_cmd(acq2, 0, 0x68u, 1, &zero);
+    s_fifo_getoff = 0;
+    vm_write32(ctrl + 4, 0);
+    vm_write32(LABEL_EA, 1);
+    vm_write32(ctrl + 0, acq2);
+    cellGcm_rsx_process_fifo();
+    wait_ms(200);
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == acq1, "the first acquire waits");
+    vm_write32(LABEL_EA, 0);
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == acq2, "its label moved: the walker goes on");
+    vm_write32(LABEL_EA, 1);
+    vm_write32(ctrl + 0, end);
+    cellGcm_rsx_process_fifo();
+    wait_ms(200);
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == acq2, "the second acquire still waits 400 ms after the first began");
+    wait_ms(200);
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == end, "and is given up after its own 300 ms");
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -141,6 +173,11 @@ int main(int argc, char** argv)
     u32 ctx_out = host_alloc(4, 4);
     (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
     const uint32_t ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
+    if (argc > 1 && !strcmp(argv[1], "acquire-bound")) {
+        acquire_bound(ctrl);
+        printf("[gcm_get_on_release acquire-bound] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
+    }
 
     /* probe 0, OFFSET, RELEASE 0x11, probe 1, ACQUIRE 0x11 + RELEASE 0x22 in
      * one two-method command, probe 2, probe 3; put after the last probe. */

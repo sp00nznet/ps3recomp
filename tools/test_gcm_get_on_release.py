@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The control register's get is past a semaphore RELEASE when its label lands
 (libs/video/tests/test_gcm_get_on_release.c, which compiles cellGcmSys.c in).
-Run twice: as shipped, and with GCM_GET_EQ_PUT=1, which must keep its own get."""
+Run as shipped, with GCM_GET_EQ_PUT=1, which must keep its own get, and for
+the bound GCM_SEMA_ACQUIRE_MS puts on each ACQUIRE."""
 import os
 from pathlib import Path
 import subprocess
@@ -21,7 +22,8 @@ with tempfile.TemporaryDirectory(prefix='gcm-get-on-release-') as tmp:
                     str(root / 'libs/video/tests/test_gcm_get_on_release.c'), *linker,
                     '-o', str(binary)], check=True)
     base = {k: v for k, v in os.environ.items() if k != 'GCM_GET_EQ_PUT'}
-    for args, extra in (([], {}), (['eq-put'], {'GCM_GET_EQ_PUT': '1'})):
+    for args, extra in (([], {}), (['eq-put'], {'GCM_GET_EQ_PUT': '1'}),
+                        (['acquire-bound'], {'GCM_SEMA_ACQUIRE': '1', 'GCM_SEMA_ACQUIRE_MS': '300'})):
         result = subprocess.run([str(binary), *args], timeout=30, capture_output=True, text=True,
                                 env={**base, **extra})
         print(result.stdout.strip())
