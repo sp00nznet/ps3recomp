@@ -330,14 +330,14 @@ See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full walkthrough.
 
 ## Game Ports Using ps3recomp
 
-*Status as of 2026-10-12. Each port's own README carries the live detail and the run recipe.*
+*Status as of 2027-01-01. Each port's own README carries the live detail and the run recipe.*
 
 ### In game
 
 | Game | Title ID | Status | Repo |
 |------|----------|--------|------|
 | **The Simpsons Arcade Game** (Konami) | NPUB30563 | **Playable, and playable online.** Boots through the Konami intro and character select into Stage 1, Downtown Springfield, with its ATRAC3plus music (#186) and correct flashes and glyphs (#185). **Two players meet over [psnr](https://github.com/sp00nznet/psnr)** and play a match together: lobby, character select, the host's game setup, then Stage 1 in sync on both machines with each player's input moving their character on both screens — including with one player behind a NAT, through psnr's relay (#200, see [docs/ONLINE.md](docs/ONLINE.md)). A Konami arcade *emulator* EBOOT: the 1991 coin-op ROM lives in `SIMPSONS.SR` and the binary emulates the hardware around it | [sp00nznet/simpsonsarcade-ps3](https://github.com/sp00nznet/simpsonsarcade-ps3) |
-| **Tornado Outbreak** (Loose Cannon / Konami) | BLUS30371 | **In game, rendering correctly with no per-title overrides.** Logos and Bink intro, title, main menu, New Game (the save is created), the story intro and dialogue, then the first level under stick control at ~10–16 fps. The runtime fixes it needed — raw-SPU proxy DMA, vertex-program flow control, GPU resolve copies — are shared (#189) | [sp00nznet/tornado](https://github.com/sp00nznet/tornado) |
+| **Tornado Outbreak** (Loose Cannon / Konami) | BLUS30371 | **In game, and the first level can be finished**, at the game's own 30 fps on Vulkan: intro, menus, the farmers' market, the dinosaur park, the world map, saving and loading. The second level loads and plays. The runtime fixes it needed are shared: raw-SPU proxy DMA, vertex-program flow control and GPU resolve copies (#189), and the job chain, flip and batching fixes of v0.22.0 | [sp00nznet/tornado](https://github.com/sp00nznet/tornado) |
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/sp00nznet/simpsonsarcade-ps3/main/docs/media/06-stage1.png" alt="The Simpsons Arcade Game, Stage 1" width="48%">
