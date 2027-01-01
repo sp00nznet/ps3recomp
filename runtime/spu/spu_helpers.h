@@ -1089,16 +1089,60 @@ SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t ne
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fa_any(a._u32[i], b._u32[i] ^ negb);
     return r;
 }
+#if defined(PS3RECOMP_SPU_WIDE_REPAIR) && defined(__AVX512F__) && defined(__AVX512VL__)
+/* SPU singles include exponent 255. Embed the significand and sign
+   directly in binary64, treating exponent zero as positive zero.
+   Nonzero input magnitude is in [2^-126,2^129). Even cancellation of
+   products leaves a multiple of 2^-298. The binary64 operation cannot
+   overflow or underflow. Explicit RZ then dropping low bits preserves
+   truncation toward zero even at a 24-bit boundary. */
+SPU__X8_INLINE __m512d spu__x8_expand_rz(u128 a, unsigned flip) {
+    __m128i v = _mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32(flip));
+    __mmask8 nz = _mm_test_epi32_mask(v, _mm_set1_epi32(0x7f800000));
+    __m256i w = _mm256_cvtepu32_epi64(v);
+    __m256i bits =
+        _mm256_add_epi64(_mm256_slli_epi64(_mm256_and_si256(w, _mm256_set1_epi64x(0x7fffffff)), 29),
+                         _mm256_set1_epi64x(896LL << 52));
+    bits =
+        _mm256_or_si256(bits, _mm256_slli_epi64(_mm256_and_si256(w, _mm256_set1_epi64x(0x80000000LL)), 32));
+    return _mm512_castsi512_pd(_mm512_zextsi256_si512(_mm256_maskz_mov_epi64(nz, bits)));
+}
+SPU__X8_INLINE u128 spu__x8_pack_rz(__m512d d) {
+    __m256i bits = _mm512_castsi512_si256(_mm512_castpd_si512(d));
+    __m256i mag = _mm256_srli_epi64(_mm256_slli_epi64(bits, 1), 30);
+    __m256i sign = _mm256_slli_epi64(_mm256_srli_epi64(bits, 63), 31);
+    __mmask8 nz = _mm256_cmpge_epu64_mask(mag, _mm256_set1_epi64x(897LL << 23));
+    mag = _mm256_min_epu64(_mm256_sub_epi64(mag, _mm256_set1_epi64x(896LL << 23)),
+                           _mm256_set1_epi64x(0x7fffffff));
+    return spu__x8_st(_mm256_maskz_cvtepi64_epi32(nz, _mm256_or_si256(mag, sign)));
+}
+#endif
 SPU__X8_SLOW u128 spu__x8_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
+#if defined(PS3RECOMP_SPU_WIDE_REPAIR) && defined(__AVX512F__) && defined(__AVX512VL__)
+(void)r;
+(void)ok;
+return spu__x8_pack_rz(_mm512_mul_round_pd(spu__x8_expand_rz(a, 0), spu__x8_expand_rz(b, 0),
+                                           _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+#else
     const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);
     return r;
+#endif
 }
 SPU__X8_SLOW u128 spu__x8_fma_fix(u128 r, __m128i ok, u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+#if defined(PS3RECOMP_SPU_WIDE_REPAIR) && defined(__AVX512F__) && defined(__AVX512VL__)
+(void)r;
+(void)ok;
+return spu__x8_pack_rz(_mm512_fmadd_round_pd(spu__x8_expand_rz(a, negp), spu__x8_expand_rz(b, 0),
+                                             spu__x8_expand_rz(c, negc),
+                                             _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC));
+#else
     const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
     for (int i = 0; i < 4; i++) if (!(m >> i & 1)) r._u32[i] = spu__fma_any(a._u32[i], b._u32[i], c._u32[i], negp, negc);
     return r;
+#endif
 }
+
 SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
     const __m128i x = spu__x8_ld(a), y = _mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32((int)negb));
     /* the exponent-gap limit applies only between two nonzero terms */
@@ -1110,6 +1154,54 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
     ok = _mm_and_si128(ok, pre);
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
 }
+#if defined(PS3RECOMP_SPU_NATIVE_RZ) && defined(PS3RECOMP_SPU_WIDE_REPAIR) && defined(__AVX512F__) && defined(__AVX512VL__)
+/* Use explicit round-toward-zero only when the ordinary single-precision
+ * exponent range suffices. Retain original inputs for the extended repair. */
+SPU__X8_INLINE __m128i spu__x8_flush_zero(__m128i x) {
+    return _mm_maskz_mov_epi32(_mm_test_epi32_mask(x, _mm_set1_epi32(0x7f800000)), x);
+}
+SPU__X8_INLINE u128 spu__x8_binary_rz(u128 a, u128 b, uint32_t negb, int multiply) {
+    __m128i x = spu__x8_flush_zero(spu__x8_ld(a)),
+            y = spu__x8_flush_zero(_mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32(negb)));
+    const __m512 xx = _mm512_zextps128_ps512(_mm_castsi128_ps(x)),
+                 yy = _mm512_zextps128_ps512(_mm_castsi128_ps(y));
+    const __m512 out = multiply ? _mm512_mul_round_ps(xx, yy, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC)
+                                : _mm512_add_round_ps(xx, yy, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    __m128i r = _mm_castps_si128(_mm512_castps512_ps128(out));
+    __mmask8 ok = _mm_cmplt_epu32_mask(_mm_slli_epi32(r, 1), _mm_set1_epi32(0xfefffffeu)) &
+                  _mm_cmplt_epu32_mask(_mm_max_epu32(_mm_slli_epi32(x, 1), _mm_slli_epi32(y, 1)),
+                                       _mm_set1_epi32(0xff000000u));
+    u128 v = spu__x8_st(spu__x8_flush_zero(r));
+    if (ok == 15)
+        return v;
+    return multiply ? spu__x8_fm_fix(v, _mm_maskz_set1_epi32(ok, -1), a, b)
+                    : spu__x8_fa_fix(v, _mm_maskz_set1_epi32(ok, -1), a, b, negb);
+}
+SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_binary_rz(a, b, 0, 0); }
+SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_binary_rz(a, b, 0x80000000u, 0); }
+SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return spu__x8_binary_rz(a, b, 0, 1); }
+SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+    const __m128i x = spu__x8_flush_zero(_mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)));
+    const __m128i y = spu__x8_flush_zero(spu__x8_ld(b));
+    const __m128i z = spu__x8_flush_zero(_mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc)));
+    /* Embedded RZ is independent of the host rounding mode. IEEE overflow
+       saturates to max finite under RZ. SPU exponent 255 extends the range,
+       so send that entire boundary and unusual operands to the exact path. */
+    const __m512 out = _mm512_fmadd_round_ps(
+        _mm512_zextps128_ps512(_mm_castsi128_ps(x)), _mm512_zextps128_ps512(_mm_castsi128_ps(y)),
+        _mm512_zextps128_ps512(_mm_castsi128_ps(z)), _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    __m128i r = _mm_castps_si128(_mm512_castps512_ps128(out));
+    /* SPU treats exponent zero as zero. Check the largest biased
+       exponent once. Extended operands and overflow still use original bits. */
+    const __m128i top =
+        _mm_max_epu32(_mm_max_epu32(_mm_slli_epi32(x, 1), _mm_slli_epi32(y, 1)), _mm_slli_epi32(z, 1));
+    const __mmask8 ok = _mm_cmplt_epu32_mask(top, _mm_set1_epi32(0xff000000u)) &
+                        _mm_cmplt_epu32_mask(_mm_slli_epi32(r, 1), _mm_set1_epi32(0xfefffffeu));
+    r = _mm_maskz_mov_epi32(_mm_test_epi32_mask(r, _mm_set1_epi32(0x7f800000)), r);
+    return ok == 15 ? spu__x8_st(r)
+                    : spu__x8_fma_fix(spu__x8_st(r), _mm_maskz_set1_epi32(ok, -1), a, b, c, negp, negc);
+}
+#else
 SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
 SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
 SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
@@ -1170,6 +1262,7 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
 #endif
 }
+#endif
 SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
 SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
 SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
