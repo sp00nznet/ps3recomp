@@ -862,6 +862,7 @@ _CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_
 
 _CS_COND_RETURN_RE = re.compile(r'^if \(.*\) return;(?:\s*/\*.*\*/)?$')
 _CS_TAIL_TRAMP_RE = re.compile(r'^\{ g_trampoline_fn = [^;]*; return; \}$')
+_TAIL_EXIT_RE = re.compile(r'g_trampoline_fn = \(void\(\*\)\(void\*\)\)(\w+); return;')
 
 
 def _is_epilogue_restore(lines, i, reg, off=None):
@@ -1223,6 +1224,12 @@ def find_guest_setjmp(seg_blobs, starts, big_endian: bool = True) -> tuple[set[i
 # drops its own when it returns, and a jump drops those of the frames it skips.
 # The host setjmp and longjmp are the C library's, which unwind through the
 # lift's frames by their unwind tables, as the runtime's thread exit does.
+#
+# The jump also skips the returns that undo the runtime's own bookkeeping: the
+# indirect-call depth (each throw leaked some, and past the recursion cap every
+# indirect call on the thread is skipped) and the active context. The slot keeps
+# both (the case #735 found). And a throw out of a host callback restored the
+# callback's own registers, so they are copied to the caller's.
 SJLJ_SUPPORT = """\
 /* Guest setjmp/longjmp (ppu_lifter.py, SJLJ_SUPPORT) */
 #include <setjmp.h>
@@ -1230,20 +1237,30 @@ typedef struct ps3_sjlj_slot {
     jmp_buf hb;                    /* the host setjmp beside the guest one */
     struct ps3_sjlj_slot* prev;    /* the next older slot */
     uint32_t gbuf, gsp;            /* the guest buffer (aligned) and r1 at the call */
+    ppu_context* ctx;              /* the caller's registers */
+    ppu_context* active;           /* the runtime's bookkeeping at the call */
+    int depth, vcalls;
 } ps3_sjlj_slot;
 extern "C" PPU_THREAD_LOCAL ps3_sjlj_slot* g_ps3_sjlj_top;
+extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+extern "C" int* ps3_ppu_dispatch_depth_slot(void);
+extern "C" int* ps3_ppu_vcall_sp_slot(void);
 struct ps3_sjlj_scope {
     ps3_sjlj_slot* const base;
     ps3_sjlj_scope() : base(g_ps3_sjlj_top) {}
     ~ps3_sjlj_scope() { g_ps3_sjlj_top = base; }
 };
 #define PS3_SJLJ_BUF(r3) ((uint32_t)(((r3) + 15) & ~(uint64_t)15))
-static inline void ps3_sjlj_arm(const ps3_sjlj_scope* sc, ps3_sjlj_slot* s, const ppu_context* ctx) {
+static inline void ps3_sjlj_arm(const ps3_sjlj_scope* sc, ps3_sjlj_slot* s, ppu_context* ctx) {
     /* (the same call again, in a loop: its slot leaves the list first) */
     for (ps3_sjlj_slot** p = &g_ps3_sjlj_top; *p && *p != sc->base; p = &(*p)->prev)
         if (*p == s) { *p = s->prev; break; }
     s->gbuf = PS3_SJLJ_BUF(ctx->gpr[3]);
     s->gsp = (uint32_t)ctx->gpr[1];
+    s->ctx = ctx;
+    s->active = g_active_ctx;
+    s->depth = *ps3_ppu_dispatch_depth_slot();
+    s->vcalls = *ps3_ppu_vcall_sp_slot();
     s->prev = g_ps3_sjlj_top;
     g_ps3_sjlj_top = s;
 }
@@ -1257,6 +1274,9 @@ static inline void ps3_sjlj_arm(const ps3_sjlj_scope* sc, ps3_sjlj_slot* s, cons
 static inline void ps3_sjlj_landed(ps3_sjlj_slot* s) {
     g_ps3_sjlj_top = s;
     g_trampoline_fn = 0;
+    g_active_ctx = s->active;
+    *ps3_ppu_dispatch_depth_slot() = s->depth;
+    *ps3_ppu_vcall_sp_slot() = s->vcalls;
 }
 /* The end of the guest longjmp, after it restored the registers from gbuf. With
  * no live slot for it (its setjmp's host frame has returned), it returns to its
@@ -1265,6 +1285,7 @@ static inline void ps3_guest_longjmp(ppu_context* ctx, uint32_t gbuf) {
     for (ps3_sjlj_slot* s = g_ps3_sjlj_top; s; s = s->prev)
         if (s->gbuf == gbuf && s->gsp == (uint32_t)ctx->gpr[1]) {
             g_ps3_sjlj_top = s;
+            if (s->ctx != ctx) *s->ctx = *ctx;
             longjmp(s->hb, 1);
         }
     static int said;
@@ -1661,6 +1682,11 @@ class PPULifter:
         # scope that drops them when it returns; in longjmp itself, the buffer
         # it was given (r3 is the value it returns by the end).
         if func.sjlj_slots:
+            # A tail exit ends this host frame, and its slots, while the guest
+            # function goes on in the fragment it jumps to: call that instead.
+            # ponytail: a guest loop around such an exit nests one host frame per turn
+            func.body_lines = [_TAIL_EXIT_RE.sub(r"\1(ctx); DRAIN_TRAMPOLINE(ctx); return;", bl)
+                               for bl in func.body_lines]
             func.body_lines = (["    ps3_sjlj_scope _sjs;",
                                 "    ps3_sjlj_slot " +
                                 ", ".join(f"_sj{i}" for i in range(func.sjlj_slots)) + ";"] +
@@ -4565,7 +4591,9 @@ class PPULifter:
                     # → heap corruption). Halting the thread is strictly safer.
                     if nxt.start_addr == func.fallthrough_to:
                         target = nxt.name
-            if target:
+            if target and func.sjlj_slots:   # as for its other tail exits (lift_function)
+                lines.append(f"        {{ {target}(ctx); DRAIN_TRAMPOLINE(ctx); return; }}")
+            elif target:
                 lines.append(f"        {{ g_trampoline_fn = (void(*)(void*)){target}; return; }}")
             else:
                 print(f"  WARNING: {func.name} has no continuation at "

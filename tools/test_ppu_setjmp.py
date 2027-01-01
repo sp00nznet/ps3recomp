@@ -16,7 +16,11 @@ Checked here:
     files with either get SJLJ_SUPPORT;
   * SJLJ_SUPPORT itself, compiled and run with functions written as the lift
     writes them: a longjmp from two frames down, a nested pair, a slot armed
-    again in a loop, a value of 0, and a longjmp with no live setjmp.
+    again in a loop, a value of 0, and a longjmp with no live setjmp;
+  * a caller that goes on in another fragment after the setjmp calls it instead
+    of tail-jumping there, so its frame is still live when that code throws;
+  * a throw leaves the runtime's indirect-call counts and active context as they
+    were at the setjmp, also when it leaves a host callback's own registers.
 
 Usage:  python tools/test_ppu_setjmp.py   (CI=1: a missing compiler fails)
 """
@@ -78,15 +82,27 @@ def check_emit():
                       Instruction(0x4004, 0, "blr", "")], 0x4000, 0x4008)
     assert not any("sjlj" in b or "SETJMP" in b for b in other.body_lines), other.body_lines
 
-    assert lf._sjlj_decl_lines([caller]) == SJLJ_SUPPORT.split("\n")
-    assert lf._sjlj_decl_lines([lj]) == SJLJ_SUPPORT.split("\n")
-    assert lf._sjlj_decl_lines([other]) == []
+    # A jump to another fragment of the guest function is a call in a function
+    # that holds a slot, and stays a tail exit in any other.
+    for target, want in ((0x2000, "{ func_00006000(ctx); DRAIN_TRAMPOLINE(ctx); return; }"),
+                         (0x5000, "{ g_trampoline_fn = (void(*)(void*))func_00006000; return; }")):
+        split = lift(lf, [Instruction(0x7000, 0, "bl", hex(target)),
+                          Instruction(0x7004, 0, "b", "0x6000")], 0x7000, 0x7008)
+        assert split.body_lines[-1].strip() == want, split.body_lines
+    fall = lift(lf, [Instruction(0x7000, 0, "bl", "0x2000"),
+                     Instruction(0x7004, 0, "nop", "")], 0x7000, 0x7008)
+    text = lf._function_def_lines(fall, {0x7000: fall, 0x7008: other}, [0x7000, 0x7008], {0x7000: 0, 0x7008: 1})
+    assert any(f"{{ {other.name}(ctx); DRAIN_TRAMPOLINE(ctx); return; }}" in t for t in text), text
+
+    assert lf._sjlj_decl_lines(caller.body_lines) == SJLJ_SUPPORT.split("\n")
+    assert lf._sjlj_decl_lines(lj.body_lines) == SJLJ_SUPPORT.split("\n")
+    assert lf._sjlj_decl_lines(other.body_lines) == []
     # A lift with neither changes nothing.
     plain = PPULifter(prefix="")
     f = lift(plain, [Instruction(0x1000, 0, "bl", "0x2000"), Instruction(0x1004, 0, "blr", "")],
              0x1000, 0x1008)
     assert [b.strip() for b in f.body_lines][0].endswith("func_00002000(ctx); DRAIN_TRAMPOLINE(ctx);")
-    assert plain._sjlj_decl_lines([f]) == []
+    assert plain._sjlj_decl_lines(f.body_lines) == []
     assert all(ord(c) < 128 for c in SJLJ_SUPPORT)
 
 
@@ -111,6 +127,14 @@ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 @SJLJ@
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = 0;
 extern "C" PPU_THREAD_LOCAL ps3_sjlj_slot* g_ps3_sjlj_top = 0;
+/* The runtime's side (ppu_loader.cpp). */
+extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx = 0;
+static int g_depth, g_vcall;
+extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_depth; }
+extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall; }
+static void indirect_call(ppu_context* ctx, void (*fn)(ppu_context*)) {
+    g_depth++; g_vcall++; fn(ctx); g_depth--; g_vcall--;
+}
 
 static uint64_t g_mem[512];                      /* guest memory: the buffers */
 static uint64_t* gm(uint32_t a) { return &g_mem[(a & 0xFFF) / 8]; }
@@ -134,11 +158,17 @@ static void thrower2(ppu_context* ctx) {
     ctx->lr = 0x2004; func_longjmp(ctx);
     g_bad++; ctx->gpr[1] += 0x30;
 }
-static void thrower1(ppu_context* ctx) { ctx->gpr[1] -= 0x40; thrower2(ctx); g_bad++; ctx->gpr[1] += 0x40; }
+static void thrower1(ppu_context* ctx) { ctx->gpr[1] -= 0x40; indirect_call(ctx, thrower2); g_bad++; ctx->gpr[1] += 0x40; }
+/* A host function that calls back into guest code, on registers of its own. */
+static void hle_callback(ppu_context* ctx) {
+    ppu_context cb = *ctx; ppu_context* const outer = g_active_ctx;
+    cb.gpr[1] = 0x90000; cb.gpr[14] = 0xBAD;
+    g_active_ctx = &cb; thrower1(&cb); g_bad++; g_active_ctx = outer;
+}
 static void protected_call(ppu_context* ctx);
 /* setjmp(r20); if it returned 0: r22 == 1 throws, r22 == 2 runs a protected
- * call on r25 that throws to r24 (r26 = its r23 when it returns); r23 = what
- * setjmp returned */
+ * call on r25 that throws to r24 (r26 = its r23 when it returns), r22 == 3
+ * throws out of a host callback; r23 = what setjmp returned */
 static void protected_call(ppu_context* ctx) {
     ps3_sjlj_scope _sjs;
     ps3_sjlj_slot _sj0;
@@ -147,6 +177,7 @@ static void protected_call(ppu_context* ctx) {
     ctx->gpr[3] = ctx->gpr[20];
     ctx->lr = 0x1234; PS3_GUEST_SETJMP(ctx, _sj0, func_setjmp(ctx));
     if (ctx->gpr[3] == 0 && ctx->gpr[22] == 1) { thrower1(ctx); g_bad++; }
+    if (ctx->gpr[3] == 0 && ctx->gpr[22] == 3) { hle_callback(ctx); g_bad++; }
     if (ctx->gpr[3] == 0 && ctx->gpr[22] == 2) {
         ctx->gpr[20] = ctx->gpr[25]; ctx->gpr[22] = 1;
         protected_call(ctx);
@@ -172,6 +203,18 @@ loc_top:
     }
     ctx->gpr[23] = ctx->gpr[3];
     ctx->gpr[1] += 0x60;
+}
+/* setjmp(r20), then on in another fragment of the same guest function */
+static void split_rest(ppu_context* ctx) { thrower1(ctx); g_bad++; }
+static void split_call(ppu_context* ctx) {
+    ps3_sjlj_scope _sjs;
+    ps3_sjlj_slot _sj0;
+    ctx->gpr[1] -= 0x70;
+    ctx->gpr[3] = ctx->gpr[20];
+    ctx->lr = 0x4000; PS3_GUEST_SETJMP(ctx, _sj0, func_setjmp(ctx));
+    if (ctx->gpr[3] == 0) { split_rest(ctx); DRAIN_TRAMPOLINE(ctx); return; }
+    ctx->gpr[23] = ctx->gpr[3];
+    ctx->gpr[1] += 0x70;
 }
 static void check(const char* what, int ok) { if (!ok) { printf("FAIL %s\n", what); g_fails++; } }
 
@@ -200,6 +243,14 @@ int main(void) {
 
         c.gpr[21] = 3; c.gpr[24] = 0x101; loop_call(&c);
         check("armed again in a loop", c.gpr[23] == 3 && c.gpr[1] == 0x10000 && !g_ps3_sjlj_top);
+
+        c.gpr[21] = 4; split_call(&c);
+        check("thrown by a later fragment", c.gpr[23] == 4 && c.gpr[1] == 0x10000 && !g_ps3_sjlj_top);
+
+        g_active_ctx = &c; c.gpr[21] = 6; c.gpr[22] = 3; protected_call(&c);
+        check("thrown out of a callback", c.gpr[23] == 6 && c.gpr[14] == 0x14 && c.gpr[1] == 0x10000 &&
+              g_active_ctx == &c && !g_ps3_sjlj_top);
+        check("indirect-call counts", g_depth == 0 && g_vcall == 0);
     }
     /* No live setjmp: it returns to its caller, as before. */
     memset(&c, 0, sizeof c);
@@ -252,7 +303,7 @@ def check_run() -> bool:
             if cp.returncode != 0:
                 print(cp.stdout[-3000:], cp.stderr[-3000:])
                 raise AssertionError(f"SJLJ_SUPPORT does not compile with {base[0]} {opt}")
-            rp = subprocess.run([exe], capture_output=True, text=True)
+            rp = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             if rp.returncode != 0 or "ok" not in rp.stdout:
                 print(rp.stdout[-3000:], rp.stderr[-3000:])
                 raise AssertionError(f"SJLJ_SUPPORT run failed ({base[0]} {opt}, exit {rp.returncode:#x})")
