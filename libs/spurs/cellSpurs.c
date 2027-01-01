@@ -495,7 +495,9 @@ static struct SpursInst {
     u32 ea, nspus;
     char prefix[16];
     int kernel_live, stopping, starting;
-    int kick;   /* an SPU committed the request line since the coordinator last looked */
+    int kick;   /* something changed since the coordinator last looked; under kick_lock */
+    SRWLOCK kick_lock;            /* innermost: nothing else is locked under it */
+    CONDITION_VARIABLE kick_cv;   /* the coordinator sleeps here */
     SRWLOCK lock;
     CONDITION_VARIABLE wake;
     HANDLE coordinator;
@@ -517,13 +519,18 @@ static SRWLOCK s_inst_directory_lock = SRWLOCK_INIT;
  * SPUs meanwhile. Wake it on every committed write to that line; a write that
  * raised nothing costs one pass that only looks at requested workloads.
  *
- * kick is set before the wake, so a commit that lands while the coordinator is
- * mid-pass is seen when it next reaches the top of its loop. The hook does not
- * take si->lock (an SPU must not wait out a coordinator pass), which leaves one
- * window: a commit between the coordinator's kick check and its entry into the
- * wait signals nobody. That request is then served by the 1 ms timed pass, the
- * existing behaviour, so the window costs latency and never loses the request.
- * Called with no lock-line lock held. */
+ * The hook does not take si->lock (an SPU must not wait out a coordinator
+ * pass). The flag has a lock of its own instead, and the coordinator checks it
+ * and falls asleep under that lock, so a commit is either seen by the check or
+ * wakes the sleeper. Without it a commit between the two woke nobody, and the
+ * request waited for the next timed pass, up to 4 ms with every SPU idle. */
+static void spurs_kick(struct SpursInst* si)
+{
+    AcquireSRWLockExclusive(&si->kick_lock);
+    si->kick = 1;
+    ReleaseSRWLockExclusive(&si->kick_lock);
+    WakeConditionVariable(&si->kick_cv);
+}
 static void spurs_line_committed(uint32_t line)
 {
     for (int i = 0; i < MAX_SPURS_INST; i++) {
@@ -531,8 +538,7 @@ static void spurs_line_committed(uint32_t line)
         const u32 ea = __atomic_load_n(&si->ea, __ATOMIC_ACQUIRE);
         if (!ea || (ea & ~127u) != line || !__atomic_load_n(&si->kernel_live, __ATOMIC_ACQUIRE))
             continue;
-        __atomic_store_n(&si->kick, 1, __ATOMIC_RELEASE);
-        WakeAllConditionVariable(&si->wake);
+        spurs_kick(si);
     }
 }
 static void spurs_commit_hook(uint32_t line)
@@ -558,11 +564,7 @@ static SPU_THREAD_LOCAL int t_spurs_scheduler_write;
 static void spurs_request_line_written(void* opaque)
 {
     struct SpursInst* si = (struct SpursInst*)opaque;
-    if (t_spurs_scheduler_write) return;
-    /* A pending kick has its wake already: the coordinator either sleeps with
-     * that wake on its way or checks the kick before it sleeps again. */
-    if (!__atomic_exchange_n(&si->kick, 1, __ATOMIC_ACQ_REL))
-        WakeAllConditionVariable(&si->wake);
+    if (!t_spurs_scheduler_write) spurs_kick(si);
 }
 static void spurs_request_watch(struct SpursInst* si, int on)
 {
@@ -647,7 +649,7 @@ static s32 spurs_api_lock(u32 ea, struct SpursInst** out)
 static void spurs_api_unlock(struct SpursInst* si)
 {
     ReleaseSRWLockExclusive(&s_workload_registry_lock);
-    WakeAllConditionVariable(&si->wake);
+    spurs_kick(si);
     ReleaseSRWLockExclusive(&si->lock);
 }
 
@@ -2510,6 +2512,7 @@ static CONDITION_VARIABLE* spurs_worker_cv(struct SpursInst* si, struct SpursPmS
 /* Stop, or a start that failed: every worker and the coordinator. */
 static void spurs_wake_all(struct SpursInst* si)
 {
+    spurs_kick(si);
     WakeAllConditionVariable(&si->wake);
     for (u32 sn = 0; sn < si->nspus && sn < 6u; sn++) WakeAllConditionVariable(&si->slots[sn].wake);
 }
@@ -2552,13 +2555,17 @@ static DWORD WINAPI spurs_pm_worker(LPVOID p)
         if (polls) si->idle[wid] = 0;
         else if (si->idle[wid] < spurs_idle_max()) si->idle[wid]++;
         slot->busy = 0;
-        WakeAllConditionVariable(&si->wake);   /* the coordinator: contention changed */
+        spurs_kick(si);                        /* contention changed */
+        WakeAllConditionVariable(&si->wake);   /* WaitForWorkloadShutdown */
     }
     ReleaseSRWLockExclusive(&si->lock);
     ps3_tprof_thread_exit();
     return 0;
 }
 
+#ifndef SPURS_PASS_MS
+#define SPURS_PASS_MS 1   /* the coordinator's timed pass, for the idle probes */
+#endif
 static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 {
     struct SpursInst* si = (struct SpursInst*)p;
@@ -2575,12 +2582,17 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
          * probes). Every 16th kick pass in a row is a full one, so a steady
          * stream of commits cannot starve the probes either. */
         int kick_pass = 0;
-        if (__atomic_exchange_n(&si->kick, 0, __ATOMIC_ACQ_REL)) {
+        AcquireSRWLockExclusive(&si->kick_lock);
+        if (si->kick) {
+            si->kick = 0;
+            ReleaseSRWLockExclusive(&si->kick_lock);
             kick_pass = ++kick_run < 16;
         } else {
-            SleepConditionVariableSRW(&si->wake, &si->lock, 1, 0);
-            /* This full pass reads the line after any commit that woke it. */
-            (void)__atomic_exchange_n(&si->kick, 0, __ATOMIC_ACQ_REL);
+            ReleaseSRWLockExclusive(&si->lock);
+            SleepConditionVariableSRW(&si->kick_cv, &si->kick_lock, SPURS_PASS_MS, 0);
+            si->kick = 0;   /* this full pass reads the line after any commit that woke it */
+            ReleaseSRWLockExclusive(&si->kick_lock);
+            AcquireSRWLockExclusive(&si->lock);
         }
         if (!kick_pass) kick_run = 0;
         if (si->stopping) break;
@@ -2650,8 +2662,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 
 static s32 spurs_scheduler_start(struct SpursInst* si)
 {
-    si->stopping = 0; si->cursor = si->pass_no = 0;
-    __atomic_store_n(&si->kick, 0, __ATOMIC_RELAXED);
+    si->stopping = 0; si->cursor = si->pass_no = 0; si->kick = 0;
     { extern void (*g_spu_line_commit_hook)(uint32_t);
       g_spu_line_commit_hook = spurs_commit_hook;
       g_rsx_main_release_hook = spurs_line_committed; }

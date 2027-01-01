@@ -30,12 +30,12 @@ static volatile int waiting, woken;
 static DWORD WINAPI waiter(LPVOID p)
 {
     (void)p;
-    AcquireSRWLockExclusive(&si->lock);
+    AcquireSRWLockExclusive(&si->kick_lock);
     waiting = 1;
-    while (!__atomic_load_n(&si->kick, __ATOMIC_ACQUIRE))
-        SleepConditionVariableSRW(&si->wake, &si->lock, INFINITE, 0);
+    while (!si->kick)
+        SleepConditionVariableSRW(&si->kick_cv, &si->kick_lock, INFINITE, 0);
     woken = 1;
-    ReleaseSRWLockExclusive(&si->lock);
+    ReleaseSRWLockExclusive(&si->kick_lock);
     return 0;
 }
 
@@ -44,8 +44,8 @@ static int take_kick(void) { return __atomic_exchange_n(&si->kick, 0, __ATOMIC_A
 int main(void)
 {
     si = &s_inst[0];
-    InitializeSRWLock(&si->lock);
-    InitializeConditionVariable(&si->wake);
+    InitializeSRWLock(&si->kick_lock);
+    InitializeConditionVariable(&si->kick_cv);
     __atomic_store_n(&si->ea, SPURS_EA, __ATOMIC_RELEASE);
     si->kernel_live = 1;
 
@@ -84,14 +84,14 @@ int main(void)
     HANDLE t = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
     assert(t);
     for (;;) {
-        AcquireSRWLockExclusive(&si->lock);
+        AcquireSRWLockExclusive(&si->kick_lock);
         int w = waiting;
-        ReleaseSRWLockExclusive(&si->lock);
+        ReleaseSRWLockExclusive(&si->kick_lock);
         if (w) break;
         Sleep(0);
     }
-    AcquireSRWLockExclusive(&si->lock);   /* waiter is now asleep */
-    ReleaseSRWLockExclusive(&si->lock);
+    AcquireSRWLockExclusive(&si->kick_lock);   /* waiter is now asleep */
+    ReleaseSRWLockExclusive(&si->kick_lock);
     g_spu_line_commit_hook(SPURS_EA);
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);

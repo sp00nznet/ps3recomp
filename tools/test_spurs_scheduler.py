@@ -18,3 +18,5 @@ with tempfile.TemporaryDirectory(prefix='spurs-scheduler-') as tmp:
         *[str(r/'runtime/spu'/f'{u}.c') for u in units],
         str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
     subprocess.run([str(out)],check=True,timeout=15)
+    subprocess.run([str(out),'wake'],check=True,timeout=30,
+                   env=dict(os.environ,SPURS_IDLE_PROBE='0',PS3RECOMP_SPURS_STORE_WAKE='1'))
