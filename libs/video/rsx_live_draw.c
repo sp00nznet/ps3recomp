@@ -2164,10 +2164,10 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
     case RSX_TEX_FMT_Y16X16_FLOAT: {
         /* Two big-endian halves. Twisted Metal's sky tint is a 1024x1 LUT in
          * this format; undecoded it was bound as white. The halves are read
-         * as RPCS3 presents them (first -> A and G, second -> R and B, its
-         * { RED, GREEN, RED, GREEN } ARGB vector); the texture's own remap
-         * then picks from those. Clamped to 8 bits like the four-half
-         * format above: the cache is RGBA8 throughout. */
+         * in the order lanes_y16x16f gives in rsx_texture_layout.c (first ->
+         * A and G, second -> R and B); the texture's own remap then picks
+         * from those. Clamped to 8 bits like the four-half format above: the
+         * cache is RGBA8 throughout. */
         u8 v[2];
         for (int c = 0; c < 2; c++) {
             const u16 hbits = (u16)((p[c * 2] << 8) | p[c * 2 + 1]);
