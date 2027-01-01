@@ -7,6 +7,12 @@
 #endif
 #include "../rsx_d3d12_backend.c"
 
+/* These CPU-only fixtures must never issue a fenced guest write. */
+void spu_lockline_lock(void) { abort(); }
+void spu_lockline_unlock(void) { abort(); }
+int spu_coh_is_reserved(uint32_t addr) { (void)addr; abort(); }
+void spu_coh_notify_write(uint32_t addr) { (void)addr; abort(); }
+
 /* Only local synthetic vertex offsets are resolved; all other guest services
  * fail if unexpectedly called. */
 u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
