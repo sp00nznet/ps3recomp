@@ -594,7 +594,7 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     /* ---- Send body if provided ---- */
     if (buf && size > 0) {
-        if (http_send_all(sock, (const char*)buf, size) != 0) {
+        if (http_send_all(sock, GUEST_PTR(buf, const char*), size) != 0) {
             printf("[cellHttp]   Failed to send request body\n");
             http_closesocket(sock);
             if (sent) vm_write32((u32)(uintptr_t)sent, (u32)0);

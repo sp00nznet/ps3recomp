@@ -9,7 +9,8 @@
  *   - GetAllHeaders answers a size query, then lists the headers;
  *   - a title's own Host and Content-Length are not sent a second time;
  *   - request headers that do not fit the request buffer are dropped, and the
- *     request on the wire stays inside it and ends with the blank line.
+ *     request on the wire stays inside it and ends with the blank line;
+ *   - a request body is read from guest memory.
  * The new functions are declared weak so a build without them still runs and
  * reports them missing. POSIX sockets; on Windows it reports SKIP.
  *
@@ -77,18 +78,20 @@ static CellHttpTransId new_trans(void)
     return vm_read32(TRANS);
 }
 
-/* Send the transaction's request and return what the listener read up to the blank line. */
-static size_t send_and_read(CellHttpTransId t, char* out, size_t cap)
+/* Send the transaction's request, with size bytes of body at guest address body, and return what the listener
+ * read up to the end of that body. */
+static size_t send_and_read(CellHttpTransId t, u32 body, u32 size, char* out, size_t cap)
 {
     size_t n = 0;
     out[0] = 0;
-    if (cellHttpSendRequest(t, NULL, 0, (u32*)(uintptr_t)U32OUT) != CELL_OK) return 0;
+    if (cellHttpSendRequest(t, (const void*)(uintptr_t)body, size, (u32*)(uintptr_t)U32OUT) != CELL_OK) return 0;
     int cfd = accept(lfd, NULL, NULL);
     while (cfd >= 0 && n < cap - 1) {
         ssize_t r = recv(cfd, out + n, cap - 1 - n, 0);
         if (r <= 0) break;
         n += (size_t)r; out[n] = 0;
-        if (strstr(out, "\r\n\r\n")) break;
+        const char* end = strstr(out, "\r\n\r\n");
+        if (end && out + n >= end + 4 + size) break;
     }
     if (cfd >= 0) close(cfd);
     return n;
@@ -161,7 +164,7 @@ int main(void)
             CHECK(strcasecmp(nm, "X-Test") == 0 && strcmp(vl, "two") == 0, "first header \"%s: %s\"", nm, vl);
         }
 
-        send_and_read(t, req, sizeof req);
+        send_and_read(t, 0, 0, req, sizeof req);
         CHECK(count_lines(req, "X-Test: two\r\n") == 1 && count_lines(req, "X-Test:") == 1,
               "one X-Test line with the replaced value");
         CHECK(count_lines(req, "X-Evil:") == 0, "CR/LF in a value did not start a header line");
@@ -182,10 +185,19 @@ int main(void)
             snprintf(nm, sizeof nm, "X-Pad-%02d", i);
             cellHttpAddRequestHeader(t, (const char*)(uintptr_t)gstr(nm), (const char*)(uintptr_t)gstr(val));
         }
-        size_t n = send_and_read(t, req, sizeof req);
+        size_t n = send_and_read(t, 0, 0, req, sizeof req);
         CHECK(n > 0 && n <= 4096, "request is %zu bytes (the buffer holds 4096)", n);
         CHECK(n >= 4 && memcmp(req + n - 4, "\r\n\r\n", 4) == 0, "request ends with the blank line");
         CHECK(strncmp(req, "GET /list.jsp HTTP/1.1\r\n", 24) == 0, "request line intact");
+        cellHttpDestroyTransaction(t);
+    }
+
+    /* 3: a request body. */
+    {
+        CellHttpTransId t = new_trans();
+        send_and_read(t, gstr("name=value"), 10, req, sizeof req);
+        const char* end = strstr(req, "\r\n\r\n");
+        CHECK(end && strcmp(end + 4, "name=value") == 0, "the body on the wire is \"%s\"", end ? end + 4 : "(no request)");
         cellHttpDestroyTransaction(t);
     }
 
