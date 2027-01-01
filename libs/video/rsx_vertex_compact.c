@@ -435,12 +435,12 @@ int rsx_vertex_fetch_many(
         const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
         const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
 #if defined(__SSE4_1__)
-        if (plain && type == RSX_VTX_TYPE_FLOAT) {
+        if (plain && !inl && type == RSX_VTX_TYPE_FLOAT) {
             if (!rsx_fetch_float_sse(plan, attr, refs, count, out + slot * 16u,
                                      stride, base, first, span, fstride, n)) return 0;
             continue;
         }
-        if (plain && type == RSX_VTX_TYPE_UNORM8 && n == 4) {
+        if (plain && !inl && type == RSX_VTX_TYPE_UNORM8 && n == 4) {
             if (!rsx_fetch_unorm8x4_sse(plan, attr, refs, count, out + slot * 16u,
                                         stride, base, first, span, fstride)) return 0;
             continue;

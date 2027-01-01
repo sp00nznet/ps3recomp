@@ -311,6 +311,52 @@ int main(void)
                    hs == rsx_fp_structural_hash(single, sizeof single, seed));
     }
 
+    /* Test 9b: a program patched where it lies. The analysis is kept per
+     * address, so each answer must be the one a fresh copy of the same bytes
+     * gives: after a new constant, a new instruction and an earlier END. */
+    {
+        u8 prog[64], copy[3][64];
+        rsx_fp_constant_block c;
+        const u64 seed = 1469598103934665603ull;
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL);                   /* MOV r0, const */
+        put_word(prog + 4, T_CONST | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        for (u32 i = 0; i < 4; i++) put_float(prog + 16 + 4 * i, 1.0f);
+        for (u32 at = 32; at < 64; at += 16) {
+            put_word(prog + at, OPC(0x01) | OUTMASK_ALL | INSRC(1) | (at == 48 ? END : 0));
+            put_word(prog + at + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+            put_word(prog + at + 8, 0);
+            put_word(prog + at + 12, 0);
+        }
+        const u64 h0 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_start", h0 && rsx_fp_program_size(prog, sizeof prog) == 64);
+
+        put_float(prog + 16, 2.5f);
+        check_true("patched_constant", rsx_fp_structural_hash(prog, sizeof prog, seed) == h0 &&
+                   rsx_fp_collect_constants(prog, sizeof prog, &c) == 1 &&
+                   c.values[0][0] == 0x40200000u && c.values[0][1] == 0x3F800000u);
+
+        put_word(prog + 48, OPC(0x01) | OUTMASK_ALL | INSRC(2) | END);
+        memcpy(copy[0], prog, sizeof prog);
+        const u64 h1 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_instruction", h1 != h0 && h1 == rsx_fp_structural_hash(copy[0], sizeof prog, seed));
+
+        put_word(prog + 32, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END);
+        memcpy(copy[1], prog, sizeof prog);
+        const u64 h2 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_end", rsx_fp_program_size(prog, sizeof prog) == 48 && h2 != h1 &&
+                   h2 == rsx_fp_structural_hash(copy[1], sizeof prog, seed));
+
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);         /* no constant any more */
+        put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END);
+        memcpy(copy[2], prog, sizeof prog);
+        check_true("patched_constant_away", rsx_fp_program_size(prog, sizeof prog) == 32 &&
+                   rsx_fp_collect_constants(prog, sizeof prog, &c) == 0 &&
+                   rsx_fp_structural_hash(prog, sizeof prog, seed) ==
+                       rsx_fp_structural_hash(copy[2], sizeof prog, seed));
+    }
+
     /* Test 10: IFE with an else branch. The IFE's SRC1/SRC2 hold the else and
      * end addresses in words; each side must land in its own HLSL block, not
      * run one after the other (Crazy Taxi's uber shader drew the city black
