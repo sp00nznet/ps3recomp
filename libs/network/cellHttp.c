@@ -465,6 +465,18 @@ s32 cellHttpDestroyTransaction(CellHttpTransId transId)
     return CELL_OK;
 }
 
+/* ASCII case-insensitive name compare (0 = equal), for request header names */
+static int http_name_eq(const char* a, const char* b)
+{
+    for (;; a++, b++) {
+        int ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 1;
+        if (!ca) return 0;
+    }
+}
+
 s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
                         u32* sent)
 {
@@ -549,12 +561,23 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
                             (unsigned long long)t->request_content_length);
     }
 
-    /* Append custom headers */
+    /* Append custom headers. The runtime writes Host and Content-Length itself, so a title's own copy of
+     * either (cellHttpRequestSetHeader) is not sent twice; a header that no longer fits is dropped, never written
+     * past the buffer (snprintf's return is the untruncated length). */
     for (u32 i = 0; i < t->custom_header_count; i++) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "%s: %s\r\n",
-                            t->custom_headers[i].name,
-                            t->custom_headers[i].value);
+        if (!http_name_eq(t->custom_headers[i].name, "Host") ||
+            !http_name_eq(t->custom_headers[i].name, "Content-Length"))
+            continue;
+        int w = snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
+                         "%s: %s\r\n",
+                         t->custom_headers[i].name,
+                         t->custom_headers[i].value);
+        if (w < 0 || (u32)w >= sizeof(req_buf) - (u32)req_len - 3u) {
+            req_buf[req_len] = '\0';
+            printf("[cellHttp]   request header %u dropped (no room)\n", i);
+            continue;
+        }
+        req_len += w;
     }
 
     /* End of headers */
@@ -981,8 +1004,90 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     h->value[sizeof(h->value) - 1] = '\0';
     t->custom_header_count++;
 
-    printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-           transId, name, value);
+    /* Log the name only: values may be cookies or keys. */
+    printf("[cellHttp] AddRequestHeader(trans=%u, '%s')\n", transId, h->name);
+    return CELL_OK;
+}
+
+/* cellHttpInitCookie(pool, size): accepted; no cookie jar is kept (cookies from responses are neither stored nor
+ * sent back). */
+s32 cellHttpInitCookie(void* pool, u32 poolSize)
+{
+    (void)pool;
+    printf("[cellHttp] InitCookie(size=%u): accepted, cookies not kept\n", poolSize);
+    return CELL_OK;
+}
+
+/* cellHttpRequestSetHeader(transId, const CellHttpHeader* header): header is a guest
+ * { u32 name; u32 value; } of two guest string pointers. Replaces a header of the same name (case-insensitive),
+ * else adds one. Names/values are cut to the slot sizes; the value is not logged (it may be a cookie or a key). */
+s32 cellHttpRequestSetHeader(CellHttpTransId transId, const void* header)
+{
+    if (!s_http_initialized)
+        return CELL_HTTP_ERROR_NOT_INITIALIZED;
+    if (transId >= CELL_HTTP_MAX_TRANSACTIONS || !s_transactions[transId].in_use)
+        return CELL_HTTP_ERROR_NOT_FOUND;
+    u32 hea = (u32)(uintptr_t)header;
+    if (!hea)
+        return CELL_HTTP_ERROR_INVALID_PARAMETER;
+    u32 nea = vm_read32(hea), vea = vm_read32(hea + 4u);
+    if (!nea || !vea)
+        return CELL_HTTP_ERROR_INVALID_PARAMETER;
+    HttpTransSlot* t = &s_transactions[transId];
+    char name[sizeof(t->custom_headers[0].name)];
+    strncpy(name, (const char*)vm_base + nea, sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    if (!name[0] || strpbrk(name, ":\r\n"))
+        return CELL_HTTP_ERROR_INVALID_PARAMETER;
+    u32 i = 0;
+    while (i < t->custom_header_count && http_name_eq(t->custom_headers[i].name, name)) i++;
+    if (i == t->custom_header_count) {
+        if (t->custom_header_count >= CELL_HTTP_MAX_CUSTOM_HEADERS)
+            return CELL_HTTP_ERROR_NO_BUFFER;
+        t->custom_header_count++;
+    }
+    HttpCustomHeader* h = &t->custom_headers[i];
+    memcpy(h->name, name, sizeof(h->name));
+    strncpy(h->value, (const char*)vm_base + vea, sizeof(h->value) - 1);
+    h->value[sizeof(h->value) - 1] = '\0';
+    for (char* c = h->value; *c; c++) if (*c == '\r' || *c == '\n') *c = ' ';   /* no header injection */
+    printf("[cellHttp] RequestSetHeader(trans=%u, '%s')\n", transId, h->name);
+    return CELL_OK;
+}
+
+/* cellHttpRequestGetAllHeaders(transId, CellHttpHeader** headers, size_t* items, void* pool, size_t poolSize,
+ * size_t* required) (a size query with no pool, then a pool of *required bytes): the request headers set
+ * so far (cellHttpRequestSetHeader / AddRequestHeader; ASSUMPTION: not Host, which the runtime adds when sending),
+ * laid out like cellHttpResponseGetAllHeaders: the {name, value} array, then the strings. */
+s32 cellHttpRequestGetAllHeaders(CellHttpTransId transId, void* headers, u32* items, void* pool, u32 poolSize,
+                                 u32* required)
+{
+    if (!s_http_initialized)
+        return CELL_HTTP_ERROR_NOT_INITIALIZED;
+    if (transId >= CELL_HTTP_MAX_TRANSACTIONS || !s_transactions[transId].in_use)
+        return CELL_HTTP_ERROR_NOT_FOUND;
+    HttpTransSlot* t = &s_transactions[transId];
+    u32 count = t->custom_header_count, need = count * 8u;
+    for (u32 i = 0; i < count; i++)
+        need += (u32)strlen(t->custom_headers[i].name) + 1u + (u32)strlen(t->custom_headers[i].value) + 1u;
+    u32 pool_ea = (u32)(uintptr_t)pool;
+    if (required) vm_write32((u32)(uintptr_t)required, need);
+    if (!pool_ea || poolSize < need) {
+        if (items) vm_write32((u32)(uintptr_t)items, 0);
+        return pool_ea ? CELL_HTTP_ERROR_NO_BUFFER : CELL_OK;
+    }
+    u32 at = pool_ea + count * 8u;
+    for (u32 i = 0; i < count; i++) {
+        u32 nl = (u32)strlen(t->custom_headers[i].name) + 1u, vl = (u32)strlen(t->custom_headers[i].value) + 1u;
+        memcpy(vm_base + at, t->custom_headers[i].name, nl);
+        vm_write32(pool_ea + i * 8u, at);
+        at += nl;
+        memcpy(vm_base + at, t->custom_headers[i].value, vl);
+        vm_write32(pool_ea + i * 8u + 4u, at);
+        at += vl;
+    }
+    if (headers) vm_write32((u32)(uintptr_t)headers, pool_ea);
+    if (items) vm_write32((u32)(uintptr_t)items, count);
     return CELL_OK;
 }
 
