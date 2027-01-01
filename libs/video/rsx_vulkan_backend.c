@@ -4462,11 +4462,18 @@ static int vk_eb_upload(VkImage img, VkBufferImageCopy* region, const void* src,
     return 0;
 }
 
+/* The converted-vertex cache (rsx_vertex_compact.h) asks when a block it gave a
+ * draw may be written again. Draws are counted by batch: the open one reads
+ * with s_vc.serial, and vk_eng_flush returns once the GPU has finished it. */
+#define VK_VC_MAX_CHUNKS 64u
+static struct { vk_buffer chunk[VK_VC_MAX_CHUNKS]; u64 serial, done; } s_vc = { .serial = 1 };
+
 static void vk_eng_flush(void)
 {
     if (!s_eb_pending) return;
     s_eb_pending = 0;               /* first: the submit below must not re-enter */
     vk_submit_and_wait();
+    s_vc.done = s_vc.serial++;
     s_eb.vb_head = s_eb.ib_head = s_eb.ub_head = s_eb.sb_head = 0;
     if (s_eb.sets) { pvkResetDescriptorPool(s_vk.device, s_eb.pool, 0); s_eb.sets = 0; }
     if ((++s_eb.flushes & 0x3FFFu) == 0)
@@ -4542,11 +4549,13 @@ static VkDescriptorSet vk_eng_write_descriptors_to(const vk_eng_pipe* P, VkDescr
     return set;
 }
 
-static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
-                        u32 stride, const u32* indices, u32 index_count)
+/* `cached`: the vertices and the indices are in this buffer already, at
+ * cached_vb and cached_ib, and `vertices` and `indices` are not read. */
+static void vk_eng_draw_from(rsx_topology topology, const void* vertices, u32 vertex_count,
+                             u32 stride, const u32* indices, u32 index_count,
+                             VkBuffer cached, VkDeviceSize cached_vb, VkDeviceSize cached_ib)
 {
-    (void)user;
-    if (!s_e2.pipeline || !vertices || !vertex_count || !stride) return;
+    if (!s_e2.pipeline || (!vertices && !cached) || !vertex_count || !stride) return;
     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) return;
     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
     if (!P->used || stride != P->stride) return;
@@ -4576,8 +4585,9 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     VkFramebuffer fb = vk_eng_framebuffer(rp, s_eng_bound.rt, n, dview, dkey, w, h);
     if (!pipe || !rp || !fb) return;
 
-    const VkDeviceSize vbytes = (VkDeviceSize)vertex_count * stride;
-    const VkDeviceSize ibytes = (indices && index_count) ? (VkDeviceSize)index_count * 4u : 0;
+    const int indexed = (cached || indices) && index_count;
+    const VkDeviceSize vbytes = cached ? 0 : (VkDeviceSize)vertex_count * stride;
+    const VkDeviceSize ibytes = !cached && indexed ? (VkDeviceSize)index_count * 4u : 0;
     VkBuffer vbuf = s_vk.vertices.buf, ibuf = s_e2.indices.buf;
     VkDeviceSize voff = 0, ioff = 0;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -4618,7 +4628,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (batched && !set) batched = 0;
     }
     if (batched) {
-        memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
+        if (vbytes) memcpy((u8*)s_eb.vb.ptr + voff, vertices, (size_t)vbytes);
         if (ibytes) memcpy((u8*)s_eb.ib.ptr + ioff, indices, (size_t)ibytes);
         vbuf = s_eb.vb.buf; ibuf = s_eb.ib.buf;
         if (!s_eb_pending && vk_begin()) return;
@@ -4627,8 +4637,10 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (s_eb_pass != fb) vk_cmd_after_everything(s_vk.cmd);
     } else {
         if (s_eb_pending) vk_eng_flush();
-        if (vk_ensure_vertex_buffer(vbytes)) return;
-        memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
+        if (vbytes) {
+            if (vk_ensure_vertex_buffer(vbytes)) return;
+            memcpy(s_vk.vertices.ptr, vertices, (size_t)vbytes);
+        }
         if (ibytes) {
             if (vk_eng_ensure_indices(ibytes)) return;
             memcpy(s_e2.indices.ptr, indices, (size_t)ibytes);
@@ -4641,6 +4653,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
         if (!set) return;
         if (vk_begin()) return;
     }
+    if (cached) { vbuf = ibuf = cached; voff = cached_vb; ioff = cached_ib; }
     if (!batched || s_eb_pass != fb) {
         /* Everything submitted before is complete (each submission is waited
          * on); this orders memory for the surfaces this draw touches. */
@@ -4677,7 +4690,7 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
                              P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
                              0, 1, &set, 0, NULL);
     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
-    if (ibytes) {
+    if (indexed) {
         pvkCmdBindIndexBuffer(s_vk.cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
         pvkCmdDrawIndexed(s_vk.cmd, index_count, 1, 0, 0, 0);
     } else {
@@ -4686,6 +4699,57 @@ static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices,
     if (!batched) { vk_submit_and_wait(); return; }
     s_eb.draws++;
     if (++s_eb_pending >= s_eb.max_draws) vk_eng_flush();
+}
+
+static void vk_eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                        u32 stride, const u32* indices, u32 index_count)
+{
+    (void)user;
+    vk_eng_draw_from(topology, vertices, vertex_count, stride, indices, index_count,
+                     VK_NULL_HANDLE, 0, 0);
+}
+
+/* ---- converted-vertex cache: see rsx_draw_backend in rsx_draw_engine.h ---- */
+static u32 vk_eng_vcache_chunk_create(void* user, u32 bytes, u8** cpu)
+{
+    (void)user;
+    for (u32 i = 0; i < VK_VC_MAX_CHUNKS; i++) {
+        vk_buffer* b = &s_vc.chunk[i];
+        if (b->buf) continue;
+        /* The engine writes a block and never flushes it: coherent memory only. */
+        if (vk_create_host_buffer(b, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT) || !b->coherent) {
+            vk_destroy_buffer(b);
+            return 0;
+        }
+        *cpu = (u8*)b->ptr;
+        return i + 1u;
+    }
+    return 0;
+}
+
+static void vk_eng_vcache_chunk_release(void* user, u32 chunk)
+{
+    (void)user;
+    if (!chunk || chunk > VK_VC_MAX_CHUNKS) return;
+    if (s_eb_pending) vk_eng_flush();
+    vk_destroy_buffer(&s_vc.chunk[chunk - 1u]);
+}
+
+static void vk_eng_draw_cached(void* user, rsx_topology topology, u32 chunk, u32 vb_off,
+                               u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
+{
+    (void)user;
+    if (!chunk || chunk > VK_VC_MAX_CHUNKS || !s_vc.chunk[chunk - 1u].buf) return;
+    vk_eng_draw_from(topology, NULL, vertex_count, stride, NULL, index_count,
+                     s_vc.chunk[chunk - 1u].buf, vb_off, ib_off);
+}
+
+static u64 vk_eng_commit_serial(void* user, u64* completed)
+{
+    (void)user;
+    if (completed) *completed = s_vc.done;
+    return s_vc.serial;
 }
 
 static const rsx_draw_backend s_vk_engine_backend = {
@@ -4718,6 +4782,10 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .set_depth_slope      = vk_eng_set_depth_slope,
     .set_blend_color      = vk_eng_set_blend_color,
     .draw                 = vk_eng_draw,
+    .vcache_chunk_create  = vk_eng_vcache_chunk_create,
+    .vcache_chunk_release = vk_eng_vcache_chunk_release,
+    .draw_cached          = vk_eng_draw_cached,
+    .commit_serial        = vk_eng_commit_serial,
     .clear_color          = vk_eng_clear_color,
     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
     .present              = vk_eng_present,
