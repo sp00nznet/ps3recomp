@@ -131,6 +131,9 @@ def main():
                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks from one "
                          "call target to the next becomes one C function, so branches "
                          "inside it are gotos instead of trampoline round trips")
+    ap.add_argument("--local-regs", action="store_true",
+                    help="Pass --local-regs to spu_lifter.py: loops without calls and channel "
+                         "operations keep their registers in C locals")
     ap.add_argument("--return-entries", action="append", default=[], metavar="IMAGE",
                     help="Pass --return-entries --merge-chunks to spu_lifter.py for IMAGE "
                          "(its name, discovered or under --images, or 'ALL') -- needed for "
@@ -187,6 +190,8 @@ def main():
                 cmd += ["--return-entries", "--merge-chunks"]
             elif args.merge_chunks:
                 cmd += ["--merge-chunks"]
+            if args.local_regs:
+                cmd += ["--local-regs"]
             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
             if subprocess.run(cmd).returncode != 0:
                 sys.exit(f"[build_spu_workloads] lift FAILED for {img}")
