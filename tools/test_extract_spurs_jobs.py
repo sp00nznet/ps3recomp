@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory() as d:
     fps = [fnv1a64(bytes(exe[o:o + n])) for o, n in want]
     assert sorted(os.listdir(f"{d}/spu"))[1:] == sorted(f"spujob_{fp:016X}.elf" for fp in fps)
 
+    run("build_spu_workloads.py", "--images", f"{d}/spu", "--lifted", f"{d}/merged", "--out", f"{d}/m.c", "--merge-chunks")
     run("build_spu_workloads.py", "--images", f"{d}/spu", "--lifted", f"{d}/gen", "--out", f"{d}/reg.c")
     reg = open(f"{d}/reg.c").read()
     for fp in fps:
