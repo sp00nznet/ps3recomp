@@ -121,6 +121,7 @@ typedef struct {
     u32 aa_grid;            /* samples per pixel, aa_sx | aa_sy << 8          */
     rsx_be_format fmt;
     u32 handle;
+    int depth_only;        /* its pitch cannot hold a row: no real colour target (eng_depth_only_target) */
     u32 feedback;          /* last immutable own-target copy, engine-owned */
     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
@@ -890,15 +891,31 @@ static void eng_churn_note(u32 kind, u32 location, u32 offset, u32 ofmt, u32 ow,
  * sample resolution, so the same memory declared without antialiasing is a
  * different layout, and drawing it into the larger target would squeeze the
  * frame into its left part. */
+/* A depth-only pass can leave a colour target bound whose pitch is too small
+ * for its width (64 bytes for 1280 pixels), at an address that belongs to
+ * something else. It gets an image of its own: not filled from guest memory,
+ * and never taken for the real surface at that address by a texture, a
+ * transfer or the display. PS3RECOMP_ENG_DEPTH_ONLY=0: a surface like any other. */
+static int eng_depth_only_target(u32 pitch, u32 w, rsx_be_format fmt)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_DEPTH_ONLY"); on = !e || strcmp(e, "0"); }
+    const u32 bpp = fmt == RSX_BE_FMT_R16G16B16A16F ? 8u : fmt == RSX_BE_FMT_R32G32B32A32F ? 16u
+                  : fmt == RSX_BE_FMT_R8 ? 1u : fmt == RSX_BE_FMT_R8G8 ? 2u : 4u;
+    return on && pitch && (u64)pitch < (u64)w * bpp;
+}
+
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
 {
     if (!want_w) want_w = g.width;
     if (!want_h) want_h = g.height;
+    const int depth_only = eng_depth_only_target(pitch, want_w, want_fmt);
 
     u32 slot = ENG_MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
+        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
+            g.surfaces[i].depth_only == depth_only) {
             const eng_surface* s = &g.surfaces[i];
             if (s->fmt == want_fmt &&
                 ((s->w == want_w && s->h == want_h) ||
@@ -934,8 +951,8 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
 
     u32 seed_row = 0;
-    const void* seed = eng_surface_seed(location, offset, want_w, want_h,
-                                        want_fmt, &seed_row);
+    const void* seed = depth_only ? NULL : eng_surface_seed(location, offset, want_w, want_h,
+                                                            want_fmt, &seed_row);
     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
                                                  want_w, want_h, seed, seed_row);
     if (!handle)
@@ -952,7 +969,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
     s->feedback_pass = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
-    s->location = location; s->offset = offset;
+    s->location = location; s->offset = offset; s->depth_only = depth_only;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
@@ -1106,7 +1123,7 @@ static void eng_run_to_rows(u32 location, u32 offset, u32* pitch, u32* w, u32* h
     const eng_surface* best = NULL;
     for (u32 i = 0; i < g.n_surfaces; i++) {
         const eng_surface* s = &g.surfaces[i];
-        if (s->handle && s->pitch && s->location == location && offset >= s->offset &&
+        if (s->handle && !s->depth_only && s->pitch && s->location == location && offset >= s->offset &&
             offset - s->offset < s->pitch * s->h && (!best || s->offset > best->offset)) best = s;
     }
     if (!best) return;
@@ -3303,7 +3320,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                base_fmt == RSX_TEX_FMT_DXT23 ||
                                base_fmt == RSX_TEX_FMT_DXT45;
         for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+            if (!g.surfaces[i].handle || g.surfaces[i].depth_only || g.surfaces[i].location != t.location ||
                 g.surfaces[i].offset != t.offset)
                 continue;
             surface_at = (int)i;
@@ -3765,7 +3782,7 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
         char src[48] = "G";
         size_t sl = 0;
         for (u32 i = 0; i < g.n_surfaces; i++)
-            if (g.surfaces[i].handle && g.surfaces[i].location == t.location &&
+            if (g.surfaces[i].handle && !g.surfaces[i].depth_only && g.surfaces[i].location == t.location &&
                 g.surfaces[i].offset == t.offset) {
                 sl = (size_t)snprintf(src, sizeof src, "S%u@%llu", i,
                                       (unsigned long long)g.surfaces[i].color_serial);
@@ -4537,7 +4554,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 static u32 eng_surface_based_at(u32 location, u32 offset)
 {
     for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].handle && g.surfaces[i].location == location &&
+        if (g.surfaces[i].handle && !g.surfaces[i].depth_only && g.surfaces[i].location == location &&
             g.surfaces[i].offset == offset)
             return i;
     return ENG_INVALID;
