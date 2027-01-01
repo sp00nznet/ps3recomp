@@ -55,7 +55,12 @@ typedef enum {
     RSX_BE_FMT_R16G16F,
     RSX_BE_FMT_R16G16B16A16F, /* SET_SURFACE_FORMAT 0xB, the HDR target    */
     RSX_BE_FMT_R32F,
-    RSX_BE_FMT_R32G32B32A32F
+    RSX_BE_FMT_R32G32B32A32F,
+    /* Signed 8-bit textures: FILTER[31:28] all set on an uncompressed
+     * B8/G8B8/A8R8G8B8 format reads the guest bytes as two's complement. */
+    RSX_BE_FMT_R8_SNORM,
+    RSX_BE_FMT_R8G8_SNORM,
+    RSX_BE_FMT_R8G8B8A8_SNORM
 } rsx_be_format;
 
 /* One texture unit's sampler, decoded out of SET_TEXTURE_FILTER,
