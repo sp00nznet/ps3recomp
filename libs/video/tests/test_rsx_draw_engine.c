@@ -103,6 +103,7 @@ typedef struct {
     int n_depth_readback;
     u32 color_w, color_h;         /* size of the last colour surface created */
     float vp_xf[8];               /* viewport epilogue after the VS constants */
+    rsx_be_sampler_desc last_samplers[RSX_BE_MAX_TEXTURES];
 } StubState;
 
 static StubState stub;
@@ -220,8 +221,9 @@ static void stub_bind_ps(void* u, const void* d, u32 n) { (void)u; (void)d; (voi
 static void stub_bind_textures(void* u, const u32* tex,
                                const rsx_be_sampler_desc* smp, u32 mask)
 {
-    (void)u; (void)smp;
+    (void)u;
     memcpy(stub.bound_tex, tex, sizeof stub.bound_tex);
+    if (smp) memcpy(stub.last_samplers, smp, sizeof stub.last_samplers);
     stub.bound_mask = mask;
 }
 
@@ -3034,6 +3036,32 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* SET_TEXTURE_FILTER min 7 / mag 4 are the convolution kernels. Treating
+ * them as nearest turns a small magnified texture into blocks; the host
+ * sampler maps them to linear like the other smoothing filters. */
+static void test_convolution_sampler_filters(void)
+{
+    printf("-- convolution sampler filters\n");
+    engine_up();
+    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
+    m(M_TEX_UNIT + 0x14, (4u << 24) | (7u << 16));
+    draw_triangle();
+    CHECK(stub.bound_mask == 1u &&
+          stub.last_samplers[0].min_linear && stub.last_samplers[0].mag_linear &&
+          stub.last_samplers[0].mip_linear,
+          "convolution min/mag filters select linear sampling");
+    m(M_TEX_UNIT + 0x14, (2u << 24) | (2u << 16));
+    draw_triangle();
+    CHECK(stub.last_samplers[0].min_linear && stub.last_samplers[0].mag_linear &&
+          !stub.last_samplers[0].mip_linear,
+          "linear filters keep linear sampling without mip linearity");
+    m(M_TEX_UNIT + 0x14, 0u);
+    draw_triangle();
+    CHECK(!stub.last_samplers[0].min_linear && !stub.last_samplers[0].mag_linear,
+          "nearest filters stay point sampled");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3091,6 +3119,7 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_convolution_sampler_filters();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",
