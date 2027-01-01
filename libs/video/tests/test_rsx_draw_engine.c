@@ -1480,6 +1480,7 @@ static void test_readback(void)
 static void test_queued_flip_buffer(void)
 {
     engine_up();
+    m(M_COLOR_A_PITCH, 1024u);
     draw_triangle();
     u32 first = stub.bound_rt[0];
     rsx_draw_engine_set_display_buffer(0, RSX_LOCATION_LOCAL, 0x40000, 1024, 256, 256);
@@ -1498,6 +1499,23 @@ static void test_queued_flip_buffer(void)
     CHECK(stub.n_present == presents, "noting a flip does not present");
     rsx_draw_engine_present();
     CHECK(presented_surface == first, "host present follows the noted flip");
+
+    /* A display buffer no draw targets, filled by shrinking a surface 2:1 from
+     * texel (1, 1): the flip shows that surface, not the one bound by then. */
+    rsx_draw_engine_set_display_buffer(2, RSX_LOCATION_LOCAL, 0x90000, 512, 128, 128);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == second, "with no copy seen, the bound surface is all there is");
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x40000 + 1024 + 4, 1024, 255, 255);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 128, 128);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == first, "a shrunken copy presents the surface it was made from");
+    /* A transfer that reads no surface, or only its middle, changes nothing. */
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x60000 + 64 * 1024, 1024, 16, 16);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 16, 16);
+    rsx_draw_engine_guest_read(RSX_LOCATION_MAIN, 0x60000, 1024, 16, 16);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 16, 16);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == first, "other transfers into the buffer leave that as it is");
     engine_down();
 }
 

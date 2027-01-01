@@ -22,6 +22,7 @@
 #include "rsx_vp_decompiler.h"
 
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -191,6 +192,8 @@ typedef struct {
 typedef struct {
     u32 location, offset, pitch, width, height;
     int valid;
+    int copied;                     /* last written by a copy of the surface at: */
+    u32 src_location, src_offset;
 } eng_display_buffer;
 
 static struct {
@@ -215,6 +218,7 @@ static struct {
     eng_vp_memo vp_memo[ENG_VP_MEMO];
     u32 vp_memo_next;
     eng_display_buffer display_buffers[8];
+    u32 copy_src;               /* surfaces[] slot + 1 the transfer under way reads from the top left, or 0 */
 
     u32 frames;
     u64 texture_use_serial;
@@ -1171,6 +1175,7 @@ static void eng_surface_store(u32 slot, u32 xb, u32 y, u32 bytes, u32 h)
 
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
+    g.copy_src = 0;
     if (!g.ready || !g.be->readback) return;
     if (!pitch) eng_run_to_rows(location, offset, &pitch, &w, &h);
     if (!pitch || !w || !h) return;
@@ -1184,6 +1189,8 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
     }
     const eng_surface* s = &g.surfaces[slot];
     const u32 bpp = eng_transfer_bpp(s->fmt);
+    /* A 2x2 average starts at texel (1, 1), the middle of the first block. */
+    if (xb < 4u * bpp && y < 4u) g.copy_src = slot + 1u;
     /* The transfer counts 32-bit pixels, so w * 4 bytes per row; an FP16
      * surface pixel is two of them. Read back every surface pixel those bytes
      * touch, then store exactly the bytes. */
@@ -1193,9 +1200,29 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
     eng_surface_store(slot, xb, y, bytes, h);
 }
 
+/* A title that renders larger than it scans out (2x2 supersampling) shrinks
+ * the finished surface into its display buffer with a transfer. No draw ever
+ * targets that buffer, so a flip to it finds no surface there and used to
+ * present whatever was bound: the next frame, half drawn, when the flip comes
+ * from the PPU and not from the FIFO. Remember which surface it is a copy of.
+ * ponytail: the surface itself is shown, not a copy; a title with one scene
+ * surface for all its buffers would need a copy per flip. */
+static void eng_note_display_copy(u32 src, u32 location, u32 offset)
+{
+    for (u32 b = 0; src && b < 8; b++) {
+        eng_display_buffer* d = &g.display_buffers[b];
+        if (!d->valid || d->location != location || d->offset != offset) continue;
+        d->copied = 1;
+        d->src_location = g.surfaces[src - 1u].location;
+        d->src_offset = g.surfaces[src - 1u].offset;
+    }
+}
+
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
     if (!g.ready || !w || !h) return;
+    eng_note_display_copy(g.copy_src, location, offset);
+    g.copy_src = 0;
     eng_textures_touch(location, offset, pitch * (h - 1u) + w * 4u);
     if (!pitch) eng_run_to_rows(location, offset, &pitch, &w, &h);
     if (!g.be->color_target_write || !pitch || !h) return;
@@ -3449,9 +3476,11 @@ static u8 pd_unit(float v)
     return (u8)(v * 255.0f + 0.5f);
 }
 
-/* One colour surface to a binary PPM, alpha dropped, floats clamped to [0,1]. */
-static void pd_write_surface(u32 slot, const char* path)
+/* One colour surface to a binary PPM, alpha dropped, floats clamped to [0,1].
+ * Returns how many pixels of a float surface hold a NaN or an infinity. */
+static u32 pd_write_surface(u32 slot, const char* path)
 {
+    u32 bad = 0;
     const eng_surface* s = &g.surfaces[slot];
     u32 bpp;
     switch (s->fmt) {
@@ -3459,9 +3488,9 @@ static void pd_write_surface(u32 slot, const char* path)
     case RSX_BE_FMT_R16G16B16A16F: bpp = 8;  break;
     case RSX_BE_FMT_R32G32B32A32F: bpp = 16; break;
     case RSX_BE_FMT_R32F:          bpp = 4;  break;
-    default: return;
+    default: return 0;
     }
-    if (!s->handle || !s->w || !s->h || !g.be->readback) return;
+    if (!s->handle || !s->w || !s->h || !g.be->readback) return 0;
     u8* raw = (u8*)malloc((size_t)s->w * s->h * bpp);
     u8* rgb = (u8*)malloc((size_t)s->w * s->h * 3u);
     FILE* f = (raw && rgb) ? fopen(path, "wb") : NULL;
@@ -3475,17 +3504,24 @@ static void pd_write_surface(u32 slot, const char* path)
             if (s->fmt == RSX_BE_FMT_R8G8B8A8) {
                 o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
             } else if (s->fmt == RSX_BE_FMT_R16G16B16A16F) {
-                for (u32 c = 0; c < 3; c++) {
+                int nan = 0;
+                for (u32 c = 0; c < 4; c++) {
                     u16 h; memcpy(&h, p + c * 2u, 2);
-                    o[c] = pd_unit(pd_half(h));
+                    nan |= (h & 0x7C00u) == 0x7C00u;
+                    if (c < 3) o[c] = pd_unit(pd_half(h));
                 }
+                bad += (u32)nan;
             } else if (s->fmt == RSX_BE_FMT_R32G32B32A32F) {
-                for (u32 c = 0; c < 3; c++) {
+                int nan = 0;
+                for (u32 c = 0; c < 4; c++) {
                     float v; memcpy(&v, p + c * 4u, 4);
-                    o[c] = pd_unit(v);
+                    nan |= !isfinite(v);
+                    if (c < 3) o[c] = pd_unit(v);
                 }
+                bad += (u32)nan;
             } else {
                 float v; memcpy(&v, p, 4);
+                bad += !isfinite(v);
                 o[0] = o[1] = o[2] = pd_unit(v);
             }
         }
@@ -3495,6 +3531,7 @@ static void pd_write_surface(u32 slot, const char* path)
     }
     free(raw);
     free(rgb);
+    return bad;
 }
 
 /* A depth target to a greyscale PPM, stretched from its smallest to its
@@ -3541,7 +3578,8 @@ static void pd_close_pass(void)
         fprintf(s_pd.index, " %c 0x%08X fmt %d %ux%u p%u", 'A' + (int)k, s->offset,
                 (int)s->fmt, s->w, s->h, s->pitch);
         snprintf(path, sizeof path, "%s/pass%03u_t%u.ppm", s_pd.dir, s_pd.pass, k);
-        pd_write_surface(s_pd.targets[k], path);
+        const u32 bad = pd_write_surface(s_pd.targets[k], path);
+        if (bad) fprintf(s_pd.index, " NaN/Inf in %u pixels", bad);
     }
     if (s_pd.zslot != ENG_INVALID) {
         float lo, hi;
@@ -4436,6 +4474,15 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
     }
 }
 
+static u32 eng_surface_based_at(u32 location, u32 offset)
+{
+    for (u32 i = 0; i < g.n_surfaces; i++)
+        if (g.surfaces[i].handle && g.surfaces[i].location == location &&
+            g.surfaces[i].offset == offset)
+            return i;
+    return ENG_INVALID;
+}
+
 /* Resolve a flip's buffer id to a REGISTERED surface rather than whatever is
  * currently bound: the live target at that instant is often an offscreen
  * shadow or post-process surface, and copying it presents black despite the
@@ -4444,10 +4491,10 @@ static u32 eng_present_surface(u32 buffer_id)
 {
     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
         const eng_display_buffer* d = &g.display_buffers[buffer_id];
-        for (u32 i = 0; i < g.n_surfaces; i++)
-            if (g.surfaces[i].handle && g.surfaces[i].location == d->location &&
-                g.surfaces[i].offset == d->offset)
-                return i;
+        u32 i = eng_surface_based_at(d->location, d->offset);
+        if (i == ENG_INVALID && d->copied)          /* eng_note_display_copy */
+            i = eng_surface_based_at(d->src_location, d->src_offset);
+        if (i != ENG_INVALID) return i;
     }
     return eng_current_surface();
 }
@@ -4666,6 +4713,7 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
 {
     if (buffer_id >= 8) return;
     eng_display_buffer* d = &g.display_buffers[buffer_id];
+    if (d->location != location || d->offset != offset) d->copied = 0;
     d->location = location;
     d->offset = offset;
     d->pitch = pitch;
