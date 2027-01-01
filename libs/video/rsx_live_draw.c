@@ -86,6 +86,7 @@ static unsigned long long g_ld_bind_white = 0, g_ld_bind_real = 0, g_ld_bind_sur
  * pipeline when it was the correct reading of an empty source. */
 static volatile long g_ld_ps1_vram_ready = 0;
 #include "rsx_restart_cuts.h"
+#include "rsx_texture_layout.h"
 #include "rsx_vertex_compact.h"
 #include "rsx_vp_decompiler.h"
 
@@ -2135,61 +2136,6 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
         s[1] = s[2] = p[0];
         s[3] = p[1];
         break;
-    case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: {
-        /* Four big-endian halves, X Y Z W -> R G B A. Values are linear and
-         * may exceed 1.0 (these are render targets), so clamp rather than
-         * wrap. Decoded to 8-bit because the cache is RGBA8 throughout. */
-        for (int c = 0; c < 4; c++) {
-            const u16 hbits = (u16)((p[c * 2] << 8) | p[c * 2 + 1]);
-            const int  exp  = (hbits >> 10) & 0x1F;
-            const int  man  = hbits & 0x3FF;
-            float f;
-            if (exp == 0)        f = (float)man * (1.0f / 16384.0f) * (1.0f / 64.0f);
-            else if (exp == 31)  f = 1.0f;
-            else {
-                float m = 1.0f + (float)man / 1024.0f;
-                int   e = exp - 15;
-                while (e > 0) { m *= 2.0f; e--; }
-                while (e < 0) { m *= 0.5f; e++; }
-                f = m;
-            }
-            if (hbits & 0x8000) f = 0.0f;   /* negative -> clamp to zero */
-            if (f > 1.0f) f = 1.0f;
-            /* s[] is A,R,G,B; the halves arrive X,Y,Z,W = R,G,B,A. */
-            const u8 v = (u8)(f * 255.0f + 0.5f);
-            if (c == 3) s[0] = v; else s[c + 1] = v;
-        }
-        break;
-    }
-    case RSX_TEX_FMT_Y16X16_FLOAT: {
-        /* Two big-endian halves. Twisted Metal's sky tint is a 1024x1 LUT in
-         * this format; undecoded it was bound as white. The halves are read
-         * in the order lanes_y16x16f gives in rsx_texture_layout.c (first ->
-         * A and G, second -> R and B); the texture's own remap then picks
-         * from those. Clamped to 8 bits like the four-half format above: the
-         * cache is RGBA8 throughout. */
-        u8 v[2];
-        for (int c = 0; c < 2; c++) {
-            const u16 hbits = (u16)((p[c * 2] << 8) | p[c * 2 + 1]);
-            const int  exp  = (hbits >> 10) & 0x1F;
-            const int  man  = hbits & 0x3FF;
-            float f;
-            if (exp == 0)        f = (float)man * (1.0f / 16384.0f) * (1.0f / 64.0f);
-            else if (exp == 31)  f = 1.0f;
-            else {
-                float m = 1.0f + (float)man / 1024.0f;
-                int   e = exp - 15;
-                while (e > 0) { m *= 2.0f; e--; }
-                while (e < 0) { m *= 0.5f; e++; }
-                f = m;
-            }
-            if (hbits & 0x8000) f = 0.0f;
-            if (f > 1.0f) f = 1.0f;
-            v[c] = (u8)(f * 255.0f + 0.5f);
-        }
-        s[0] = v[0]; s[1] = v[1]; s[2] = v[0]; s[3] = v[1];
-        break;
-    }
     case TEX_FMT_DEPTH24_D8: s[0] = 255; s[1] = s[2] = s[3] = p[0]; break;
     default: s[0] = p[0]; s[1] = p[1]; s[2] = p[2]; s[3] = p[3]; break;
     }
@@ -2197,6 +2143,29 @@ static void decode_texel(u32 base_fmt, const u8* p, u32 remap, u8 d[4])
     d[1] = remap_comp(s, remap, 2);
     d[2] = remap_comp(s, remap, 3);
     d[3] = remap_comp(s, remap, 0);
+}
+
+static int tex_is_half(u32 base_fmt)
+{
+    return base_fmt == RSX_TEX_FMT_W16Z16Y16X16_FLOAT || base_fmt == RSX_TEX_FMT_Y16X16_FLOAT;
+}
+
+/* A texel of the half-float formats as four halves, R G B A, remap applied.
+ * They stay floats: Twisted Metal's sky tint, a 1024x1 table, holds values past
+ * 1.0, and as 8-bit texels the sky came out teal. Two halves read in the order
+ * lanes_y16x16f gives in rsx_texture_layout.c (first -> A and G, second -> R and
+ * B), four as X Y Z W -> R G B A. */
+static void decode_texel_half(u32 base_fmt, const u8* p, u32 remap, u8 d[8])
+{
+    static const u8 two[4] = {0, 1, 0, 1}, four[4] = {3, 0, 1, 2};   /* of A R G B */
+    static const u8 comp[4] = {1, 2, 3, 0};                          /* R G B A in the remap */
+    const u8* lane = base_fmt == RSX_TEX_FMT_Y16X16_FLOAT ? two : four;
+    for (u32 c = 0; c < 4; c++) {
+        const u32 op  = (remap >> (8 + comp[c] * 2)) & 3;
+        const u8* h   = p + lane[(remap >> (comp[c] * 2)) & 3] * 2;
+        const u16 v   = op == 0 ? 0 : op == 1 ? 0x3C00u : (u16)((h[0] << 8) | h[1]);
+        memcpy(d + c * 2, &v, 2);
+    }
 }
 
 typedef struct { u32 w, h; const u8* data; u32 row_bytes, rows; } tex_level_t;
@@ -2316,6 +2285,13 @@ static ID3D12Resource* create_texture_rgba(const u8* rgba, u32 w, u32 h)
     return create_texture_mipped(DXGI_FORMAT_R8G8B8A8_UNORM, &lv, 1);
 }
 
+/* A 1-D texture is a 2-D one of height 1. Refused, it was bound as white:
+ * Twisted Metal's sky density and flame colours are 1-D tables. */
+static int tex_is_flat(const rsx_dsp_texture* t)
+{
+    return t->dimension == 1u || t->dimension == 2u;
+}
+
 static u32 texture_source_span(const rsx_dsp_texture* t)
 {
     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
@@ -2337,7 +2313,7 @@ static u32 texture_source_span(const rsx_dsp_texture* t)
     default: return 0;
     }
     if (!t->width || !t->height || t->width > 4096 || t->height > 4096 ||
-        t->dimension != 2)
+        !tex_is_flat(t))
         return 0;
     u32 n_mips = t->mipmaps ? t->mipmaps : 1;
     if (n_mips > 14) n_mips = 14;
@@ -2449,7 +2425,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
     const int linear = (t->format & TEX_FMT_LINEAR) != 0;
     const u32 w = t->width, h = t->height;
-    if (!w || !h || w > 4096 || h > 4096 || t->dimension != 2)
+    if (!w || !h || w > 4096 || h > 4096 || !tex_is_flat(t))
         return NULL;
     u32 n_mips = t->mipmaps ? t->mipmaps : 1;
     if (n_mips > 14) n_mips = 14;
@@ -2524,6 +2500,9 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     case RSX_TEX_FMT_W16Z16Y16X16_FLOAT: texel_size = 8; break;
     default: return NULL;
     }
+    const int half = tex_is_half(base_fmt);
+    const u32 out_size = half ? 8 : 4;
+    const DXGI_FORMAT out_fmt = half ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     if (!linear && ((w & (w - 1)) || (h & (h - 1)))) return NULL;
     const u32 span = texture_source_span(t);
     const u8* src = guest_ptr(t->location, t->offset, span);
@@ -2546,7 +2525,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
             for (u32 mip = 0; mip < n_mips; mip++) {
                 const u32 pitch = (mip == 0 && linear && t->pitch)
                     ? t->pitch : mw * texel_size;
-                rgba[level] = (u8*)malloc((size_t)mw * mh * 4);
+                rgba[level] = (u8*)malloc((size_t)mw * mh * out_size);
                 if (!rgba[level]) {
                     oom = 1;
                     break;
@@ -2562,14 +2541,14 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
                             : level_src +
                                 (size_t)morton_index(x, y, lw, lh) *
                                     texel_size;
-                        decode_texel(
+                        (half ? decode_texel_half : decode_texel)(
                             base_fmt, pixel, remap,
-                            rgba[level] + ((size_t)y * mw + x) * 4);
+                            rgba[level] + ((size_t)y * mw + x) * out_size);
                     }
                 cube_levels[level].w = mw;
                 cube_levels[level].h = mh;
                 cube_levels[level].data = rgba[level];
-                cube_levels[level].row_bytes = mw * 4;
+                cube_levels[level].row_bytes = mw * out_size;
                 cube_levels[level].rows = mh;
                 level++;
                 off += pitch * mh;
@@ -2580,7 +2559,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         }
         ID3D12Resource* resource = (!oom && level == 6 * n_mips)
             ? create_texture_cube(
-                DXGI_FORMAT_R8G8B8A8_UNORM, cube_levels, n_mips)
+                out_fmt, cube_levels, n_mips)
             : NULL;
         for (u32 i = 0; i < level; i++) free(rgba[i]);
         return resource;
@@ -2593,7 +2572,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
     for (u32 m = 0; m < n_mips; m++) {
         const u32 pitch = (m == 0 && linear && t->pitch)
             ? t->pitch : mw * texel_size;
-        rgba[n] = (u8*)malloc((size_t)mw * mh * 4);
+        rgba[n] = (u8*)malloc((size_t)mw * mh * out_size);
         if (!rgba[n]) { oom = 1; break; }
         const u32 lw = log2_u32(mw), lh = log2_u32(mh);
         const u8* level_src = src + off;
@@ -2621,8 +2600,8 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
                 const u8* pixel = linear
                     ? level_src + (size_t)y * pitch + (size_t)x * texel_size
                     : level_src + (size_t)morton_index(x, y, lw, lh) * texel_size;
-                decode_texel(base_fmt, pixel, remap,
-                             rgba[n] + ((size_t)y * mw + x) * 4);
+                (half ? decode_texel_half : decode_texel)(base_fmt, pixel, remap,
+                             rgba[n] + ((size_t)y * mw + x) * out_size);
             }
         /* LD_TEXRGBA_DUMP=1: the DECODED level-0 RGBA, with a non-black count
          * and the remap that produced it.
@@ -2639,7 +2618,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
            * cap otherwise fills with whatever decodes first. */
           if (td < 0) { const char* e = getenv("LD_TEXRGBA_DUMP");
                         td = e ? 1 : 0; tdf = e ? (u32)strtoul(e, 0, 16) : 0; }
-          const int td_this = td && !(tdf > 1 && base_fmt != tdf);
+          const int td_this = td && !half && !(tdf > 1 && base_fmt != tdf);
           /* No size floor: the floor was picked for one title's full-screen
            * textures and silently skipped every UI atlas, which is the size
            * a 2D layer is made of. The dump is opt-in; dump what was asked. */
@@ -2669,7 +2648,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         levels[n].w = mw;
         levels[n].h = mh;
         levels[n].data = rgba[n];
-        levels[n].row_bytes = mw * 4;
+        levels[n].row_bytes = mw * out_size;
         levels[n].rows = mh;
         n++;
         off += pitch * mh;
@@ -2678,7 +2657,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         mh = mh > 1 ? mh >> 1 : 1;
     }
     ID3D12Resource* resource = (!oom && n)
-        ? create_texture_mipped(DXGI_FORMAT_R8G8B8A8_UNORM, levels, n) : NULL;
+        ? create_texture_mipped(out_fmt, levels, n) : NULL;
     for (u32 m = 0; m < n; m++) free(rgba[m]);
     return resource;
 }
@@ -2715,7 +2694,8 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
             mapping[out] = op == 0 ? 4 : op == 1 ? 5 : sel2d3d[sel];
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
-        desc.Format = !compressed ? DXGI_FORMAT_R8G8B8A8_UNORM
+        desc.Format = tex_is_half(base_fmt) ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                    : !compressed ? DXGI_FORMAT_R8G8B8A8_UNORM
                     : base_fmt == TEX_FMT_DXT1 ? DXGI_FORMAT_BC1_UNORM
                     : base_fmt == TEX_FMT_DXT23 ? DXGI_FORMAT_BC2_UNORM
                                                 : DXGI_FORMAT_BC3_UNORM;
