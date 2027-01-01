@@ -519,8 +519,21 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
     opcodes encode high bits far above code_end, and float/vector constants
     almost never form a 3+ aligned-in-range sequence. A distinct-value guard
     stops a filled/repeated constant region from seeding.
+
+    A shorter run counts too where the code says so: a C++ vtable often has one
+    or two entries, and the instruction before a function (alignment padding
+    aside) returns or branches away.  Twisted Metal's audio mixer calls 27
+    functions only through such tables, and ran all of them interpreted.
     """
     targets = set()
+
+    def starts_a_function(w):
+        w -= 4
+        while w in insns_by_addr and insns_by_addr[w].mnemonic in ("nop", "lnop"):
+            w -= 4
+        before = insns_by_addr.get(w)
+        return before is not None and (is_return(before) or before.mnemonic in ("br", "bra", "iret"))
+
     for ph in phs:
         if ph.get("type") != 1:            # PT_LOAD only
             continue
@@ -531,6 +544,8 @@ def collect_function_pointer_tables(buf, phs, code_start, code_end,
         def _flush(r):
             if len(r) >= min_run and len(set(r)) >= 2:
                 targets.update(r)
+            else:
+                targets.update(filter(starts_a_function, r))
         i = skew
         while i + 4 <= len(seg):
             w = int.from_bytes(seg[i:i + 4], "big")
