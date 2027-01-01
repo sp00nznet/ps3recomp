@@ -1460,6 +1460,7 @@ static int guest_programs_for(const rsx_state* st, MtlDraw* d)
         psz[2] = RSX_VP_POINT_SIZE_MAX;
         psz[3] = 0.0f;
     }
+    rsx_vp_set_epilogue_branch_bits(vpx, st->transform_branch_bits);
 
     u8* fp = s_cb + fp_off;
     memset(fp, 0, fp_len);
@@ -1736,12 +1737,12 @@ static int samp_slot_for(const rsx_texture_state* t)
     if (s_samp_count >= MTL_SAMP_CACHE) return -1;
 
     const int mip_present = (minf >= 3);
-    const int mip_linear  = (minf == 5 || minf == 6);
+    const int mip_linear  = (minf == 5 || minf == 6 || minf == 7);
 
     MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
-    sd.minFilter = (minf == 2 || minf == 4 || minf == 6) ? MTLSamplerMinMagFilterLinear
-                                                         : MTLSamplerMinMagFilterNearest;
-    sd.magFilter = (magf == 2) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    sd.minFilter = (minf == 2 || minf == 4 || minf == 6 || minf == 7) ? MTLSamplerMinMagFilterLinear
+                                                                     : MTLSamplerMinMagFilterNearest;
+    sd.magFilter = (magf == 2 || magf == 4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     sd.mipFilter = !mip_present ? MTLSamplerMipFilterNotMipmapped
                  : mip_linear   ? MTLSamplerMipFilterLinear
                                 : MTLSamplerMipFilterNearest;
@@ -2739,7 +2740,7 @@ typedef struct {
     u32   resolve_dst;          /* snapshot/resolve destination texture */
     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
      * dynamic encoder state like the stencil reference. */
-    float depth_bias, depth_slope;
+    float depth_slope;
 } EngRecord;
 
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
@@ -3134,6 +3135,9 @@ static MTLPixelFormat eng_pixel_format(rsx_be_format f)
     case RSX_BE_FMT_R16G16B16A16F:   return MTLPixelFormatRGBA16Float;
     case RSX_BE_FMT_R32F:            return MTLPixelFormatR32Float;
     case RSX_BE_FMT_R32G32B32A32F:   return MTLPixelFormatRGBA32Float;
+    case RSX_BE_FMT_R8_SNORM:        return MTLPixelFormatR8Snorm;
+    case RSX_BE_FMT_R8G8_SNORM:      return MTLPixelFormatRG8Snorm;
+    case RSX_BE_FMT_R8G8B8A8_SNORM:  return MTLPixelFormatRGBA8Snorm;
     default:                         return MTLPixelFormatR8Unorm;
     }
 }
@@ -4010,18 +4014,8 @@ static void eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 static void eng_set_stencil_ref(void* user, u32 ref)
 { (void)user; s_eng_pending.stencil_ref = ref; }
 
-/* Polygon offset. glPolygonOffset's units are steps of the guest depth
- * buffer, 2^-16 for Z16 and 2^-24 for Z24S8. Metal's depthBias on the
- * Depth32Float targets is in steps of 2^(e-23) for a primitive whose largest
- * depth has exponent e: 2^-24 over [0.5, 1), where nearly all of a
- * perspective scene's depth sits, so Z24 units carry over as they are and a
- * Z16 unit is 256 of them. */
-static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
-{
-    (void)user;
-    s_eng_pending.depth_slope = slope;
-    s_eng_pending.depth_bias  = depth_bits == 16u ? units * 256.0f : units;
-}
+static void eng_set_depth_slope(void* user, float slope)
+{ (void)user; s_eng_pending.depth_slope = slope; }
 
 /* A draw record over the pending state; the caller has checked the cap.
  * vb_chunk 0: the offsets are in the staging arena. */
@@ -4192,7 +4186,7 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
     [enc setFrontFacingWinding:p->winding];
     [enc setDepthClipMode:p->clip];
     [enc setStencilReferenceValue:r->stencil_ref];
-    [enc setDepthBias:r->depth_bias slopeScale:r->depth_slope clamp:0.0f];
+    [enc setDepthBias:0.0f slopeScale:r->depth_slope clamp:0.0f];
     MTLViewport vp = { r->vp[0], r->vp[1], r->vp[2], r->vp[3], 0.0, 1.0 };
     [enc setViewport:vp];
     if (r->sc[2] && r->sc[3])
@@ -5414,7 +5408,7 @@ static const rsx_draw_backend s_engine_backend = {
     .set_viewport         = eng_set_viewport,
     .set_scissor          = eng_set_scissor,
     .set_stencil_ref      = eng_set_stencil_ref,
-    .set_depth_bias       = eng_set_depth_bias,
+    .set_depth_slope      = eng_set_depth_slope,
     .draw                 = eng_draw,
     .vcache_chunk_create  = eng_vcache_chunk_create,
     .vcache_chunk_release = eng_vcache_chunk_release,
@@ -5635,10 +5629,23 @@ static int pump_messages_impl(void)
 
 int rsx_metal_backend_pump_messages(void)
 {
+#if !TARGET_OS_IPHONE
+    static atomic_int s_main_pumps;   /* the main thread pumps for itself */
+    const int on_main = [NSThread isMainThread];
+    if (on_main) atomic_store(&s_main_pumps, 1);
+#endif
     if (s_headless || !s_ready) return 0;
 #if !TARGET_OS_IPHONE
-    if ([NSThread isMainThread])
+    if (on_main)
         return pump_messages_impl();
+    /* Calling [NSApp nextEventMatchingMask:] inside a dispatch_sync block on
+     * the main queue (or a CFRunLoopPerformBlock callback) trips AppKit's
+     * _NSAssertMainEventQueueIsCurrentEventQueue assertion (SIGTRAP) on
+     * macOS 27+. The main thread's run loop pumps directly on the main thread;
+     * worker threads only observe window closure. */
+    if (atomic_load(&s_main_pumps)) return atomic_load(&s_closed) ? -1 : 0;
+    /* A port made from a template older than #941 pumps only from its frame
+     * clock. Without this its window would get no events at all. */
     __block int result = 0;
     dispatch_sync(dispatch_get_main_queue(), ^{
         result = pump_messages_impl();

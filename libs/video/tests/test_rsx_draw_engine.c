@@ -103,6 +103,9 @@ typedef struct {
     int n_depth_readback;
     u32 color_w, color_h;         /* size of the last colour surface created */
     float vp_xf[8];               /* viewport epilogue after the VS constants */
+    rsx_be_sampler_desc last_samplers[RSX_BE_MAX_TEXTURES];
+    char last_ps[4096];           /* pixel shader source of the last pipeline */
+    rsx_be_format last_texture_format;
 } StubState;
 
 static StubState stub;
@@ -122,9 +125,10 @@ static void stub_submit(void* u, u32 reason) { (void)u; (void)reason; }
 static u32 stub_texture_create(void* u, rsx_be_format f, u32 w, u32 h, u32 mips,
                                u32 faces, u32 remap, u32 rsx_fmt)
 {
-    (void)u; (void)f; (void)w; (void)h; (void)mips; (void)faces;
+    (void)u; (void)w; (void)h; (void)mips; (void)faces;
     (void)remap; (void)rsx_fmt;
     stub.n_texture_create++;
+    stub.last_texture_format = f;
     stub.last_created_texture = stub_handle();
     return stub.last_created_texture;
 }
@@ -194,6 +198,7 @@ static u32 stub_pipeline_create(void* u, const char* vs, const char* ps,
     stub.n_pipeline_create++;
     stub.pipeline_rt_count = rt_count;
     stub.pipeline_rs = *rs;
+    snprintf(stub.last_ps, sizeof stub.last_ps, "%s", ps);
     return stub_handle();
 }
 
@@ -220,8 +225,9 @@ static void stub_bind_ps(void* u, const void* d, u32 n) { (void)u; (void)d; (voi
 static void stub_bind_textures(void* u, const u32* tex,
                                const rsx_be_sampler_desc* smp, u32 mask)
 {
-    (void)u; (void)smp;
+    (void)u;
     memcpy(stub.bound_tex, tex, sizeof stub.bound_tex);
+    if (smp) memcpy(stub.last_samplers, smp, sizeof stub.last_samplers);
     stub.bound_mask = mask;
 }
 
@@ -398,6 +404,9 @@ static const rsx_draw_backend g_stub_backend = {
 #define M_DEPTH_TEST          0x0A74
 #define M_COLOR_C_OFFSET      0x0288
 #define M_COLOR_D_OFFSET      0x028C
+#define M_ALPHA_TEST_ENABLE   0x0304
+#define M_ALPHA_FUNC          0x0308
+#define M_ALPHA_REF           0x030C
 #define M_SCISSOR_H           0x08C0
 #define M_SCISSOR_V           0x08C4
 #define M_VTXBUF_OFFSET       0x1680
@@ -406,8 +415,11 @@ static const rsx_draw_backend g_stub_backend = {
 #define M_DRAW_ARRAYS         0x1814
 #define M_INLINE_ARRAY        0x1818
 #define M_TEX_UNIT            0x1A00   /* + unit * 0x20 */
+#define M_ALPHA_TEST_ENABLE   0x0304
+#define M_ALPHA_FUNC          0x0308
 #define M_STENCIL_FUNC_REF    0x0334
 #define M_DEPTH_BOUNDS_ENABLE 0x0380
+#define M_FP_OFFSET           0x08E4
 #define M_DEPTH_BOUNDS_MIN    0x0384
 #define M_DEPTH_BOUNDS_MAX    0x0388
 #define M_CLEAR_BUFFERS       0x1D94
@@ -1327,6 +1339,129 @@ static void test_scissor(void)
     engine_down();
 }
 
+/* ---- 7b. the objects bound to the subchannels ------------------------------ */
+
+/* The subchannel is a binding slot: SET_OBJECT (method 0) binds an object to
+ * it. Where subchannel k and subchannel 0 are both bound, k is 3D if it holds
+ * the same object and keeps its own bank if not. Otherwise libgcm's layout
+ * holds (rsx_subchannel.h): only subchannel 0 is 3D. A 2D or transfer engine's
+ * methods share offsets with NV4097 state (NV3062's pitch and offsets,
+ * 0x0304-0x030C, are the 3D alpha test enable, function and reference):
+ * stripped into the 3D bank, a transfer between two draws switched the alpha
+ * test off and alpha-tested sprites drew as black boxes. Both GCM_SUBCH1_2D and
+ * GCM_SUBCH_UNBOUND_3D are read once into statics, so only the default routing
+ * is tested here. The handles are arbitrary: only whether two of them are equal
+ * matters. */
+#define OBJ_3D    0x0000A3D0u
+#define OBJ_2D    0x0000B2D0u
+
+static void alpha_on_state(void)
+{
+    m(M_ALPHA_TEST_ENABLE, 1u);
+    m(M_ALPHA_FUNC, 0x0206u);                  /* GEQUAL */
+    m(M_ALPHA_REF, 0x80u);
+}
+
+/* Methods at the NV3062 offsets on subchannel `sc`. */
+static void write_2d_state(u32 sc)
+{
+    m((sc << 13) | 0x0300, 0xBu);              /* SET_COLOR_FORMAT */
+    m((sc << 13) | 0x0304, 0xCu);              /* SET_PITCH */
+    m((sc << 13) | 0x0308, 0x00010001u);       /* SET_OFFSET_SOURCE */
+    m((sc << 13) | 0x030C, 0x00010004u);       /* SET_OFFSET_DESTIN */
+}
+
+/* With the alpha test on, subchannel `sc`'s NV3062-offset methods and its
+ * ALPHA_TEST_ENABLE = 0 must both leave the draw on the same pipeline. */
+static void check_own_bank(u32 sc, const char* what)
+{
+    alpha_on_state();
+    draw_triangle();
+    const u32 on = stub.bound_pipeline;
+    write_2d_state(sc);
+    draw_triangle();
+    CHECK(stub.bound_pipeline == on,
+          "%s: NV3062 methods on subchannel %u leave the alpha test alone", what, sc);
+    m((sc << 13) | M_ALPHA_TEST_ENABLE, 0u);
+    draw_triangle();
+    CHECK(stub.bound_pipeline == on,
+          "%s: subchannel %u's ALPHA_TEST_ENABLE does not reach NV4097", what, sc);
+}
+
+/* With the alpha test on, subchannel `sc`'s ALPHA_TEST_ENABLE = 0 must reach
+ * the 3D state. */
+static void check_3d(u32 sc, const char* what)
+{
+    alpha_on_state();
+    draw_triangle();
+    const u32 on = stub.bound_pipeline;
+    m((sc << 13) | M_ALPHA_TEST_ENABLE, 0u);
+    draw_triangle();
+    CHECK(stub.bound_pipeline != on,
+          "%s: subchannel %u's ALPHA_TEST_ENABLE reaches NV4097", what, sc);
+}
+
+static void test_2d_subchannels(void)
+{
+    printf("-- subchannels: bound objects, else libgcm's layout\n");
+
+    /* Subchannel 0 is the 3D object; 1..6 each have a different object.
+     * Subchannel 7 is not tested: its methods are all >= 0xE000, which take the
+     * driver-method early return before any binding logic. */
+    engine_up();
+    alpha_on_state();
+    draw_triangle();
+    CHECK(stub.pipeline_rs.alpha_test_enable == 1 && stub.pipeline_rs.alpha_func == 0x0206u &&
+          stub.pipeline_rs.alpha_ref_raw == 0x80u,
+          "the 3D alpha test is on (%u, func 0x%X, ref 0x%X)",
+          stub.pipeline_rs.alpha_test_enable, stub.pipeline_rs.alpha_func,
+          stub.pipeline_rs.alpha_ref_raw);
+    m((0u << 13) | 0x0000, OBJ_3D);
+    for (u32 sc = 1; sc <= 6; sc++) m((sc << 13) | 0x0000, OBJ_2D + sc);
+    for (u32 sc = 1; sc <= 6; sc++) check_own_bank(sc, "bound to another object");
+    check_3d(0, "subchannel 0");
+    engine_down();
+
+    /* A subchannel bound to the same object as subchannel 0 is 3D; rebound to
+     * another object it stops, and bound back it is 3D again. */
+    engine_up();
+    m((0u << 13) | 0x0000, OBJ_3D);
+    m((2u << 13) | 0x0000, OBJ_3D);
+    check_3d(2, "bound to subchannel 0's object");
+    m((2u << 13) | 0x0000, OBJ_2D);
+    check_own_bank(2, "rebound to another object");
+    m((2u << 13) | 0x0000, OBJ_3D);
+    check_3d(2, "bound back to subchannel 0's object");
+    engine_down();
+
+    /* No SET_OBJECT seen at all, which is what the HLE init gives: libgcm's
+     * layout. */
+    engine_up();
+    check_own_bank(1, "unbound");
+    check_own_bank(2, "unbound");
+    check_own_bank(3, "unbound");
+    engine_down();
+
+    /* Bound, but subchannel 0 never was: there is nothing to compare with, so
+     * libgcm's layout again. A title binding its 2D objects itself must not
+     * put their methods back on the 3D state. */
+    engine_up();
+    m((2u << 13) | 0x0000, OBJ_2D);
+    m((4u << 13) | 0x0000, OBJ_2D + 4u);
+    m((1u << 13) | 0x0000, OBJ_2D + 1u);
+    check_own_bank(2, "bound, subchannel 0 not bound");
+    check_own_bank(4, "bound, subchannel 0 not bound");
+    check_own_bank(1, "bound, subchannel 0 not bound");
+    engine_down();
+
+    /* Subchannel 0 bound, subchannel k not: libgcm's layout too. */
+    engine_up();
+    m((0u << 13) | 0x0000, OBJ_3D);
+    check_own_bank(3, "subchannel 0 bound, this one not");
+    check_own_bank(1, "subchannel 0 bound, this one not");
+    engine_down();
+}
+
 /* ---- 8. the presented pixel ---------------------------------------------- */
 
 static void test_readback(void)
@@ -1345,6 +1480,7 @@ static void test_readback(void)
 static void test_queued_flip_buffer(void)
 {
     engine_up();
+    m(M_COLOR_A_PITCH, 1024u);
     draw_triangle();
     u32 first = stub.bound_rt[0];
     rsx_draw_engine_set_display_buffer(0, RSX_LOCATION_LOCAL, 0x40000, 1024, 256, 256);
@@ -1363,6 +1499,23 @@ static void test_queued_flip_buffer(void)
     CHECK(stub.n_present == presents, "noting a flip does not present");
     rsx_draw_engine_present();
     CHECK(presented_surface == first, "host present follows the noted flip");
+
+    /* A display buffer no draw targets, filled by shrinking a surface 2:1 from
+     * texel (1, 1): the flip shows that surface, not the one bound by then. */
+    rsx_draw_engine_set_display_buffer(2, RSX_LOCATION_LOCAL, 0x90000, 512, 128, 128);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == second, "with no copy seen, the bound surface is all there is");
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x40000 + 1024 + 4, 1024, 255, 255);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 128, 128);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == first, "a shrunken copy presents the surface it was made from");
+    /* A transfer that reads no surface, or only its middle, changes nothing. */
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x60000 + 64 * 1024, 1024, 16, 16);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 16, 16);
+    rsx_draw_engine_guest_read(RSX_LOCATION_MAIN, 0x60000, 1024, 16, 16);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x90000, 512, 16, 16);
+    rsx_draw_engine_present_buffer(2);
+    CHECK(presented_surface == first, "other transfers into the buffer leave that as it is");
     engine_down();
 }
 
@@ -1403,6 +1556,36 @@ static void test_transfer_coherence(void)
     CHECK(rd[0] == 0x44 && rd[1] == 0x11 && rd[2] == 0x22 && rd[3] == 0x33 &&
           rd[4] == 0x44 && rd[7] == 0x33,
           "the surface's R,G,B,A pixels land in guest memory as A8R8G8B8");
+
+    /* Pitch 0 is one unbroken run, as libgcm sends an NV0039 copy of whole rows:
+     * three rows from row 2 on, then four pixels of row 7. */
+    memset(vm_base + GUEST_LOCAL_EA + 0x40000u, 0, 8u * 1024u);
+    rsx_draw_engine_guest_read(RSX_LOCATION_LOCAL, 0x40000u + 2u * 1024u, 0u, 3u * 256u, 1u);
+    const u8* run = vm_base + GUEST_LOCAL_EA + 0x40000u;
+    CHECK(run[2u * 1024u - 1u] == 0 && run[2u * 1024u] == 0x44 && run[5u * 1024u - 1u] == 0x33 && run[5u * 1024u] == 0,
+          "an unbroken run reads back exactly its rows");
+    memset(&g_written, 0, sizeof g_written);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x40000u + 2u * 1024u, 0u, 3u * 256u, 1u);
+    CHECK(g_written.n == 1 && g_written.surface == surface && g_written.x == 0 && g_written.y == 2 &&
+          g_written.w == 256 && g_written.h == 3, "and is pushed as rows (%u,%u %ux%u)",
+          g_written.x, g_written.y, g_written.w, g_written.h);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, 0x40000u + 7u * 1024u + 16u, 0u, 4u, 1u);
+    CHECK(g_written.n == 2 && g_written.x == 4 && g_written.y == 7 && g_written.w == 4 && g_written.h == 1,
+          "a run shorter than a row is part of one (%u,%u %ux%u)",
+          g_written.x, g_written.y, g_written.w, g_written.h);
+
+    /* A texture whose bytes a transfer moved within the frame is read again on
+     * its next use, not on the next frame. */
+    const u32 tex = 0x000C0000u;
+    memset(vm_base + GUEST_LOCAL_EA + tex, 0x11, 64);
+    bind_texture_unit(RSX_LOCATION_LOCAL, tex);
+    draw_triangle();
+    const int uploads = stub.n_texture_upload;
+    memset(vm_base + GUEST_LOCAL_EA + tex, 0x22, 64);
+    rsx_draw_engine_guest_wrote(RSX_LOCATION_LOCAL, tex, 0u, 16u, 1u);
+    draw_triangle();
+    CHECK(stub.n_texture_upload == uploads + 1 && g_upload_first[0] == 0x22,
+          "a texture a transfer wrote is uploaded again in the same frame (%d -> %d)", uploads, stub.n_texture_upload);
     engine_down();
 }
 
@@ -1626,6 +1809,64 @@ static void test_transfer_reads_fp16(void)
     engine_down();
 }
 
+/* A target in main memory is what the SPUs read once the RSX releases a label:
+ * Starhawk's motion vectors, and its half-size depth as 32-bit floats. */
+static void test_main_targets_reach_guest(void)
+{
+    printf("-- a main-memory target is stored when a label is released\n");
+    static const u32 release[] = { 0x1D70u, 0x1D74u, 0x0050u, 0x006Cu, 0xEB00u, 0xEB04u };
+    static const u8 argb[4] = { 0x44, 0x11, 0x22, 0x33 }, be32[4] = { 0x44, 0x33, 0x22, 0x11 };
+    const u32 off = 0x00280000u;
+    u8* at = vm_base + off;
+    engine_up();
+    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
+    m(M_COLOR_A_OFFSET, off);
+    m(M_COLOR_A_PITCH, 1024u);
+    for (u32 i = 0; i < sizeof release / sizeof *release; i++) {
+        memset(at, 0xEE, 1024u * 257u);
+        draw_triangle();
+        CHECK(at[0] == 0xEE, "a draw alone stores nothing");
+        m(release[i], 1u);
+        CHECK(!memcmp(at, argb, 4) && !memcmp(at + 255u * 1024u + 1020u, argb, 4) &&
+              at[256u * 1024u] == 0xEE, "method 0x%04X stores all 256x256 pixels", release[i]);
+    }
+    memset(at, 0xEE, 1024u);
+    m(0x1D74u, 2u);
+    CHECK(at[0] == 0xEE, "nothing drawn since, nothing stored");
+
+    /* Two draws, each in its own scissor: the rectangle round both. */
+    memset(at, 0xEE, 1024u * 16u);
+    m(0x08C0u, 16u | (4u << 16)); m(0x08C4u, 5u | (1u << 16));
+    draw_triangle();
+    m(0x08C0u, 20u | (4u << 16)); m(0x08C4u, 2u | (3u << 16));
+    draw_triangle();
+    m(0x1D70u, 3u);
+    int in = 0, out = 0;
+    for (u32 y = 0; y < 16u; y++)
+        for (u32 x = 0; x < 256u; x++) {
+            const u8* p = at + y * 1024u + x * 4u;
+            if (x >= 16u && x < 24u && y >= 2u && y < 6u) in += !memcmp(p, argb, 4);
+            else out += p[0] != 0xEE;
+        }
+    CHECK(in == 32 && !out, "only the drawn part is stored (%d of 32 inside, %d outside)", in, out);
+    m(0x08C0u, 4096u << 16); m(0x08C4u, 4096u << 16);
+
+    m(M_SURFACE_FORMAT, 0xDu);                 /* F_X32 */
+    draw_triangle();
+    m(0x1D74u, 4u);
+    CHECK(!memcmp(at, be32, 4), "a 32-bit float target is stored big-endian (%02X %02X %02X %02X)",
+          at[0], at[1], at[2], at[3]);
+    engine_down();
+
+    u8* local = vm_base + GUEST_LOCAL_EA + 0x40000u;
+    engine_up();
+    memset(local, 0xEE, 1024u);
+    draw_triangle();
+    m(0x1D74u, 5u);
+    CHECK(local[0] == 0xEE, "a target in local memory is not read back for a label");
+    engine_down();
+}
+
 /* ---- indexed draws: big-endian index runs, restart sentinels ------------ */
 
 #define IDX_OFFSET 0x00030000u
@@ -1727,76 +1968,78 @@ static void test_custom_guest_mapping(void)
 
 static u32 po_bits(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 
-/* What the backend was told before the last draw. */
-static float po_slope = -99.0f, po_units = -99.0f;
-static u32 po_depth_bits, po_calls;
-static void stub_set_depth_bias(void* u, float slope, float units, u32 bits)
-{ (void)u; po_slope = slope; po_units = units; po_depth_bits = bits; po_calls++; }
+/* The slope the backend was told before the last draw. */
+static float po_slope = -99.0f;
+static u32 po_calls;
+static void stub_set_depth_slope(void* u, float slope) { (void)u; po_slope = slope; po_calls++; }
 
-/* SET_POLY_OFFSET_FILL_ENABLE with SCALE_FACTOR and BIAS reaches the backend
- * as set_depth_bias(slope, units, depth bits) before each draw, Z16 or Z24
- * by the zeta format, and 0/0 while the offset is off. A title draws its
- * shadow casters, decals and projected shadows with an offset so they do
- * not fight the depth they sit on; the engine used to drop it. */
+/* SET_POLY_OFFSET_FILL_ENABLE with SCALE_FACTOR and BIAS: the slope reaches the
+ * backend before each draw, the bias the vertex program's depth translate in
+ * steps of the zeta format, Z16 or Z24, so that it is the same at every depth.
+ * Both are 0 while the offset is off. A title draws its shadow casters, decals
+ * and projected shadows with an offset so they do not fight the depth they sit
+ * on. */
 static void test_polygon_offset(void)
 {
     printf("-- polygon offset\n");
     engine_up();
     static rsx_draw_backend be;
     be = g_stub_backend;
-    be.set_depth_bias = stub_set_depth_bias;
+    be.set_depth_slope = stub_set_depth_slope;
     rsx_draw_engine_set_backend(&be);
     po_calls = 0;
 
     draw_triangle();
+    const float z0 = stub.vp_xf[6];
+#define PO_BIAS() (stub.vp_xf[6] - z0)
     CHECK(stub.n_draw == 1, "the draw executed");
-    CHECK(po_calls == 1 && po_slope == 0.0f && po_units == 0.0f,
-          "no offset: the backend is told 0/0 (%u calls, slope %g units %g)",
-          po_calls, po_slope, po_units);
+    CHECK(po_calls == 1 && po_slope == 0.0f,
+          "no offset: the backend is told 0 (%u calls, slope %g)", po_calls, po_slope);
 
     m(M_POLY_OFFSET_FACTOR, po_bits(-1.0f));
     m(M_POLY_OFFSET_BIAS, po_bits(-256.0f));
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f,
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f,
           "factor and bias alone change nothing while FILL is off");
 
     m(M_POLY_OFFSET_FILL, 1u);
     draw_triangle();
-    CHECK(po_slope == -1.0f && po_units == -256.0f && po_depth_bits == 24u,
-          "FILL on: -1/-256 against a Z24S8 zeta (slope %g units %g bits %u)",
-          po_slope, po_units, po_depth_bits);
+    CHECK(po_slope == -1.0f && PO_BIAS() == -256.0f / 16777216.0f,
+          "FILL on: -1, and -256 steps of a Z24S8 zeta (slope %g bias %g)", po_slope, PO_BIAS());
 
     m(M_SURFACE_FORMAT, 8u | (1u << 5));          /* A8R8G8B8, Z16 */
     m(M_POLY_OFFSET_FACTOR, po_bits(0.25f));
-    m(M_POLY_OFFSET_BIAS, po_bits(200.0f));
+    m(M_POLY_OFFSET_BIAS, po_bits(128.0f));
     draw_triangle();
-    CHECK(po_slope == 0.25f && po_units == 200.0f && po_depth_bits == 16u,
-          "a Z16 zeta says 16 bits (slope %g units %g bits %u)",
-          po_slope, po_units, po_depth_bits);
-    m(M_SURFACE_FORMAT, 8u | (2u << 5));          /* back to Z24S8 */
+    CHECK(po_slope == 0.25f && PO_BIAS() == 128.0f / 65536.0f,
+          "a Z16 zeta's steps are 2^-16 (slope %g bias %g)", po_slope, PO_BIAS());
 
     /* The enable for what the primitive rasterises as: LINE for lines. */
     m(M_POLY_OFFSET_FILL, 0u);
     m(M_POLY_OFFSET_LINE, 1u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f,
-          "LINE alone does not offset a triangle (slope %g units %g)", po_slope, po_units);
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f,
+          "LINE alone does not offset a triangle (slope %g bias %g)", po_slope, PO_BIAS());
     m(M_BEGIN_END, RSX_PRIMITIVE_LINES);
     m(M_DRAW_ARRAYS, 0u | ((2u - 1u) << 24));
     m(M_BEGIN_END, 0u);
-    CHECK(po_slope == 0.25f && po_units == 200.0f,
-          "LINE offsets a line list (slope %g units %g)", po_slope, po_units);
+    CHECK(po_slope == 0.25f && PO_BIAS() == 128.0f / 65536.0f,
+          "LINE offsets a line list (slope %g bias %g)", po_slope, PO_BIAS());
     m(M_POLY_OFFSET_LINE, 0u);
 
-    /* A NaN factor is no offset, not a NaN bias. */
+    /* A NaN is no offset, not a NaN depth. */
     m(M_POLY_OFFSET_FILL, 1u);
     m(M_POLY_OFFSET_FACTOR, 0x7FC00000u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 200.0f, "a NaN factor reads 0 (slope %g)", po_slope);
+    CHECK(po_slope == 0.0f && PO_BIAS() == 128.0f / 65536.0f, "a NaN factor reads 0 (slope %g)", po_slope);
+    m(M_POLY_OFFSET_BIAS, 0x7FC00000u);
+    draw_triangle();
+    CHECK(PO_BIAS() == 0.0f, "a NaN bias reads 0 (bias %g)", PO_BIAS());
 
     m(M_POLY_OFFSET_FILL, 0u);
     draw_triangle();
-    CHECK(po_slope == 0.0f && po_units == 0.0f, "FILL off again: 0/0");
+    CHECK(po_slope == 0.0f && PO_BIAS() == 0.0f, "FILL off again: none");
+#undef PO_BIAS
     engine_down();
 }
 
@@ -3034,6 +3277,92 @@ static void test_single_present(void)
     engine_down();
 }
 
+/* SET_TEXTURE_FILTER min 7 / mag 4 are the convolution kernels. Treating
+ * them as nearest turns a small magnified texture into blocks; the host
+ * sampler maps them to linear like the other smoothing filters. */
+static void test_convolution_sampler_filters(void)
+{
+    printf("-- convolution sampler filters\n");
+    engine_up();
+    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
+    m(M_TEX_UNIT + 0x14, (4u << 24) | (7u << 16));
+    draw_triangle();
+    CHECK(stub.bound_mask == 1u &&
+          stub.last_samplers[0].min_linear && stub.last_samplers[0].mag_linear &&
+          stub.last_samplers[0].mip_linear,
+          "convolution min/mag filters select linear sampling");
+    m(M_TEX_UNIT + 0x14, (2u << 24) | (2u << 16));
+    draw_triangle();
+    CHECK(stub.last_samplers[0].min_linear && stub.last_samplers[0].mag_linear &&
+          !stub.last_samplers[0].mip_linear,
+          "linear filters keep linear sampling without mip linearity");
+    m(M_TEX_UNIT + 0x14, 0u);
+    draw_triangle();
+    CHECK(!stub.last_samplers[0].min_linear && !stub.last_samplers[0].mag_linear,
+          "nearest filters stay point sampled");
+    engine_down();
+}
+
+/* The built-in pixel shader is used when no fragment program is resident,
+ * and it must still obey the alpha test: a title can render with fixed
+ * function colours and alpha-test cutouts at the same time. */
+static void test_fixed_function_alpha_test(void)
+{
+    printf("-- fixed-function alpha test\n");
+    engine_up();
+    m(M_FP_OFFSET, 0u);                 /* no guest fragment program */
+    m(M_ALPHA_TEST_ENABLE, 1u);
+    m(M_ALPHA_FUNC, 0x0204u);           /* GREATER */
+    const int before = stub.n_pipeline_create;
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == before + 1 && stub.n_draw == 1,
+          "fixed-function draw builds and executes a pipeline");
+    CHECK(strstr(stub.last_ps, "fp_alpha.x") != NULL &&
+          strstr(stub.last_ps, "discard;") != NULL,
+          "fixed-function pipeline applies the alpha test\n%s", stub.last_ps);
+    m(M_ALPHA_FUNC, 0x0207u);           /* ALWAYS */
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == before + 2 &&
+          strstr(stub.last_ps, "discard;") == NULL,
+          "ALWAYS leaves the fixed-function output untested");
+    engine_down();
+}
+
+/* FILTER[31:28] all set on an uncompressed 8-bit format means the texture
+ * bytes are two's complement. Uploading them as UNORM folds negative values
+ * into bright positives; the host texture must be a signed format instead. */
+static void test_signed_8bit_textures(void)
+{
+    printf("-- signed 8-bit textures\n");
+    engine_up();
+    bind_texture_unit(RSX_LOCATION_MAIN, TEX_OFFSET);
+    memset(vm_base + TEX_OFFSET, 0xFF, 64);
+    m(M_TEX_UNIT + 0x14, 0xF0000000u);
+    draw_triangle();
+    CHECK(stub.bound_mask == 1u &&
+          stub.last_texture_format == RSX_BE_FMT_R8G8B8A8_SNORM,
+          "signed A8R8G8B8 texture is created as SNORM (format %u)",
+          (unsigned)stub.last_texture_format);
+    m(M_TEX_UNIT + 0x14, 0u);
+    draw_triangle();
+    CHECK(stub.last_texture_format == RSX_BE_FMT_R8G8B8A8,
+          "unsigned A8R8G8B8 texture stays UNORM (format %u)",
+          (unsigned)stub.last_texture_format);
+    engine_down();
+}
+
+/* A display buffer may have more lines than the video mode shows. */
+static void test_shown_lines(void)
+{
+    CHECK(rsx_draw_engine_shown_lines(1280, 768) == 768, "no video mode set: the whole surface is shown");
+    rsx_draw_engine_set_video_mode(1280, 720);
+    CHECK(rsx_draw_engine_shown_lines(1280, 768) == 720, "1280x768 in 720p: 720 lines are shown");
+    CHECK(rsx_draw_engine_shown_lines(1280, 720) == 720 && rsx_draw_engine_shown_lines(1280, 640) == 640,
+          "a surface within the mode is shown whole");
+    CHECK(rsx_draw_engine_shown_lines(2560, 1440) == 1440, "a multisampled surface is shown whole");
+    rsx_draw_engine_set_video_mode(0, 0);
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3064,6 +3393,7 @@ int main(int argc, char** argv)
     test_indexed_runs();
     test_indexed_draws();
     test_scissor();
+    test_2d_subchannels();
     test_readback();
     test_custom_guest_mapping();
     test_polygon_offset();
@@ -3073,6 +3403,7 @@ int main(int argc, char** argv)
     test_tiled_fetches();
     test_transfer_rows();
     test_transfer_reads_fp16();
+    test_main_targets_reach_guest();
     test_inline_array();
     test_depth_clear_value();
     test_antialiased_surface();
@@ -3091,6 +3422,10 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_target_churn();
+    test_convolution_sampler_filters();
+    test_fixed_function_alpha_test();
+    test_shown_lines();
+    test_signed_8bit_textures();
 
     free(vm_base);
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n",

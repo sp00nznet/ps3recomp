@@ -135,6 +135,16 @@ int main(int argc,char** argv)
         publish(path,"0x4000 3\n");
         for(unsigned n=0;n<3;n++)assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS);
         assert(read_pad(0)>0 && !buttons());
+    }else if(!strcmp(mode,"sticks")){
+        publish(path,"0 0 128 0 140 150\n");assert(read_pad(0)==0 && !file_size(path));
+        next_report();assert(read_pad(0)>0 && !buttons());
+        assert(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)==128 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)==0);
+        assert(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X)==140 && word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y)==150);
+        publish(path,"0x4000 2\n");assert(read_pad(0)==0);   /* a button leaves the sticks where they are */
+        held_reports(2,CELL_PAD_CTRL_CROSS,0);
+        assert(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)==0);
+        publish(path,"0 0 128 128 128 128\n");assert(read_pad(0)==0);
+        next_report();assert(read_pad(0)>0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)==128);
     }else if(!strcmp(mode,"other-inputs")){
         next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_RIGHT);
         assert(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)==140);

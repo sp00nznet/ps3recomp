@@ -323,8 +323,8 @@ int rsx_dsp_restart_index_enabled(const rsx_dispatch* rsx, int index_is_u32);
 u32 rsx_dsp_restart_index(const rsx_dispatch* rsx);
 
 /* Per-attribute immediate/default value (VTX_ATTR_4F register block):
- * what a disabled vertex attribute reads as. Falls back to (0,0,0,1) when
- * the register block was never written. */
+ * what a disabled vertex attribute reads as. A component that was never
+ * written reads as its part of (0,0,0,1). */
 void rsx_dsp_vertex_default(const rsx_dispatch* rsx, u32 index, float out[4]);
 
 #ifdef __cplusplus

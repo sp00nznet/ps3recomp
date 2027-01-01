@@ -2,8 +2,8 @@
 """cellGcm IO mapping table: many mappings, no leak on refusal, no slot reuse.
 
 Builds the real populate_offset_table, clear_offset_table, find_mapping_by_io,
-find_free_mapping, gcm_io_alloc, cellGcmMapMainMemory, cellGcmUnmapIoAddress
-and cellGcm_syscall_iomap (pulled verbatim out of libs/video/cellGcmSys.c,
+find_free_mapping, gcm_io_alloc, cellGcmMapMainMemory, cellGcmUnmapIoAddress,
+cellGcm_syscall_iomap and the offset resolvers (pulled verbatim out of libs/video/cellGcmSys.c,
 with CELL_GCM_MAX_IO_MAPPINGS from cellGcmSys.h and GCM_IO_PAGES from the .c)
 against a small stub for guest memory, and checks:
 
@@ -16,7 +16,10 @@ against a small stub for guest memory, and checks:
 3. a sys_rsx iomap after an unmap does not overwrite a live mapping;
 4. once the tables have been handed to the title, a map and an unmap reach
    the guest's copy (titles index it themselves; God of War: Ascension's
-   `put` came out -1 from a stale one).
+   `put` came out -1 from a stale one);
+5. an offset resolves without the address bits above the 512 MB IO window
+   (Starhawk's decals give their index buffer's EA as its offset), while an
+   unmapped one still goes to video memory.
 
 Run: python tools/test_gcm_io_mappings.py
 """
@@ -55,7 +58,10 @@ parts = [function(r'static void gcm_mirror_offset_entry\(u32 ea_page, u32 io_pag
          function(r'static u32 gcm_io_alloc\(u32 size\)\n\{'),
          function(r's32 cellGcmMapMainMemory\(u32 ea, u32 size, u32\* offset\)'),
          function(r's32 cellGcmUnmapIoAddress\(u32 io\)'),
-         function(r'void cellGcm_syscall_iomap\(u32 ea, u32 io, u32 size\)')]
+         function(r'void cellGcm_syscall_iomap\(u32 ea, u32 io, u32 size\)'),
+         function(r'u32 cellGcmResolveOffset\(u32 offset\)\n\{'),
+         function(r'u32 cellGcmResolveIO\(u32 offset\)\n\{'),
+         function(r'u32 cellGcmResolveLocated\(int local, u32 offset\)\n\{')]
 
 HARNESS = r'''
 #include <stdint.h>
@@ -71,8 +77,8 @@ HARNESS = r'''
 #define CELL_GCM_MAX_IO_MAPPINGS %s
 #endif
 #define GCM_IO_PAGES %s
-typedef struct { u32 ioAddress, ioSize; } CellGcmConfig;
-static CellGcmConfig s_config = { 0x100000u, 0x200000u };
+typedef struct { u32 ioAddress, ioSize, localAddress; } CellGcmConfig;
+static CellGcmConfig s_config = { 0x100000u, 0x200000u, 0xC0000000u };
 typedef struct IoMapping { u32 ea; u32 io; u32 size; int active; } IoMapping;
 static IoMapping s_io_mappings[CELL_GCM_MAX_IO_MAPPINGS];
 static int s_io_mapping_count = 0;
@@ -83,6 +89,7 @@ static u32 rd32(u32 a) { return (u32)mem[a] << 24 | mem[a + 1] << 16 | mem[a + 2
 static int s_gcm_initialized = 0;
 static u16 s_ea_address_table[65536];   /* IO page -> EA page, 0xFFFF = free */
 static u16 s_io_address_table[65536];   /* EA page -> IO page */
+static unsigned char s_local_offset_page[4096];
 /* The guest's copy of the two tables, as cellGcmGetOffsetTable hands it out. */
 #define GCM_OFFSET_TABLE_PAGES   4096u
 #define GCM_OFFSET_TABLE_IO_ADDR 0x10000u
@@ -133,6 +140,15 @@ int main(void)
     printf("%%s live mapping kept after unmap + iomap: %%s\n",
            b_kept && c_found ? "ok  " : "FAIL", b_kept ? (c_found ? "yes" : "new one lost") : "overwritten");
     ok &= b_kept && c_found;
+
+    /* 5: io 0x00A00000 is EA 0x30000000 since the iomap above. */
+    const u32 plain = cellGcmResolveLocated(0, 0x00A12340u), high = cellGcmResolveLocated(0, 0x40A12340u),
+              none = cellGcmResolveLocated(0, 0x0F012340u), vram = cellGcmResolveLocated(1, 0x00A12340u);
+    const int bits = plain == 0x30012340u && high == plain && none == 0xCF012340u && vram == 0xC0A12340u &&
+                     cellGcmResolveIO(0x4F012340u) == 0;
+    printf("%%s address bits above the IO window are ignored: 0x%%08X 0x%%08X, unmapped 0x%%08X, local 0x%%08X\n",
+           bits ? "ok  " : "FAIL", plain, high, none, vram);
+    ok &= bits;
 
     /* 4: the guest's copy follows a map and an unmap once handed out. */
     memset(guest_io, 0xFF, sizeof guest_io);

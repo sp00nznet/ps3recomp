@@ -51,6 +51,24 @@ static void test_levels(void)
     pad_rumble_levels(0, 128, &lo, &hi);   assert(lo == 128 * 257 && hi == 0);
 }
 
+/* PS3RECOMP_PAD_RUMBLE: a percentage of what the title asks for. */
+static void test_strength(void)
+{
+    static const struct { const char* set; int lo, hi; } want[] = {   /* small on, large 100 */
+        { "100", 25700, 65535 }, { "50", 12850, 32767 }, { "200", 51400, 65535 },
+        { "0", 0, 0 }, { "-5", 0, 0 }, { "999999", 65535, 65535 }, { "", 25700, 65535 },
+    };
+    u16 lo, hi;
+    for (unsigned i = 0; i < sizeof want / sizeof want[0]; i++) {
+        setenv("PS3RECOMP_PAD_RUMBLE", want[i].set, 1);
+        s_rumble_percent = -1;   /* read it again */
+        pad_rumble_levels(1, 100, &lo, &hi);
+        assert(lo == want[i].lo && hi == want[i].hi);
+    }
+    unsetenv("PS3RECOMP_PAD_RUMBLE");
+    s_rumble_percent = -1;
+}
+
 static void set_act(u32 port, u8 small, u8 large, s32 want)
 {
     CellPadActParam* p = (CellPadActParam*)(vm_base + 0x100);
@@ -110,7 +128,9 @@ static void test_set_act_direct(void)
 
 int main(void)
 {
+    unsetenv("PS3RECOMP_PAD_RUMBLE");
     test_levels();
+    test_strength();
     test_set_act_direct();
     printf("test_pad_rumble: ok\n");
     return 0;

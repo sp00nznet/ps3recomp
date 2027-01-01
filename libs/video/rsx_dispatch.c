@@ -655,15 +655,14 @@ void rsx_dsp_vertex_default(const rsx_dispatch* rsx, u32 index, float out[4])
     out[3] = 1.0f;
     if (index >= RSX_DSP_NUM_VERTEX_ATTR)
         return;
-    u32 w[4];
-    u32 any = 0;
-    for (u32 i = 0; i < 4; i++) {
-        w[i] = rsx_dsp_reg(rsx, M_VTX_ATTR_4F + index * 0x10 + i * 4);
-        any |= w[i];
-    }
-    if (!any)
-        return;   /* never written: hardware default (0,0,0,1) */
-    memcpy(out, w, 16);
+    /* The write count says what was written, the value does not: taking zeros
+     * for "never written" turned a transparent (0,0,0,0) into opaque black.
+     * Tornado Outbreak's level-up ring is a light disc behind a transparent
+     * one that only writes depth, and it ended as a black screen. */
+    const u32 base = (M_VTX_ATTR_4F + index * 0x10) >> 2;
+    for (u32 i = 0; i < 4; i++)
+        if (rsx->seen[base + i])
+            memcpy(&out[i], &rsx->regs[base + i], 4);
 }
 
 void rsx_dsp_get_index_array(const rsx_dispatch* rsx, rsx_dsp_index_array* out)

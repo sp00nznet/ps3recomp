@@ -150,6 +150,18 @@ jobs:
             echo "no AVX2 on this runner: skipped"
           fi
 
+      # PS3RECOMP_VMX_FMA (#942): the packed vmaddfp/vaddfp/vsubfp against the per-lane forms.
+      - name: Run the VMX packed float test (FMA)
+        run: |
+          if grep -qw fma /proc/cpuinfo; then
+            ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} \
+              -std=c++17 -O2 -mfma -msse4.1 -ffp-contract=off -DPS3RECOMP_VMX_FMA \
+              -o /tmp/test_vmx_fma runtime/ppu/tests/test_vmx_fma.cpp
+            /tmp/test_vmx_fma
+          else
+            echo "no FMA on this runner: skipped"
+          fi
+
       # The SSE4.1 single-precision form (the default x86-64 build) against the scalar per-lane
       # forms and against the exact references, bit for bit, built as the runtime is.
       - name: Run the SPU float vector tests (SSE4.1)
@@ -161,6 +173,28 @@ jobs:
           done
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
+
+      # The AVX-512 forms (#920) and the opt-in ones (#945, #963), bit for bit against the same
+      # references. Only some hosted runners have AVX-512, so this checks them when it lands on one.
+      - name: Run the SPU vector tests (AVX-512)
+        run: |
+          if grep -qw avx512dq /proc/cpuinfo && grep -qw avx512vbmi /proc/cpuinfo; then
+            for d in "" "-DPS3RECOMP_SPU_WIDE_REPAIR -DPS3RECOMP_SPU_NATIVE_RZ -DPS3RECOMP_SPU_VECTOR_LOOKUP"; do
+              for t in test_spu_float_vector_scalar test_spu_float_exact test_spu_float_est test_spu_shufb test_spu_int_x86; do
+                ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+                  -std=gnu17 -O2 -mavx2 -mfma -mavx512f -mavx512vl -mavx512dq -mavx512bw -mavx512vbmi $d \
+                  -ffp-contract=off -UNDEBUG -I include -I runtime -I runtime/spu \
+                  -o /tmp/${t}_avx512 runtime/spu/tests/$t.c -lm
+              done
+              /tmp/test_spu_float_vector_scalar_avx512 4
+              /tmp/test_spu_float_exact_avx512
+              /tmp/test_spu_float_est_avx512
+              /tmp/test_spu_shufb_avx512
+              /tmp/test_spu_int_x86_avx512
+            done
+          else
+            echo "no AVX-512 VBMI on this runner: skipped"
+          fi
 
       # #716's SSE4.1 spu_shufb against the byte-loop reference: every selector pair per lane.
       - name: Run the SPU shufb test (SSE4.1)
@@ -254,12 +288,26 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_avconf_gamma libs/misc/tests/test_avconf_gamma.c
           /tmp/test_avconf_gamma
 
+      # The relay and datagram size: a payload too large for psnr's relay
+      # fails the send with EMSGSIZE; nothing goes out.
+      - name: Run the relay datagram size test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_relay_size libs/network/tests/test_np_relay_size.c
+          /tmp/test_np_relay_size
+
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
       - name: Run the NAT traversal test
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c
           /tmp/test_np_nat
+
+      # The NAT peer table: every room member is punched, and a full table
+      # gives the longest-idle peer's entry to a newcomer.
+      - name: Run the NAT peer table test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_peer_table libs/network/tests/test_np_peer_table.c
+          /tmp/test_np_peer_table
 
       # cellSysutilAvc2: the synchronous Load is exported under the NID titles
       # import and its callback gets LOAD_SUCCEEDED and JOIN_SUCCEEDED.
@@ -273,6 +321,13 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_np_commerce2 libs/network/tests/test_np_commerce2.c
           /tmp/test_np_commerce2
+
+      # cellHttp request headers: SetHeader/GetAllHeaders/InitCookie, no duplicate Host or Content-Length, and
+      # headers that outgrow the request buffer are dropped instead of written past it.
+      - name: Run the cellHttp request headers test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_http_request_headers libs/network/tests/test_http_request_headers.c
+          /tmp/test_http_request_headers
 
       # cellPadSetActDirect: the small motor is on/off at full strength, and
       # a rumble lasts until the title changes it (renewed from the pad poll).
@@ -302,6 +357,12 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs) -lm
           /tmp/test_pad_keyboard
+
+      # cellPad's input thread: a stall in SDL does not reach the title.
+      - name: Run the pad input thread test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -o /tmp/test_pad_thread libs/input/tests/test_pad_thread.c $(sdl2-config --libs) -lm
+          /tmp/test_pad_thread
 
 
       # Guest vertex and fragment programs through the decompilers, glslang
@@ -426,6 +487,8 @@ jobs:
           # had rotted to the point of not compiling while nothing ran it.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_fp_decompiler libs/video/tests/test_fp_decompiler.c libs/video/rsx_fp_decompiler.c
           /tmp/test_fp_decompiler
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_nonfloat_layout libs/video/tests/test_nonfloat_layout.c libs/video/rsx_vertex_fetch.c
+          /tmp/test_nonfloat_layout
           # The D3D12 device order (adapter preference, software adapters
           # skipped, default adapter, WARP, RSX_D3D12_WARP) as pure logic.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_d3d12_device_pick libs/video/tests/test_d3d12_device_pick.c
@@ -445,7 +508,7 @@ jobs:
           CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} python3 tools/test_rsx_texture_decode.py
           # The vertex fetch plan's stable ranges against the per-attribute
           # walk they are now computed without.
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -O2 -msse4.1 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_vertex_fetch_plan libs/video/tests/test_vertex_fetch_plan.c libs/video/rsx_vertex_compact.c libs/video/rsx_dispatch.c
           /tmp/test_vertex_fetch_plan
           # Preserve explicitly written current colors, including black,
           # while keeping the unwritten ATTR3 compatibility default.

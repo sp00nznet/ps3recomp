@@ -1182,6 +1182,28 @@ int sys_event_queue_push_by_id(uint32_t queue_id,
                                uint64_t source, uint64_t data1,
                                uint64_t data2,  uint64_t data3)
 {
+    /* EVT_PUSH_WATCH=<qid> (opt-in diagnostic): log every push to that queue
+     * with its source and all three data words.
+     *
+     * A queue can have several producers -- an SPU out-mailbox notification,
+     * a stop-code notification, and a SPURS port message all land on the same
+     * queue when a title binds it with sys_spu_thread_connect_event(). When a
+     * guest driver reads data1 without checking source, which producer wrote
+     * the value it sees is not obvious from the read side. This reports the
+     * write side, which is usually where the answer is. */
+    { static int s_q = -2;
+      if (s_q == -2) { const char* e = getenv("EVT_PUSH_WATCH");
+                       s_q = (e && *e) ? atoi(e) : -1; }
+      if (s_q >= 0 && (int)queue_id == s_q) {
+          static int s_n = 0;
+          if (PS3_LOG_FIRST(s_n, 40)) {
+              fprintf(stderr, "[evtpush] q=%u src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX%c",
+                      queue_id, (unsigned long long)source,
+                      (unsigned long long)data1, (unsigned long long)data2,
+                      (unsigned long long)data3, 10);
+          }
+      } }
+
     sys_event_queue_info* q;
     if (!event_queue_begin(queue_id, &q)) return -1;
     sys_event_t evt;
@@ -1436,6 +1458,26 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     f->active = 0;
     evt_table_unlock();
     return CELL_OK;
+}
+
+int64_t sys_event_flag_destroy_host(uint32_t id)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id;
+    return sys_event_flag_destroy(&ctx);
+}
+
+int64_t sys_event_flag_set_host(uint32_t id, uint64_t bits)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id; ctx.gpr[4] = bits;
+    return sys_event_flag_set(&ctx);
+}
+int64_t sys_event_flag_clear_host(uint32_t id, uint64_t mask)
+{
+    ppu_context ctx;
+    memset(&ctx, 0, sizeof(ctx)); ctx.gpr[3] = id; ctx.gpr[4] = mask;
+    return sys_event_flag_clear(&ctx);
 }
 
 /* Check if wait condition is met */

@@ -55,7 +55,12 @@ typedef enum {
     RSX_BE_FMT_R16G16F,
     RSX_BE_FMT_R16G16B16A16F, /* SET_SURFACE_FORMAT 0xB, the HDR target    */
     RSX_BE_FMT_R32F,
-    RSX_BE_FMT_R32G32B32A32F
+    RSX_BE_FMT_R32G32B32A32F,
+    /* Signed 8-bit textures: FILTER[31:28] all set on an uncompressed
+     * B8/G8B8/A8R8G8B8 format reads the guest bytes as two's complement. */
+    RSX_BE_FMT_R8_SNORM,
+    RSX_BE_FMT_R8G8_SNORM,
+    RSX_BE_FMT_R8G8B8A8_SNORM
 } rsx_be_format;
 
 /* One texture unit's sampler, decoded out of SET_TEXTURE_FILTER,
@@ -235,15 +240,13 @@ typedef struct rsx_draw_backend {
      * (0x8001..0x8004) multiply by; a backend that leaves this NULL must not
      * map those factors. */
     void (*set_blend_color)(void* user, const float rgba[4]);
-    /* Optional. The NV4097 polygon offset for the next draw, called before
-     * every draw like the stencil reference (SET_POLY_OFFSET_{POINT,LINE,
-     * FILL}_ENABLE 0x0A60/0x0A64/0x0A68, SCALE_FACTOR 0x0A78, BIAS 0x0A7C).
-     * glPolygonOffset's terms: `slope` multiplies the primitive's maximum
-     * depth slope and `units` the smallest resolvable difference of a depth
-     * buffer of `depth_bits` bits (16 for Z16, 24 for Z24S8), so a backend
-     * whose depth format is another converts the units. Both are 0 when the
-     * offset is off. Left NULL, every draw is drawn without it. */
-    void (*set_depth_bias)(void* user, float slope, float units, u32 depth_bits);
+    /* Optional. The slope part of the NV4097 polygon offset for the next
+     * draw, called before every draw like the stencil reference
+     * (SET_POLY_OFFSET_{POINT,LINE,FILL}_ENABLE 0x0A60/0x0A64/0x0A68,
+     * SCALE_FACTOR 0x0A78): `slope` multiplies the primitive's maximum depth
+     * slope, 0 when the offset is off. The constant part (BIAS 0x0A7C) needs
+     * nothing from a backend: it is in the vertex program's depth translate. */
+    void (*set_depth_slope)(void* user, float slope);
     /* One draw. `indices` is NULL for a non-indexed one. Everything the
      * hardware has and the host does not -- quads, quad strips, fans,
      * polygons -- has already been expanded into a triangle list by the time
@@ -366,16 +369,21 @@ void rsx_draw_engine_set_guest_memory(rsx_vertex_guest_ptr_fn reader, void* user
 int  rsx_draw_engine_init(u32 width, u32 height);
 void rsx_draw_engine_shutdown(void);
 
-/* One FIFO method, with its subchannel bits still on: the engine masks them
- * out itself, as rsx_live_draw_method (6902-6976) does, because a title whose
- * SPU-built command lists bind NV4097 to another subchannel would otherwise
- * write its state into the wrong register bank. */
+/* One FIFO method, with its subchannel bits still on, or already stripped by a
+ * walker that routes (cellGcmSys.c). rsx_subchannel.h says which subchannels
+ * are 3D; the others' words stay out of the 3D state. */
 void rsx_draw_engine_method(u32 method, u32 arg);
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
  * the engine has actually rendered rather than to whatever is bound. */
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
                                         u32 pitch, u32 width, u32 height);
+
+/* The video mode the title configured (cellVideoOutConfigure), and the lines of
+ * a w x h surface the console shows in it. A display buffer may be taller than
+ * the mode: Starhawk registers 1280x768 in 720p, and scan-out stops at 720. */
+void rsx_draw_engine_set_video_mode(u32 w, u32 h);
+u32  rsx_draw_engine_shown_lines(u32 w, u32 h);
 
 /* The guest's SET_REFERENCE sync point: submit and wait, so a title spinning
  * on its fence sees the GPU catch up. */
@@ -392,17 +400,19 @@ void rsx_draw_engine_present_buffer(u32 buffer_id);
 void rsx_draw_engine_note_flip(u32 buffer_id);
 
 /* Guest memory and the surfaces the engine renders on the host GPU, kept
- * coherent around a 2D transfer (NV3089) that the FIFO walker performs on
- * guest memory. A title copies its rendered scene out to main memory for
+ * coherent around a 2D transfer (NV3089, NV0039) that the FIFO walker performs
+ * on guest memory. A title copies its rendered scene out to main memory for
  * post-processing, back into VRAM, and into its display buffer with such
  * transfers; on the engine those pixels exist only on the GPU.
  *
  * Before the transfer reads guest bytes, guest_read writes the pixels of any
  * engine surface in that rectangle back to guest memory. After it writes,
  * guest_wrote pushes the guest bytes into any engine surface the rectangle
- * falls in. `offset` is the rectangle's first byte, `pitch` the guest row
- * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
- * out with the same pitch take part; anything else is left alone. */
+ * falls in, and has cached textures there checked again on their next use.
+ * `offset` is the rectangle's first byte, `pitch` the guest row pitch, `w` and
+ * `h` in 32-bit pixels; pitch 0 is one unbroken run of `w`. Only
+ * 8-bit-per-channel surfaces laid out with the same pitch take part; anything
+ * else is left alone. */
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
 

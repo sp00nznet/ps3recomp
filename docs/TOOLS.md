@@ -396,6 +396,18 @@ if (g_port_skip_wait) { /* nop */; } else { if (...) goto loc_00123464; }  /* in
   compare is the usual shape.
 - `note` is free text and ignored.
 
+An entry with `call` instead of `new` and `guard` keeps the instruction and
+calls a function of the port right before it, which can look at the guest's
+registers and memory, or wait:
+
+```json
+{"addr": "0x00123454", "orig": "0x98030002", "call": "port_before_reuse"}
+```
+
+```c
+port_before_reuse(ctx); vm_write8(...);  /* insn patch 0x00123454: call */
+```
+
 ---
 
 ## spu_disasm.py

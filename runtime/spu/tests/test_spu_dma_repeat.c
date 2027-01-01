@@ -85,6 +85,18 @@ int main(int argc, char** argv)
     get(0x20100, 0x2000, 128);
     assert(repeats_ms(255) < 250.0);
 
+    /* A task that waits for a signal between transfers is out of work, not
+     * stuck: the same GET per wake-up for a minute must not halt it. */
+    const uint32_t taskset = 0x30000;
+    spu.ls[0x27BD] = (uint8_t)(taskset >> 16);   /* SpursTasksetContext: taskset; task 0 */
+    for (unsigned i = 0; i < 600; i++) {
+        s_fake_ms += 100;
+        get(0x20000, 0x1000, 16);
+        guest[taskset + 0x40] |= 0x80;           /* CSTS_SIGNALLED, task 0: already signalled */
+        spu.gpr[3]._u32[0] = 2;                  /* WAIT_SIGNAL */
+        spu_spurs_taskset_syscall(&spu);
+    }
+
     spu_mfc_release(&spu);
     puts("PASS: identical-transfer watchdog yields inside the back-off window, sleeps after it, halts after the time limit");
     return 0;

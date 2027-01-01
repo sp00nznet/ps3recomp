@@ -281,9 +281,14 @@ static int rsx_vertex_fetch_attr_value(
         return 1;
     }
 
-    const u32 element = rsx_vertex_element_index(
-        ref->vertex_id, ref->base_index, fetch->desc.frequency,
-        (plan->divider_mask >> attr) & 1u);
+    /* INLINE_ARRAY vertex n is element n of the stream: the frequency
+     * divider, its operation bit and the base index apply to vertex arrays
+     * only, and a divider left in the format word by an earlier array draw
+     * must not reach an inline draw. */
+    const u32 element = plan->inline_data ? ref->vertex_id
+        : rsx_vertex_element_index(
+            ref->vertex_id, ref->base_index, fetch->desc.frequency,
+            (plan->divider_mask >> attr) & 1u);
     const u8* source = NULL;
     if (fetch->stable_base &&
         element >= fetch->stable_first && element <= fetch->stable_last) {
@@ -333,7 +338,8 @@ int rsx_vertex_fetch_one(
 #define RSX_FETCH_LOOP(decode)                                                  \
     for (u32 i = 0; i < count; i++) {                                           \
         float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
-        const u32 element = plain                                               \
+        const u32 element = inl ? refs[i].vertex_id                             \
+            : plain                                                             \
             ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)          \
             : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index,   \
                                        fetch->desc.frequency, modulo);          \
@@ -346,6 +352,61 @@ int rsx_vertex_fetch_one(
         for (u32 c = 0; c < n; c++) { decode; }                                 \
     }
 
+/* The two commonest attributes, whole vectors at a time: big-endian floats
+ * and normalised bytes. `base` is an element number the caller has bounded to
+ * [first, first + span]. A 16-byte load may run past the element, so it is
+ * used only where the next element's bytes are there too. */
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+static int rsx_fetch_float_sse(
+    const rsx_vertex_fetch_plan* plan, u32 attr, const rsx_vertex_ref* refs,
+    u32 count, u8* out, u32 stride, const u8* base, u32 first, u32 span,
+    u32 fstride, u32 n)
+{
+    const __m128i swap = _mm_set_epi8(12,13,14,15, 8,9,10,11, 4,5,6,7, 0,1,2,3);
+    const __m128i keep = _mm_set_epi32(n > 3 ? -1 : 0, n > 2 ? -1 : 0, n > 1 ? -1 : 0, -1);
+    const __m128i fill = _mm_set_epi32(n > 3 ? 0 : 0x3F800000, 0, 0, 0);
+    const u32 wide = fstride + n * 4u >= 16u ? span : 0u;   /* below this: 16 bytes are there */
+    for (u32 i = 0; i < count; i++, out += stride) {
+        const u32 at = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first;
+        __m128i v;
+        if (at < wide) {
+            v = _mm_loadu_si128((const __m128i*)(base + (u64)at * fstride));
+        } else if (at <= span) {
+            u32 w[4] = {0, 0, 0, 0};
+            memcpy(w, base + (u64)at * fstride, n * 4u);
+            v = _mm_loadu_si128((const __m128i*)w);
+        } else {
+            if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], (float*)out)) return 0;
+            continue;
+        }
+        v = _mm_or_si128(_mm_and_si128(_mm_shuffle_epi8(v, swap), keep), fill);
+        _mm_storeu_si128((__m128i*)out, v);
+    }
+    return 1;
+}
+
+static int rsx_fetch_unorm8x4_sse(
+    const rsx_vertex_fetch_plan* plan, u32 attr, const rsx_vertex_ref* refs,
+    u32 count, u8* out, u32 stride, const u8* base, u32 first, u32 span,
+    u32 fstride)
+{
+    const __m128 scale = _mm_set1_ps(255.0f);
+    for (u32 i = 0; i < count; i++, out += stride) {
+        const u32 at = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first;
+        if (at > span) {
+            if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], (float*)out)) return 0;
+            continue;
+        }
+        s32 w;
+        memcpy(&w, base + (u64)at * fstride, 4);
+        _mm_storeu_ps((float*)out, _mm_div_ps(
+            _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(w))), scale));
+    }
+    return 1;
+}
+#endif
+
 int rsx_vertex_fetch_many(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
     u8* out)
@@ -353,6 +414,7 @@ int rsx_vertex_fetch_many(
     if (!plan || (!refs && count) || (!out && plan->layout.stride && count))
         return 0;
     const u32 stride = plan->layout.stride;
+    const int inl = plan->inline_data != NULL;   /* element = vertex id */
     for (u32 slot = 0; slot < plan->layout.count; slot++) {
         const u32 attr = plan->layout.attrs[slot];
         const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
@@ -372,6 +434,18 @@ int rsx_vertex_fetch_many(
         const u32 modulo = (plan->divider_mask >> attr) & 1u;
         const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
         const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
+#if defined(__SSE4_1__)
+        if (plain && !inl && type == RSX_VTX_TYPE_FLOAT) {
+            if (!rsx_fetch_float_sse(plan, attr, refs, count, out + slot * 16u,
+                                     stride, base, first, span, fstride, n)) return 0;
+            continue;
+        }
+        if (plain && !inl && type == RSX_VTX_TYPE_UNORM8 && n == 4) {
+            if (!rsx_fetch_unorm8x4_sse(plan, attr, refs, count, out + slot * 16u,
+                                        stride, base, first, span, fstride)) return 0;
+            continue;
+        }
+#endif
         switch (type) {
         case RSX_VTX_TYPE_FLOAT:
             RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
@@ -432,10 +506,21 @@ int rsx_vertex_remap_build(
         remap->occurrence_capacity = count;
     }
 
-    if (count > UINT_MAX / 2u)
+    if (count > UINT_MAX / 8u)
         return 0;
+    /* Most index lists cover a small run of ids over one base: the id then is
+     * the slot, with no hashing and no collisions. */
+    u32 id_min = refs[0].vertex_id, id_max = id_min;
+    int one_base = 1;
+    for (u32 i = 1; i < count; i++) {
+        const u32 id = refs[i].vertex_id;
+        if (id < id_min) id_min = id;
+        if (id > id_max) id_max = id;
+        one_base &= refs[i].base_index == refs[0].base_index;
+    }
+    const int direct = one_base && id_max - id_min < count * 4u;
     u32 slot_capacity = 16u;
-    const u32 required_slots = count * 2u;
+    const u32 required_slots = direct ? id_max - id_min + 1u : count * 2u;
     while (slot_capacity < required_slots) {
         if (slot_capacity > UINT_MAX / 2u)
             return 0;
@@ -461,7 +546,28 @@ int rsx_vertex_remap_build(
     }
 
     u32 unique = 0;
-    const u32 mask = remap->slot_capacity - 1u;
+    if (direct) {
+        rsx_vertex_remap_slot* const slots = remap->slots;
+        u32* const map = remap->occurrence_to_unique;
+        const u32 generation = remap->generation;
+        for (u32 occurrence = 0; occurrence < count; occurrence++) {
+            const rsx_vertex_ref ref = refs[occurrence];
+            rsx_vertex_remap_slot* slot = &slots[ref.vertex_id - id_min];
+            if (slot->generation != generation) {
+                slot->generation = generation;
+                slot->value = unique;
+                refs[unique] = ref;
+                map[occurrence] = unique++;
+            } else {
+                map[occurrence] = slot->value;
+            }
+        }
+        *unique_count = unique;
+        return 1;
+    }
+    /* This draw's size, not the largest one so far: the generation already
+     * retires older entries, and a small table stays in the cache. */
+    const u32 mask = slot_capacity - 1u;
     for (u32 occurrence = 0; occurrence < count; occurrence++) {
         const rsx_vertex_ref ref = refs[occurrence];
         const u64 key = ((u64)ref.base_index << 32) | ref.vertex_id;

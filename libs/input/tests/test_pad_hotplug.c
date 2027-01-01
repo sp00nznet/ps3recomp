@@ -149,6 +149,7 @@ static unsigned data_digital2(u32 port)
 /* ---- the tests -------------------------------------------------------------- */
 int main(void)
 {
+    setenv("PS3RECOMP_PAD_THREAD", "0", 1);   /* poll where the test asks (the thread: test_pad_thread.c) */
     vm_base = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(vm_base != MAP_FAILED);
 

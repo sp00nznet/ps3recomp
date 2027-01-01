@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 import time
 from collections import Counter
@@ -128,6 +129,8 @@ void     vm_write64(uint64_t addr, uint64_t val);
  * threads -- a plain conditional write races and corrupts under real concurrency. */
 int      ppu_stwcx32(uint64_t addr, uint32_t expected, uint32_t val);
 int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
+/* n raw bytes into one 128-byte line an SPU has reserved (vm_line_resv). */
+void     vm_store_line(uint32_t addr, const void* src, uint32_t n);
 #ifdef __cplusplus
 }
 #endif
@@ -145,6 +148,15 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
 extern "C" {
 #endif
 extern uint8_t* vm_base;
+extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
+/* A store to a line an SPU holds a reservation on has to take the lock-line
+ * lock and raise the lost-reservation event: it goes out of line. */
+static inline int vm_line_resv(uint32_t ea)
+{
+    const unsigned char* bits = g_spu_coh_bits;
+    const uint32_t line = ea >> 7;
+    return __builtin_expect(bits && ((bits[line >> 3] >> (line & 7)) & 1u), 0);
+}
 /* Raw (guest byte order) accesses for the byte-reversed and vector forms:
  * aligned ones single-copy atomic, as on Cell -- the same rule as
  * runtime/memory/guest_mem_atomic.h, which the generated code cannot include. */
@@ -152,14 +164,25 @@ extern uint8_t* vm_base;
     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
     else memcpy(&_v, _p, sizeof(T)); _v; })
 #define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
-    if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
+    if (vm_line_resv((uint32_t)(ea))) vm_store_line((uint32_t)(ea), &_v, sizeof(T)); \
+    else if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
     else memcpy(_p, &_v, sizeof(T)); } while (0)
 static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
 static inline void vm_raw_st16(uint64_t ea, const void* src) {
     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
-    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
+    if (vm_line_resv((uint32_t)ea)) { vm_store_line((uint32_t)ea, src, 16); return; }
+    uint64_t* p = (uint64_t*)(vm_base + (uint32_t)ea);
+    __atomic_store_n(p, lo, __ATOMIC_RELAXED); __atomic_store_n(p + 1, hi, __ATOMIC_RELAXED); }
+static inline void vm_raw_stn(uint64_t ea, const uint8_t* src, uint32_t n) {   /* n bytes in one quadword */
+    if (n && vm_line_resv((uint32_t)ea)) { vm_store_line((uint32_t)ea, src, n); return; }
+    uint8_t* m = vm_base + (uint32_t)ea;
+    for (uint32_t i = 0; i < n; i++) m[i] = src[i]; }
+static inline void vm_raw_zero128(uint64_t ea) {   /* dcbz */
+    static const uint8_t zero[128] = {0};
+    if (vm_line_resv((uint32_t)ea)) vm_store_line((uint32_t)ea, zero, 128);
+    else memset(vm_base + (uint32_t)ea, 0, 128); }
 extern int      vm_inline_ok;
 extern int      vm_inline_st_ok;
 extern uint32_t ppu_vm_size;
@@ -174,7 +197,6 @@ extern uint32_t ppu_hle_inject_base;
  * wake the FIFO walker. */
 extern uint32_t             g_barrier_sync_watch;
 extern uint32_t             g_null_sweep_hi;
-extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
 #ifdef __cplusplus
 }
 #endif
@@ -224,9 +246,7 @@ static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
     if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1) ||
         __builtin_expect((g_barrier_sync_watch | g_null_sweep_hi) != 0, 0))
         return 0;
-    const unsigned char* bits = g_spu_coh_bits;
-    if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
-    return 1;
+    return !vm_line_resv(ea);
 }
 static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
 {
@@ -682,6 +702,32 @@ static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
     for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
 }
 
+/* vperm: each selector byte picks one byte of a:b. One shuffle per source with
+ * SSSE3 (build the generated code with -mssse3 or -march=x86-64-v2, which also
+ * turns the lane swaps above into single shuffles); d may alias a source. */
+#ifdef __SSSE3__
+#include <tmmintrin.h>
+#endif
+static inline void ppu_vperm(void* d, const void* a, const void* b, const void* c) {
+#ifdef __SSSE3__
+    const __m128i s = _mm_and_si128(_mm_loadu_si128((const __m128i*)c), _mm_set1_epi8(0x1F));
+    /* pshufb writes 0 where the selector's top bit is set */
+    const __m128i ra = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)a),
+                                        _mm_add_epi8(s, _mm_set1_epi8(0x70)));
+    const __m128i rb = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b),
+                                        _mm_sub_epi8(s, _mm_set1_epi8(0x10)));
+    _mm_storeu_si128((__m128i*)d, _mm_or_si128(ra, rb));
+#else
+    const uint8_t *pa = (const uint8_t*)a, *pb = (const uint8_t*)b, *pc = (const uint8_t*)c;
+    uint8_t tmp[16];
+    for (int i = 0; i < 16; i++) {
+        uint8_t sel = pc[i] & 0x1F;
+        tmp[i] = (sel < 16) ? pa[sel] : pb[sel - 16];
+    }
+    memcpy(d, tmp, 16);
+#endif
+}
+
 /* The guest timebase (mftb/mftbu): one global monotonic clock scaled to the
  * PS3's 79.8 MHz, provided by the runtime (runtime/syscalls/sys_timer.c). */
 #ifdef __cplusplus
@@ -835,6 +881,7 @@ _CS_CALL_RE = re.compile(r'\bfunc_[0-9A-Fa-f]+\(ctx\)|ps3_indirect_call|ps3_hle_
 
 _CS_COND_RETURN_RE = re.compile(r'^if \(.*\) return;(?:\s*/\*.*\*/)?$')
 _CS_TAIL_TRAMP_RE = re.compile(r'^\{ g_trampoline_fn = [^;]*; return; \}$')
+_TAIL_EXIT_RE = re.compile(r'g_trampoline_fn = \(void\(\*\)\(void\*\)\)(\w+); return;')
 
 
 def _is_epilogue_restore(lines, i, reg, off=None):
@@ -957,30 +1004,36 @@ _CRSET_RE = re.compile(
     r"ctx->cr = \(ctx->cr & ~\(0xFu << (?P<shift>\d+)\)\) \| \(cr_val << (?P<shift2>\d+)\); \}$")
 _CRBR_RE = re.compile(
     r"^(?P<ind>\s*)if \((?P<neg>!)?\(+ctx->cr >> (?P<shift>\d+)\) & (?P<mask>0x[0-9A-Fa-f]+|\d+)\)+\) (?P<rest>.*)$")
-# A line PPULifter._patched_translate wrote; group 1 is its guard symbol.
-_INSN_PATCH_RE = re.compile(r"^if \(([A-Za-z_]\w*)\) \{ .* /\* insn patch 0x[0-9A-F]{8}: ")
+# A line PPULifter._patched_translate wrote; group 1 is its guard, group 2 the
+# port function it calls.
+_INSN_PATCH_RE = re.compile(r"^(?:if \(([A-Za-z_]\w*)\) \{|([A-Za-z_]\w*)\(ctx\);) .* /\* insn patch 0x[0-9A-F]{8}: ")
 
 
-def load_insn_patches(path: str) -> dict[int, tuple[int, int, str]]:
+def load_insn_patches(path: str) -> dict[int, tuple[int, int | None, str]]:
     """Read an --insn-patches file:
 
         {"patches": [{"addr": "0x001E6F68", "orig": "0x419DFFDC",
                       "new": "0x60000000", "guard": "g_port_unlock_fps",
-                      "note": "..."}, ...]}
+                      "note": "..."},
+                     {"addr": "0x001E7000", "orig": "0x98030002",
+                      "call": "port_before_reuse"}, ...]}
 
-    -> {addr: (orig, new, guard)}."""
+    -> {addr: (orig, new, guard)}, or (orig, None, function) for a call."""
     with open(path) as f:
         spec = json.load(f)
-    out: dict[int, tuple[int, int, str]] = {}
+    out: dict[int, tuple[int, int | None, str]] = {}
     for e in spec.get("patches", []):
         addr = int(str(e["addr"]), 0)
-        guard = str(e["guard"])
+        call = "call" in e
+        if call and ("new" in e or "guard" in e):
+            sys.exit(f"[ppu_lifter] {path}: 0x{addr:08X} has a call and a replacement")
+        guard = str(e["call" if call else "guard"])
         if not re.fullmatch(r"[A-Za-z_]\w*", guard):
-            sys.exit(f"[ppu_lifter] {path}: guard {guard!r} is not a C identifier")
+            sys.exit(f"[ppu_lifter] {path}: {guard!r} is not a C identifier")
         if addr & 3 or addr in out:
             sys.exit(f"[ppu_lifter] {path}: bad or duplicate address 0x{addr:08X}")
         out[addr] = (int(str(e["orig"]), 0) & 0xFFFFFFFF,
-                     int(str(e["new"]), 0) & 0xFFFFFFFF, guard)
+                     None if call else int(str(e["new"]), 0) & 0xFFFFFFFF, guard)
     return out
 
 
@@ -1123,6 +1176,7 @@ class LiftedFunction:
     body_lines: list[str] = field(default_factory=list)
     calls: list[int] = field(default_factory=list)  # addresses of bl targets
     fallthrough_to: int = 0  # if it falls off the end, the continuation address
+    sjlj_slots: int = 0  # calls of the guest setjmp in the body (PS3_GUEST_SETJMP)
 
 
 # Max span (bytes) for a mid-function tail-entry / gap wrapper. A real interior
@@ -1155,6 +1209,118 @@ def _last_line_is_terminator(body_lines: list[str]) -> bool:
                 t.startswith("func_") or
                 "{ func_" in t or t.startswith("{ g_trampoline_fn"))
     return False
+
+
+# The PS3 SDK C library's setjmp and longjmp, which a title links in once. Both
+# start by aligning the buffer in r3 to 16 (addi r3,r3,15; rldicr r3,r3,0,59);
+# then setjmp stores r1, r2 and r13 at 0, 8 and 16 in it, and longjmp loads them.
+_SETJMP_WORDS = (0x3863000F, 0x786306E4, 0xF8230000, 0xF8430008, 0xF9A30010)
+_LONGJMP_WORDS = (0x3863000F, 0x786306E4, 0xE8230000, 0xE8430008, 0xE9A30010)
+
+
+def find_guest_setjmp(seg_blobs, starts, big_endian: bool = True) -> tuple[set[int], set[int]]:
+    """The function starts (of `starts`) that begin like the SDK's setjmp, and
+    those that begin like its longjmp. seg_blobs: [(vaddr, bytes)]."""
+    order = ">" if big_endian else "<"
+    found_set: set[int] = set()
+    found_long: set[int] = set()
+    for addr in starts:
+        for va, blob in seg_blobs:
+            off = addr - va
+            if 0 <= off and off + 20 <= len(blob):
+                words = struct.unpack(order + "5I", blob[off:off + 20])
+                if words == _SETJMP_WORDS:
+                    found_set.add(addr)
+                elif words == _LONGJMP_WORDS:
+                    found_long.add(addr)
+                break
+    return found_set, found_long
+
+
+# The guest setjmp and longjmp in a lift, emitted at the top of the chunks that
+# use them (_sjlj_decl_lines). The lifted longjmp restores the guest registers
+# from the buffer, but a C return then goes back to its own caller: the function
+# that called setjmp is a host frame further up the stack, and only a host
+# longjmp gets back into it. So each call of the guest setjmp also records a slot
+# in that function's frame (PS3_GUEST_SETJMP: a host setjmp beside the guest
+# one), and the guest longjmp, after its restore, jumps to the slot for the
+# buffer and the stack pointer it restored (ps3_guest_longjmp). The slots are a
+# list, newest first, from g_ps3_sjlj_top; a function's scope (ps3_sjlj_scope)
+# drops its own when it returns, and a jump drops those of the frames it skips.
+# The host setjmp and longjmp are the C library's, which unwind through the
+# lift's frames by their unwind tables, as the runtime's thread exit does.
+#
+# The jump also skips the returns that undo the runtime's own bookkeeping: the
+# indirect-call depth (each throw leaked some, and past the recursion cap every
+# indirect call on the thread is skipped) and the active context. The slot keeps
+# both (the case #735 found). And a throw out of a host callback restored the
+# callback's own registers, so they are copied to the caller's.
+SJLJ_SUPPORT = """\
+/* Guest setjmp/longjmp (ppu_lifter.py, SJLJ_SUPPORT) */
+#include <setjmp.h>
+typedef struct ps3_sjlj_slot {
+    jmp_buf hb;                    /* the host setjmp beside the guest one */
+    struct ps3_sjlj_slot* prev;    /* the next older slot */
+    uint32_t gbuf, gsp;            /* the guest buffer (aligned) and r1 at the call */
+    ppu_context* ctx;              /* the caller's registers */
+    ppu_context* active;           /* the runtime's bookkeeping at the call */
+    int depth, vcalls;
+} ps3_sjlj_slot;
+extern "C" PPU_THREAD_LOCAL ps3_sjlj_slot* g_ps3_sjlj_top;
+extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+extern "C" int* ps3_ppu_dispatch_depth_slot(void);
+extern "C" int* ps3_ppu_vcall_sp_slot(void);
+struct ps3_sjlj_scope {
+    ps3_sjlj_slot* const base;
+    ps3_sjlj_scope() : base(g_ps3_sjlj_top) {}
+    ~ps3_sjlj_scope() { g_ps3_sjlj_top = base; }
+};
+#define PS3_SJLJ_BUF(r3) ((uint32_t)(((r3) + 15) & ~(uint64_t)15))
+static inline void ps3_sjlj_arm(const ps3_sjlj_scope* sc, ps3_sjlj_slot* s, ppu_context* ctx) {
+    /* (the same call again, in a loop: its slot leaves the list first) */
+    for (ps3_sjlj_slot** p = &g_ps3_sjlj_top; *p && *p != sc->base; p = &(*p)->prev)
+        if (*p == s) { *p = s->prev; break; }
+    s->gbuf = PS3_SJLJ_BUF(ctx->gpr[3]);
+    s->gsp = (uint32_t)ctx->gpr[1];
+    s->ctx = ctx;
+    s->active = g_active_ctx;
+    s->depth = *ps3_ppu_dispatch_depth_slot();
+    s->vcalls = *ps3_ppu_vcall_sp_slot();
+    s->prev = g_ps3_sjlj_top;
+    g_ps3_sjlj_top = s;
+}
+/* call: a call of the guest setjmp. On a longjmp to it, the guest registers are
+ * the buffer's already, and r3 is the value. */
+#define PS3_GUEST_SETJMP(ctx, slot, call) do { \\
+    ps3_sjlj_arm(&_sjs, &(slot), (ctx)); \\
+    if (setjmp((slot).hb) == 0) { call; DRAIN_TRAMPOLINE(ctx); } \\
+    else ps3_sjlj_landed(&(slot)); \\
+} while (0)
+static inline void ps3_sjlj_landed(ps3_sjlj_slot* s) {
+    g_ps3_sjlj_top = s;
+    g_trampoline_fn = 0;
+    g_active_ctx = s->active;
+    *ps3_ppu_dispatch_depth_slot() = s->depth;
+    *ps3_ppu_vcall_sp_slot() = s->vcalls;
+}
+/* The end of the guest longjmp, after it restored the registers from gbuf. With
+ * no live slot for it (its setjmp's host frame has returned), it returns to its
+ * caller as a lift without this did, and says so once. */
+static inline void ps3_guest_longjmp(ppu_context* ctx, uint32_t gbuf) {
+    for (ps3_sjlj_slot* s = g_ps3_sjlj_top; s; s = s->prev)
+        if (s->gbuf == gbuf && s->gsp == (uint32_t)ctx->gpr[1]) {
+            g_ps3_sjlj_top = s;
+            if (s->ctx != ctx) *s->ctx = *ctx;
+            longjmp(s->hb, 1);
+        }
+    static int said;
+    if (!said) {
+        said = 1;
+        fprintf(stderr, "[ppu] longjmp to 0x%08X with r1 0x%08X: no live setjmp for it; "
+                "returning to its caller\\n", gbuf, (unsigned)ctx->gpr[1]);
+    }
+}
+"""
 
 
 class PPULifter:
@@ -1203,7 +1369,7 @@ class PPULifter:
         # Runtime-switchable instruction patches (--insn-patches):
         # {addr -> (original word, replacement word, guard symbol)}. See
         # _patched_translate.
-        self.insn_patches: dict[int, tuple[int, int, str]] = {}
+        self.insn_patches: dict[int, tuple[int, int | None, str]] = {}
         # --resv-open-count: lwarx/ldarx report themselves to the runtime's
         # opt-in open-reservation counts (PS3RECOMP_PPU_RESV_OPEN_COUNT) before
         # reading. Off by default; the output is then unchanged.
@@ -1233,6 +1399,13 @@ class PPULifter:
         # the instruction-list identity so the FULL list (mid-function / serial
         # lift) is sorted+indexed once, not rescanned per call.
         self._range_cache: tuple | None = None
+        # Mid-function entry -> end of the span it was cut from (_tail_end).
+        self._tail_span: dict[int, int] = {}
+        # The title's setjmp and longjmp (find_guest_setjmp, SJLJ_SUPPORT): a
+        # call of the one is a PS3_GUEST_SETJMP, and the other ends in
+        # ps3_guest_longjmp instead of a plain return.
+        self.setjmp_addrs: set[int] = set()
+        self.longjmp_addrs: set[int] = set()
 
     def _range_insns(self, instructions: list["Instruction"],
                      start: int, end: int) -> list["Instruction"]:
@@ -1530,6 +1703,23 @@ class PPULifter:
                        for _n, _off in sorted(_mem_snap.items()) if _n not in _reg_snap]
             func.body_lines = _decls + func.body_lines
 
+        # SJLJ_SUPPORT: the slots this function's setjmp calls record, and the
+        # scope that drops them when it returns; in longjmp itself, the buffer
+        # it was given (r3 is the value it returns by the end).
+        if func.sjlj_slots:
+            # A tail exit ends this host frame, and its slots, while the guest
+            # function goes on in the fragment it jumps to: call that instead.
+            # ponytail: a guest loop around such an exit nests one host frame per turn
+            func.body_lines = [_TAIL_EXIT_RE.sub(r"\1(ctx); DRAIN_TRAMPOLINE(ctx); return;", bl)
+                               for bl in func.body_lines]
+            func.body_lines = (["    ps3_sjlj_scope _sjs;",
+                                "    ps3_sjlj_slot " +
+                                ", ".join(f"_sj{i}" for i in range(func.sjlj_slots)) + ";"] +
+                               func.body_lines)
+        if start in self.longjmp_addrs:
+            func.body_lines = (["    const uint32_t _sj_buf = PS3_SJLJ_BUF(ctx->gpr[3]);"] +
+                               func.body_lines)
+
         self.functions.append(func)
         return func
 
@@ -1678,7 +1868,10 @@ class PPULifter:
         expects: a patch for one build of a title must never land on another.
         The replacement may not branch -- it would need labels and call targets
         this function was not lifted with; a nop, an immediate or a compare is
-        the shape these patches have."""
+        the shape these patches have.
+
+        A patch with `call` keeps the instruction and calls a function of the
+        port first: <function>(ctx); <original>"""
         # Raised, not sys.exit: this runs in pool workers, where a SystemExit
         # kills the worker and leaves the parent waiting for its result.
         orig, new, guard = patch
@@ -1686,6 +1879,9 @@ class PPULifter:
             raise ValueError(f"insn patch at 0x{insn.addr:08X}: the input has "
                              f"0x{(insn.raw or 0):08X}, the patch expects 0x{orig:08X} "
                              f"(wrong binary for this patch set?)")
+        if new is None:
+            orig_c = self._translate(insn, func) or ";"
+            return f"{guard}(ctx); {orig_c}  /* insn patch 0x{insn.addr:08X}: call */"
         if (new >> 26) in (16, 17, 18, 19):
             raise ValueError(f"insn patch at 0x{insn.addr:08X}: the replacement "
                              f"0x{new:08X} is a branch/sc/CR op; not supported")
@@ -2238,6 +2434,8 @@ class PPULifter:
 
         # ------- Branches -------
         if mn == "blr":
+            if func.start_addr in self.longjmp_addrs:
+                return "ps3_guest_longjmp(ctx, _sj_buf); return;"
             return "return;"
 
         # blrl = branch to LR *with link* = an indirect CALL through LR, not a
@@ -2298,6 +2496,11 @@ class PPULifter:
                 # PPC `bl` sets LR = return address (next instr). Emit it so mflr
                 # reads the correct value AND stack-saved LRs are real return
                 # addresses -> reliable back-chain unwinding for diagnostics.
+                if tgt in self.setjmp_addrs:
+                    slot = func.sjlj_slots
+                    func.sjlj_slots += 1
+                    return (f"ctx->lr = 0x{insn.addr + 4:08X}; "
+                            f"PS3_GUEST_SETJMP(ctx, _sj{slot}, {self.prefix}func_{tgt:08X}(ctx));")
                 return f"ctx->lr = 0x{insn.addr + 4:08X}; {self.prefix}func_{tgt:08X}(ctx); DRAIN_TRAMPOLINE(ctx);"
             except ValueError:
                 return f"/* bl {target} */;"
@@ -2945,13 +3148,10 @@ class PPULifter:
         if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
             vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
             ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
-            if mn.startswith("stvl"):
-                loop = "for (uint32_t i = 0; i < 16u - sh; i++) m[sh + i] = s[i];"
-            else:
-                loop = "for (uint32_t i = 16u - sh; i < 16u; i++) m[i - (16u - sh)] = s[i];"
+            store = ("vm_raw_stn(ea, s, 16u - sh);" if mn.startswith("stvl") else
+                     "vm_raw_stn(ea & ~0xFULL, s + 16 - sh, sh);")
             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); "
-                    f"uint8_t* m = vm_base + (uint32_t)(ea & ~0xFULL); "
-                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} }}")
+                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {store} }}")
 
         if mn == "lwaux":
             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
@@ -3055,8 +3255,7 @@ class PPULifter:
         if mn == "dcbz":
             ra = _reg_idx(ops[0])
             rb = _reg_idx(ops[1])
-            return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
-                    f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
+            return f"vm_raw_zero128(({_xea(ra,rb)}) & ~0x7FULL);"
 
         if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
             return f"/* {mn}: cache hint, no-op */;"
@@ -3225,15 +3424,8 @@ class PPULifter:
             va = int(ops[1][1:])
             vb = int(ops[2][1:])
             vc = int(ops[3][1:])
-            return (f"{{ uint8_t* a = (uint8_t*)&ctx->vr[{va}]; "
-                    f"uint8_t* b = (uint8_t*)&ctx->vr[{vb}]; "
-                    f"uint8_t* c = (uint8_t*)&ctx->vr[{vc}]; "
-                    f"uint8_t* d = (uint8_t*)&ctx->vr[{vd}]; "
-                    f"uint8_t tmp[16]; "
-                    f"for (int i = 0; i < 16; i++) {{ "
-                    f"uint8_t sel = c[i] & 0x1F; "
-                    f"tmp[i] = (sel < 16) ? a[sel] : b[sel - 16]; }} "
-                    f"memcpy(d, tmp, 16); }}")
+            return (f"ppu_vperm(&ctx->vr[{vd}],&ctx->vr[{va}],"
+                    f"&ctx->vr[{vb}],&ctx->vr[{vc}]);")
 
         # VMX splat (vspltw, vsplth, vspltb) — duplicate one element across vector
         if mn == "vspltw":
@@ -4028,6 +4220,33 @@ class PPULifter:
     # Mid-function entry point resolution
     # ------------------------------------------------------------------ #
 
+    def _tail_end(self, insns: list[Instruction], end: int) -> int:
+        """Where a tail entered at insns[0] can stop: just past the first `b` or
+        `blr` that no branch before it jumps over.
+
+        Nothing later is reachable from the entry. A branch back out of the
+        tail gets an entry of its own. Without this a multi-TOC title's table
+        of linker stubs (`std r2; addis; addi; b target`, 5,336 of them in
+        Starhawk, taken for one function) was lifted once per stub, each copy
+        running on to _MAX_MID_TAIL: 1.8 GB of C++ for 85 KB of code.
+
+        A `bctr` can land on any label of this body, so it keeps the full span,
+        and a patched instruction is not a terminator: its replacement runs on
+        into the next one."""
+        furthest = 0
+        for insn in insns:
+            mn = insn.mnemonic
+            if mn == "bctr":
+                return end
+            if mn.startswith("b") and mn not in ("blr", "bctrl", "bl", "blrl"):
+                for op in _parse_operands(insn.operands):
+                    if op.startswith("0x") and int(op, 16) < end:
+                        furthest = max(furthest, int(op, 16))
+            if (mn in ("b", "blr") and furthest <= insn.addr
+                    and insn.addr not in self.insn_patches):
+                return insn.addr + 4
+        return end
+
     def generate_mid_function_entries(self, all_insns: list[Instruction]) -> int:
         """Generate tail-entry functions for branch targets that land inside
         existing function bodies.
@@ -4070,7 +4289,9 @@ class PPULifter:
             return _base[lo:hi]
 
         # Build an interval map: sorted list of (start, end) for existing funcs
-        func_intervals = sorted((f.start_addr, f.end_addr) for f in self.functions)
+        # (a trimmed tail still covers its whole span here, see _tail_end).
+        func_intervals = sorted((f.start_addr, self._tail_span.get(f.start_addr, f.end_addr))
+                                for f in self.functions)
 
         count = 0
         gap_targets: list[int] = []
@@ -4110,7 +4331,9 @@ class PPULifter:
             # short tail from any interior entry; bounding it keeps the common case
             # exact and turns the pathological case into a harmless truncated stub.
             fend = min(fend, target + _MAX_MID_TAIL)
-            tail_func = self.lift_function(_insn_slice(target, fend), target, fend)
+            tail = _insn_slice(target, fend)
+            self._tail_span[target] = fend
+            tail_func = self.lift_function(tail, target, self._tail_end(tail, fend))
             # lift_function already appends to self.functions, so it's included
             # in output. Update defined set so we don't re-generate.
             defined.add(target)
@@ -4359,12 +4582,14 @@ class PPULifter:
         if label:
             lines.append(f"/* {label} */")
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
-        # The guard of each --insn-patches line in this body: the port defines it.
-        guards = sorted({m.group(1) for bl in func.body_lines
-                         for m in [_INSN_PATCH_RE.match(bl.strip())] if m})
-        for g in guards:
-            lines += ["#ifdef __cplusplus", f'extern "C" int {g};', "#else",
-                      f"extern int {g};", "#endif"]
+        # What each --insn-patches line in this body uses: the port defines it.
+        used = sorted({f"int {m.group(1)};" if m.group(1) else
+                       f"void {m.group(2)}(ppu_context* ctx);"
+                       for bl in func.body_lines
+                       for m in [_INSN_PATCH_RE.match(bl.strip())] if m})
+        for g in used:
+            lines += ["#ifdef __cplusplus", f'extern "C" {g}', "#else",
+                      f"extern {g}", "#endif"]
         lines.append(f"void {weak}{func.name}(ppu_context* ctx) {{")
         lines.append("    PPU_MM_SNAP")
         for bline in _fuse_cr(func.body_lines):
@@ -4395,7 +4620,9 @@ class PPULifter:
                     # → heap corruption). Halting the thread is strictly safer.
                     if nxt.start_addr == func.fallthrough_to:
                         target = nxt.name
-            if target:
+            if target and func.sjlj_slots:   # as for its other tail exits (lift_function)
+                lines.append(f"        {{ {target}(ctx); DRAIN_TRAMPOLINE(ctx); return; }}")
+            elif target:
                 lines.append(f"        {{ g_trampoline_fn = (void(*)(void*)){target}; return; }}")
             else:
                 print(f"  WARNING: {func.name} has no continuation at "
@@ -4405,6 +4632,15 @@ class PPULifter:
         lines.append("}")
         lines.append("")
         return lines
+
+    @staticmethod
+    def _sjlj_decl_lines(body_lines: list[str]) -> list[str]:
+        """SJLJ_SUPPORT, for the top of a source file whose functions call the
+        guest setjmp or hold the guest longjmp (no lines otherwise, so the
+        other files of a lift stay as they were)."""
+        if any("PS3_GUEST_SETJMP(" in l or "ps3_guest_longjmp(" in l for l in body_lines):
+            return SJLJ_SUPPORT.split("\n")
+        return []
 
     def _table_lines(self) -> list[str]:
         """The exported function table (typedef + extern declaration live in
@@ -4429,10 +4665,10 @@ class PPULifter:
         func_by_addr = {f.start_addr: f for f in emit_funcs}
         sorted_addrs = sorted(func_by_addr.keys())
         addr_index = {a: i for i, a in enumerate(sorted_addrs)}
-        lines = self._preamble_lines()
+        body: list[str] = []
         for func in emit_funcs:
-            lines += self._function_def_lines(func, func_by_addr, sorted_addrs, addr_index)
-        lines += self._table_lines()
+            body += self._function_def_lines(func, func_by_addr, sorted_addrs, addr_index)
+        lines = self._preamble_lines() + self._sjlj_decl_lines(body) + body + self._table_lines()
         return "\n".join(lines)
 
     @staticmethod
@@ -4489,7 +4725,8 @@ class PPULifter:
             nonlocal chunk_idx, changed
             path = os.path.join(out_dir, name or f"{base}_{chunk_idx:03d}{ext}")
             new = self.write_if_changed(
-                path, "\n".join(preamble + body_lines + (trailer or [])))
+                path, "\n".join(preamble + self._sjlj_decl_lines(body_lines) +
+                                body_lines + (trailer or [])))
             changed += new
             written.append(path)
             print(f"  {'wrote' if new else 'unchanged'} {os.path.basename(path)} "
@@ -5094,7 +5331,8 @@ _WORKER_STATE: dict = {}
 
 def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
                  function_entries=None, code_lo=0, code_hi=None, jump_tables=None,
-                 toc_base=0, insn_patches=None, resv_open_count=False):
+                 toc_base=0, insn_patches=None, resv_open_count=False,
+                 setjmp_addrs=None, longjmp_addrs=None):
     _WORKER_STATE["segs"] = segs
     _WORKER_STATE["be"] = big_endian
     _WORKER_STATE["names"] = name_map
@@ -5111,6 +5349,8 @@ def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
     _WORKER_STATE["jump_tables"] = jump_tables or {}
     _WORKER_STATE["insn_patches"] = insn_patches or {}
     _WORKER_STATE["resv_open_count"] = resv_open_count
+    _WORKER_STATE["setjmp_addrs"] = setjmp_addrs or set()
+    _WORKER_STATE["longjmp_addrs"] = longjmp_addrs or set()
 
 
 def _worker_lift(task):
@@ -5128,6 +5368,8 @@ def _worker_lift(task):
     lifter.toc_base = _WORKER_STATE.get("toc_base", 0)
     lifter.insn_patches = _WORKER_STATE.get("insn_patches", {})
     lifter.resv_open_count = _WORKER_STATE.get("resv_open_count", False)
+    lifter.setjmp_addrs = _WORKER_STATE.get("setjmp_addrs", set())
+    lifter.longjmp_addrs = _WORKER_STATE.get("longjmp_addrs", set())
     results = []
     for start, end in bounds:
         blob = b""
@@ -5163,7 +5405,8 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
                              lifter.hle_stub_nids, lifter.function_entries,
                              lifter.code_lo, lifter.code_hi, lifter.jump_tables,
                              getattr(lifter, "toc_base", 0),
-                             lifter.insn_patches, lifter.resv_open_count))
+                             lifter.insn_patches, lifter.resv_open_count,
+                             lifter.setjmp_addrs, lifter.longjmp_addrs))
     try:
         for idx0, results, ct, bt in pool.imap_unordered(_worker_lift, tasks):
             results_by_idx[idx0] = results
@@ -5259,8 +5502,9 @@ def main() -> None:
                         help="JSON list of instruction patches to lift as "
                              "run-time switches: each {addr, orig, new, guard} "
                              "is emitted as `if (guard) {new} else {orig}`, guard "
-                             "being an int the port defines. The input must hold "
-                             "`orig` at `addr` or the lift stops.")
+                             "being an int the port defines; {addr, orig, call} "
+                             "calls a function of the port before the instruction. "
+                             "The input must hold `orig` at `addr` or the lift stops.")
     args = parser.parse_args()
 
     # Load firmware-import stubs (addr -> NID) up front; applied to func_bounds
@@ -5762,6 +6006,11 @@ def main() -> None:
     if args.insn_patches:
         lifter.insn_patches = load_insn_patches(args.insn_patches)
         print(f"  insn-patches: {len(lifter.insn_patches)} from {args.insn_patches}")
+    lifter.setjmp_addrs, lifter.longjmp_addrs = find_guest_setjmp(
+        seg_blobs, [s for s, _ in func_bounds], big_endian)
+    if lifter.setjmp_addrs or lifter.longjmp_addrs:
+        print("  guest setjmp at " + (", ".join(f"0x{a:08X}" for a in sorted(lifter.setjmp_addrs)) or "-") +
+              ", longjmp at " + (", ".join(f"0x{a:08X}" for a in sorted(lifter.longjmp_addrs)) or "-"))
 
     # Optional: load a recovered-name map (from Ghidra analysis) to annotate
     # generated functions with meaningful names as comments.

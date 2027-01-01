@@ -1280,6 +1280,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 ctx->event_status, ctx->event_mask); }
 
     ctx->status = SPU_STATUS_WAITING_CHANNEL;
+    spu_dma_repeat_reset();
     yz_lockstep_block_begin(ctx);          /* release the run token before the OS wait */
     {
         unsigned long long start = GetTickCount64(), next_hb = 2000;
@@ -2493,6 +2494,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
           } }
 
         if (ts) {
+            spu_dma_repeat_reset();
             extern int spu_taskset_wait_signal(uint32_t, uint32_t);
             /* Park = OS-level wait on this SPU's host thread. Under the lockstep
              * gate the thread HOLDS the global run token here; parking without

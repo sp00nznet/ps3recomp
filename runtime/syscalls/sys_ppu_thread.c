@@ -52,6 +52,11 @@ ppu_thread_info       g_ppu_threads[PPU_THREAD_MAX];
 vm_stack_alloc        g_vm_stack_alloc;
 ppu_thread_entry_fn   g_ppu_thread_entry_trampoline = NULL;
 
+/* This thread's newest live guest setjmp (the lift's SJLJ_SUPPORT, in
+ * tools/ppu_lifter.py). Cleared before each pass of a thread's entry: the
+ * unwind out of sys_ppu_thread_exit drops the lifted frames that held them. */
+PPU_TLS struct ps3_sjlj_slot* g_ps3_sjlj_top;
+
 /* Simple mutex for thread table access */
 #ifdef _WIN32
 static CRITICAL_SECTION s_table_lock;
@@ -205,6 +210,7 @@ static void* ppu_host_thread_proc(void* param)
 
     /* Invoke the recompiled entry point */
     if (g_ppu_thread_entry_trampoline) {
+        g_ps3_sjlj_top = 0;
         s_exit_armed = 1;
         if (setjmp(s_exit_jmp) == 0)
             g_ppu_thread_entry_trampoline(&info->ctx);
@@ -229,6 +235,7 @@ static void* ppu_host_thread_proc(void* param)
               fprintf(stderr, "[intr] thread %llu is an interrupt handler -- \n",
                       (unsigned long long)info->ctx.thread_id);
               while (ps3_intr_wait(info->ctx.thread_id)) {
+                  g_ps3_sjlj_top = 0;
                   s_exit_armed = 1;
                   if (setjmp(s_exit_jmp) == 0)
                       g_ppu_thread_entry_trampoline(&info->ctx);

@@ -392,6 +392,34 @@ static void test_control3_pitch(void)
     CHECK_EQ(dst[4], 0x22); CHECK_EQ(dst[7], 0x11);
 }
 
+/* The levels of a mip chain: a linear texture's all have level 0's pitch, a
+ * swizzled one's are packed. Offsets as the SDK's dds2gtf -l writes them. */
+static void test_mip_chain(void)
+{
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    static const u32 linear[] = { 0, 512, 768, 896, 960 }, swizzled[] = { 0, 512, 640, 672, 680 },
+                     dxt[] = { 0, 192, 288, 336, 384 };
+    CHECK_EQ(rsx_texture_mip_chain(FMT_A8R8G8B8 | FMT_LN, 16, 8, 9, 64, lv), 5);
+    for (u32 m = 0; m < 5; m++) { CHECK_EQ(lv[m].offset, linear[m]); CHECK_EQ(lv[m].tl.row_bytes, 64); }
+    CHECK_EQ(lv[2].tl.dst_row_bytes, 16);
+    CHECK_EQ(rsx_texture_cube_face_stride(FMT_A8R8G8B8 | FMT_LN, 16, 8, 5, 64), 1024);
+
+    CHECK_EQ(rsx_texture_mip_chain(FMT_A8R8G8B8, 16, 8, 5, 64, lv), 5);
+    for (u32 m = 0; m < 5; m++) CHECK_EQ(lv[m].offset, swizzled[m]);
+
+    /* 24x16 DXT1: block rows, 48 bytes each. */
+    CHECK_EQ(rsx_texture_mip_chain(FMT_DXT1 | FMT_LN, 24, 16, 5, 48, lv), 5);
+    for (u32 m = 0; m < 5; m++) CHECK_EQ(lv[m].offset, dxt[m]);
+    CHECK_EQ(lv[1].tl.dst_row_bytes, 24);
+
+    /* A padded level decodes its own texels and not the padding. */
+    u8 src[4 * 48], dst[4 * 24 + 1];
+    for (u32 i = 0; i < sizeof src; i++) src[i] = (u8)(i % 48 < 24 ? i : 0xEE);
+    memset(dst, 0xCC, sizeof dst);
+    rsx_texture_decode(dst, 24, src, 12, 8, &lv[1].tl, 0);
+    CHECK_EQ(dst[24], 48); CHECK_EQ(dst[47], 71); CHECK_EQ(dst[48], 0xCC);
+}
+
 static void test_swizzle_offset(void)
 {
     /* 4x4 Morton order: x and y bits interleave, x first. */
@@ -855,6 +883,7 @@ int main(void)
     test_float_formats();
     test_hilo();
     test_control3_pitch();
+    test_mip_chain();
     test_swizzle_offset();
     test_log2_ceil();
     test_decode_argb_linear();

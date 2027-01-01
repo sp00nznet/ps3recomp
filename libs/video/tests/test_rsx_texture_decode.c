@@ -26,6 +26,7 @@ static void texture_decode_equivalence(void)
     draw_triangle();
     CHECK(first == 16 && rsx_draw_engine_test_texture_decodes() == first,
           "unchanged draws do not repeat texture register decoding");
+    for (u32 sc = 0; sc < 7; sc++) m(sc << 13, 0x31337000u);    /* all bound to the 3D object */
     for (u32 unit = 0; unit < 16; unit++) {
         for (u32 w = 0; w < 9; w++) {
             const u32 method = w < 8 ? 0x1A00u + unit * 32u + w * 4u : 0x1840u + unit * 4u;

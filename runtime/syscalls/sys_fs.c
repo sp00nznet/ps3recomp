@@ -3,6 +3,7 @@
  */
 
 #include "sys_fs.h"
+#include "vfs_mods.h"
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
 #include "../platform/ps3_dev_flash.h"
@@ -419,6 +420,9 @@ int64_t sys_fs_open(ppu_context* ctx)
         }
     } }
 
+    if (!(flags & (CELL_FS_O_ACCMODE | CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND)))
+        ps3_vfs_mod_path(host_path, sizeof host_path);   /* a mod's file, for reads only */
+
     /* NPDRM: a file that begins "NPD\0" is an EDAT, and on hardware the guest never
      * sees its ciphertext -- sceNpDrmIsAvailable primes the kernel and cellFsOpen
      * returns plaintext. Decrypt once into a cache file and open that instead, so
@@ -829,6 +833,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    ps3_vfs_mod_path(host_path, sizeof host_path);
 
     struct stat st;
 #ifdef _WIN32

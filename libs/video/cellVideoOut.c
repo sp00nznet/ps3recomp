@@ -7,6 +7,7 @@
 
 #include "cellVideoOut.h"
 #include "ps3emu/endian.h"
+#include "rsx_draw_engine.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +22,7 @@
  * -----------------------------------------------------------------------*/
 
 static u8  s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
+static u8  s_output_id      = CELL_VIDEO_OUT_RESOLUTION_720;   /* the display's best mode */
 static u8  s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
 static u8  s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
 static u32 s_pitch          = 1280 * 4;
@@ -33,13 +35,14 @@ static void get_resolution_wh(u32 resId, u16* w, u16* h);
 
 void cellVideoOut_set_resolution(u8 resolutionId)
 {
-    s_resolution_id = resolutionId;
+    s_resolution_id = s_output_id = resolutionId;
 
     /* Update pitch based on resolution (host-endian helper; the public
      * cellVideoOutGetResolution writes guest big-endian now) */
     u16 w, h;
     get_resolution_wh(resolutionId, &w, &h);
     s_pitch = (u32)w * 4;
+    rsx_draw_engine_set_video_mode(w, h);
 }
 
 /* ---------------------------------------------------------------------------
@@ -101,7 +104,7 @@ s32 cellVideoOutGetState(u32 videoOut, u32 deviceIndex, CellVideoOutState* state
         state->displayMode.aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
         state->displayMode.refreshRates = ps3_bswap16(0x0001); /* 59.94Hz flag */
     } else {
-        state->state = 0; /* disabled */
+        state->state = 1; /* CELL_VIDEO_OUT_OUTPUT_STATE_DISABLED */
     }
 
     return CELL_OK;
@@ -143,14 +146,13 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     s_color_format  = config->format;
     s_aspect        = config->aspect;
 
+    u16 w, h;
+    get_resolution_wh(s_resolution_id, &w, &h);
+    rsx_draw_engine_set_video_mode(w, h);
+
     /* config is a guest BE struct: byte-swap multi-byte reads */
-    if (ps3_bswap32(config->pitch) > 0) {
-        s_pitch = ps3_bswap32(config->pitch);
-    } else {
-        u16 w, h;
-        get_resolution_wh(s_resolution_id, &w, &h);
-        s_pitch = (u32)w * 4;
-    }
+    s_pitch = ps3_bswap32(config->pitch);
+    if (!s_pitch) s_pitch = (u32)w * 4;
 
     printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
            s_resolution_id, s_color_format, s_aspect, s_pitch);
@@ -196,36 +198,41 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
 
     info->portType       = CELL_VIDEO_OUT_OUTPUT_HDMI;
     info->colorSpace     = CELL_VIDEO_OUT_COLOR_SPACE_RGB;
-    info->latency        = 0;
-    info->state          = 2; /* connected */
+    info->latency        = ps3_bswap16(100);
+    info->state          = CELL_VIDEO_OUT_DEVICE_STATE_AVAILABLE;
     info->rgbOutputRange = 1;
 
-    /* Report supported modes */
+    /* Color info (0x0C..0x1F): chromaticities default to 0xFFFF, gamma = 100 (BE) */
+    info->colorInfo.redX   = 0xFFFFu;
+    info->colorInfo.redY   = 0xFFFFu;
+    info->colorInfo.greenX = 0xFFFFu;
+    info->colorInfo.greenY = 0xFFFFu;
+    info->colorInfo.blueX  = 0xFFFFu;
+    info->colorInfo.blueY  = 0xFFFFu;
+    info->colorInfo.whiteX = 0xFFFFu;
+    info->colorInfo.whiteY = 0xFFFFu;
+    info->colorInfo.gamma  = ps3_bswap32(100u);
+
+    const u16 rates_be = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ |
+                                     CELL_VIDEO_OUT_REFRESH_RATE_50HZ);
+
+    /* The modes up to the output's own: a title may take the best one listed
+     * (The Simpsons Arcade Game does), and this is a 720p display unless the
+     * port has set another (cellVideoOut_set_resolution). */
+    static const u8 modes[] = { CELL_VIDEO_OUT_RESOLUTION_480, CELL_VIDEO_OUT_RESOLUTION_576,
+                                CELL_VIDEO_OUT_RESOLUTION_720, CELL_VIDEO_OUT_RESOLUTION_1080 };
+    u16 w, h, best;
+    get_resolution_wh(s_output_id, &w, &best);
     int idx = 0;
-
-    /* 480p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_480;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    idx++;
-
-    /* 576p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_576;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    idx++;
-
-    /* 720p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_720;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    idx++;
-
-    /* 1080p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_1080;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    idx++;
+    for (u32 i = 0; i < sizeof modes; i++) {
+        get_resolution_wh(modes[i], &w, &h);
+        if (h > best) continue;
+        info->availableModes[idx].resolutionId = modes[i];
+        info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
+        info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+        info->availableModes[idx].refreshRates = rates_be;
+        idx++;
+    }
 
     info->availableModeCount = (u8)idx;
 

@@ -22,6 +22,7 @@
 #include "ps3emu/error_codes.h"
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "ps3emu/fs_write_check.h"
+#include "../syscalls/vfs_mods.h"   /* PS3_MODS_ROOT */
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
 #include <stdint.h>
 #include <stdio.h>
@@ -322,6 +323,8 @@ static void cellFsOpen(ppu_context* ctx)
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    if (!(flags & (3u | CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND)))
+        ps3_vfs_mod_path(hpath, sizeof hpath);   /* a mod's file, for reads only */
 
     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
      * file and that is opened in its place. */
@@ -417,6 +420,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
     host_path(hpath, sizeof hpath, gpath);
+    ps3_vfs_mod_path(hpath, sizeof hpath);
 
     /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
      * into a cache file and that is opened in its place. This used to be a
@@ -740,6 +744,7 @@ static void cellFsStat(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
+    ps3_vfs_mod_path(hpath, sizeof hpath);
     fs_stat64_t st;
     if (FS_STAT64(hpath, &st) != 0) {
         if (ps3_env_once("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
@@ -943,32 +948,63 @@ static void cellFsMkdir(ppu_context* ctx)
     ctx->gpr[3] = CELL_OK;   /* existing dir is benign for boot */
 }
 static void cellFsRmdir(ppu_context* ctx)  { ctx->gpr[3] = CELL_OK; }
+/* Guest path in argument register `reg` -> host path. CELL_OK, or the error to
+ * hand back for a null or out-of-range pointer. */
+static uint32_t fs_path_arg(ppu_context* ctx, int reg, char* host, size_t cap)
+{
+    const uint32_t address = (uint32_t)ctx->gpr[reg];
+    if (!address) return CELL_EINVAL;
+    if (ppu_vm_size && address >= ppu_vm_size) return CELL_EFAULT;
+    char guest[1024];
+    guest_strcpy(guest, address, sizeof guest);
+    host_path(host, cap, guest);
+    return CELL_OK;
+}
+/* errno of a failed path operation -> cellFs error. */
+static uint32_t fs_path_errno(void)
+{
+    switch (errno) {
+    case ENOENT:  return CELL_ENOENT;
+    case ENOTDIR: return CELL_ENOTDIR;
+    case EACCES:  return CELL_EACCES;
+    case EPERM:   return CELL_EPERM;
+    case EBUSY:   return CELL_EBUSY;
+    case EISDIR:  return CELL_EISDIR;
+    default:      return CELL_EIO;
+    }
+}
 static void cellFsUnlink(ppu_context* ctx)
 {
-    const uint32_t address = (uint32_t)ctx->gpr[3];
-    if (!address) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EINVAL; return; }
-    if (ppu_vm_size && address >= ppu_vm_size) {
-        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EFAULT; return;
-    }
-    char guest[1024], host[1100];
-    guest_strcpy(guest, address, sizeof guest);
-    host_path(host, sizeof host, guest);
+    char host[1100];
+    uint32_t error = fs_path_arg(ctx, 3, host, sizeof host);
+    if (error == CELL_OK) {
 #ifdef _WIN32
-    const int result = _unlink(host);
+        const int result = _unlink(host);
 #else
-    const int result = unlink(host);
+        const int result = unlink(host);
 #endif
-    uint32_t error = CELL_OK;
-    if (result != 0) {
-        switch (errno) {
-        case ENOENT:  error = CELL_ENOENT; break;
-        case ENOTDIR: error = CELL_ENOTDIR; break;
-        case EACCES:  error = CELL_EACCES; break;
-        case EPERM:   error = CELL_EPERM; break;
-        case EBUSY:   error = CELL_EBUSY; break;
-        case EISDIR:  error = CELL_EISDIR; break;
-        default:      error = CELL_EIO; break;
-        }
+        if (result != 0) error = fs_path_errno();
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)error;
+}
+/* cellFsRename(from, to). Left to libs/filesystem, it looked under that layer's
+ * own root, where a file written through cellFsOpen here never is.
+ *
+ * An existing target is CELL_EEXIST and nothing moves (POSIX rename would
+ * replace it): Starhawk's save code answers that one code by unlinking the
+ * target and renaming again. */
+static void cellFsRename(ppu_context* ctx)
+{
+    char from[1100], to[1100];
+    uint32_t error = fs_path_arg(ctx, 3, from, sizeof from);
+    if (error == CELL_OK) error = fs_path_arg(ctx, 4, to, sizeof to);
+    if (error == CELL_OK) {
+        fs_stat64_t st;
+        if (FS_STAT64(from, &st) != 0)    error = fs_path_errno();
+        else if (FS_STAT64(to, &st) == 0) error = CELL_EEXIST;
+        else if (rename(from, to) != 0)   error = fs_path_errno();
+        if (ps3_env_once("PS3_FSLOG"))
+            fprintf(stderr, "[fs] rename '%s' -> '%s' (0x%08X)\n", from, to, error);
     }
     ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)error;
 }
@@ -993,6 +1029,26 @@ static void cellFsFtruncate(ppu_context* ctx)
     if (ps3_env_once("PS3_FSLOG")) fprintf(stderr, "[FSDBG] cellFsFtruncate(fd=%d, size=0x%llX) -> %d\n",
                                      (int)(uint32_t)ctx->gpr[3], (unsigned long long)ctx->gpr[4], rc);
     ctx->gpr[3] = rc == 0 ? CELL_OK : (uint64_t)(int64_t)CELL_FS_EIO;
+}
+/* cellFsTruncate(path, u64 size): the same, by path. */
+static void cellFsTruncate(ppu_context* ctx)
+{
+    char host[1100];
+    uint32_t error = fs_path_arg(ctx, 3, host, sizeof host);
+    if (error == CELL_OK) {
+        FILE* f = fopen(host, "r+b");
+        if (!f) error = fs_path_errno();
+        else {
+#ifdef _WIN32
+            const int rc = _chsize_s(_fileno(f), (long long)ctx->gpr[4]);
+#else
+            const int rc = ftruncate(fileno(f), (off_t)ctx->gpr[4]);
+#endif
+            if (rc != 0) error = CELL_EIO;
+            fclose(f);
+        }
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)error;
 }
 /* Grow an existing host file to `size` bytes without writing the new space.
  * SetEndOfFile (Windows) and truncate (POSIX) move the end of file, and the
@@ -1241,6 +1297,8 @@ extern "C" void ppu_fs_register(void)
     ps3_hle_register_ctx(ps3_compute_nid("cellFsMkdir"),    "cellFsMkdir",    cellFsMkdir);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsRmdir"),    "cellFsRmdir",    cellFsRmdir);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsUnlink"),   "cellFsUnlink",   cellFsUnlink);
+    ps3_hle_register_ctx(ps3_compute_nid("cellFsRename"),   "cellFsRename",   cellFsRename);
+    ps3_hle_register_ctx(ps3_compute_nid("cellFsTruncate"), "cellFsTruncate", cellFsTruncate);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsFsync"),    "cellFsFsync",    cellFsFsync);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsFtruncate"), "cellFsFtruncate", cellFsFtruncate);
     ps3_hle_register_ctx(ps3_compute_nid("cellFsGetFreeSize"),   "cellFsGetFreeSize",   cellFsGetFreeSize);

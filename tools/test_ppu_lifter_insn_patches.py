@@ -6,6 +6,7 @@
 2. A patch whose `orig` is not the word in the input stops the lift (serial
    and parallel: a worker must not hang the pool).
 3. A patch at an address no lifted function covers stops the lift.
+4. A patch with `call` calls the port's function, then runs the original.
 
 Run: python tools/test_ppu_lifter_insn_patches.py
 """
@@ -61,9 +62,17 @@ def main():
             assert r.returncode != 0 and "the patch expects 0x419D0010" in r.stderr, \
                 (jobs, r.stderr[-400:])
 
+        for jobs in ("1", "2"):
+            r, text = lift(root, [good[0], {"addr": "0x10008", "orig": "0x38600002", "call": "port_fn"}], jobs)
+            assert r.returncode == 0, r.stderr
+            assert 'extern "C" void port_fn(ppu_context* ctx);' in text and 'extern "C" int g_a;' in text, text
+            assert "port_fn(ctx); ctx->gpr[3] = (int64_t)(int32_t)(2);" in text, text
+        r, _ = lift(root, [dict(good[1], call="port_fn")])
+        assert r.returncode != 0 and "a call and a replacement" in r.stderr, r.stderr[-400:]
+
         r, _ = lift(root, [dict(good[0], addr="0x20000")])
         assert r.returncode != 0 and "0x00020000" in r.stderr, r.stderr[-400:]
-    print("PASS: insn patches lift both forms behind their guard and refuse a mismatch")
+    print("PASS: insn patches lift both forms behind their guard, call the port and refuse a mismatch")
 
 
 if __name__ == "__main__":

@@ -973,8 +973,9 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     if (cbResult.result < 0) {
         printf("[cellSaveData] stat callback returned error %d\n", cbResult.result);
         free(fileList);
-        if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-            return CELL_SAVEDATA_ERROR_NODATA;
+        /* Whatever the callback reports, "no data" included. Titles go on for
+         * 0x8002B401 and take any other code for a failure: Tokyo Jungle and
+         * flOw both wait for it on a first boot. */
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
@@ -1008,11 +1009,8 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
 
     free(fileList);
 
-    if (cbResult.result < 0) {
-        if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
-            return CELL_SAVEDATA_ERROR_NODATA;
+    if (cbResult.result < 0)
         return CELL_SAVEDATA_ERROR_CBRESULT;
-    }
 
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
@@ -1339,39 +1337,12 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
                            CellSaveDataFileCallback funcFile,
                            u32 container, void* userdata)
 {
-    dirName = savedata_host_str(dirName);
-    (void)version; (void)errDialog; (void)setBuf; (void)funcFile;
-    (void)container;
+    const char* dirName_h = savedata_host_str(dirName);
     printf("[cellSaveData] AutoLoad2(version=%u, dir='%s')\n",
-           version, dirName ? dirName : "<null>");
-
-    if (!dirName || !setBuf || !funcStat)
-        return CELL_SAVEDATA_ERROR_PARAM;
-
-    /* funcStat is the GAME's guest-OPD address. Marshal StatGet/Set/CB
-     * into guest BE memory and dispatch through g_ps3_guest_caller.
-     * Even on first-run-no-data, the game observes funcStat fire with
-     * isNewData=1 so its title state machine can advance. */
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
-    /* Full sequence: funcStat, then the funcFile loop that reads the files.
-     * Stopping after funcStat (OK_NEXT) left a title with a save on disk
-     * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
-     *
-     * flОw first-boot: its funcStat returns ERR_NODATA on a new profile
-     * (isNewData=1). The callback already ran and told the game "no save",
-     * so report AutoLoad as CELL_OK -- an ERROR return leaves the title
-     * parked in MODE_AUTO_LOAD (no app loop, no flips).
-     * Per the SDK the correct return here is CELL_SAVEDATA_ERROR_NODATA,
-     * and a real title handles it; that flОw does not is a bug somewhere in
-     * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
-     * compat return until that is understood -- it was dropped once already
-     * in the fold merge and cost a boot regression. */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+           version, dirName_h ? dirName_h : "<null>");
+    /* Delegate to the non-_2 entry, as AutoSave2 does. */
+    return cellSaveDataAutoLoad(version, dirName, errDialog, setBuf,
+                                funcStat, funcFile, container, userdata);
 }
 
 s32 cellSaveDataDelete2(u32 container)
@@ -1489,15 +1460,7 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
     if (!dirName || !setBuf || !funcStat)
         return CELL_SAVEDATA_ERROR_PARAM;
 
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
-    /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
-     * return (it calls this old non-_2 variant). */
-    s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+    return savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
 }
 
 s32 cellSaveDataDelete(u32 version, const char* dirName,

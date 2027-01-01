@@ -1733,6 +1733,37 @@ static int64_t sys_spu_thread_group_connect_event_all_threads_handler(ppu_contex
     return (int64_t)(int32_t)result;
 }
 
+/* SPU_PRINTF_TEXT=1: what SPU code prints. spu_printf is a user event whose data
+ * is the local-store address of its arguments, one per quadword, the format
+ * first. The title's own handler reads them back by SPU thread id, which code
+ * under SPURS does not have here, so its messages came out empty. */
+static void spu_printf_text(const spu_context* spu, unsigned port, uint32_t value, uint32_t data)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SPU_PRINTF_TEXT") ? 1 : 0;
+    if (!on || (value & 0xFFFFFFu) || (data & 15u) || data > SPU_LS_SIZE - 128u) return;
+    uint32_t arg[8];
+    for (int i = 0; i < 8; i++) {
+        const uint8_t* q = spu->ls + data + 16 * i;
+        arg[i] = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
+    }
+    char text[2][200];
+    for (int s = 0; s < 2; s++) {   /* the format, and the first argument if it is a string too */
+        int n = 0;
+        for (uint32_t a = arg[s]; a && a < SPU_LS_SIZE && n < 199; a++) {
+            const uint8_t c = spu->ls[a];
+            if (!c) break;
+            if ((c < 32 || c > 126) && c != 9 && c != 10 && c != 13) { n = 0; break; }
+            text[s][n++] = c < 32 ? ' ' : (char)c;
+        }
+        text[s][n] = 0;
+    }
+    if (!text[0][0]) return;
+    fprintf(stderr, "[spu_printf] img=%d port=%u pc=0x%05X \"%s\" args %08X %08X %08X %08X %08X%s%s\n",
+            spu->image_id, port, spu->pc & SPU_LS_MASK, text[0], arg[1], arg[2], arg[3], arg[4], arg[5],
+            text[1][0] ? " first: " : "", text[1]);
+}
+
 /* The interrupt mailbox encodes send_event (0..63) or throw_event (64..127).
  * The preceding ordinary mailbox word is data, not a separate PPU event. */
 static int spu_deliver_user_event(spu_context* spu, uint32_t value)
@@ -1770,6 +1801,7 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
         uint32_t data = spu_channel_read(&spu->ch_out_mbox);
         unsigned port = code & 63;
         uint32_t queue = 0;
+        spu_printf_text(spu, port, value, data);
         /* The SPU thread starts running at group_start while the PPU is still on its way to the
          * sys_spu_thread_connect_event / ..._connect_event_all_threads call that follows it (a real SPU needs
          * far longer to boot than a lifted one), so a port that is not bound yet is waited for, up to

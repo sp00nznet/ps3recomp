@@ -1,5 +1,7 @@
 /* Manufactured policy modules exercise the real initializer, scheduler and
  * SPU policy execution. No game code, addresses or completion substitutions. */
+static unsigned pass_ms=1;
+#define SPURS_PASS_MS pass_ms
 #define spu_workload_dispatch_async fixture_unbounded_dispatch
 #include "../libs/spurs/cellSpurs.c"
 #undef spu_workload_dispatch_async
@@ -148,9 +150,39 @@ static void register_pm(unsigned ea,unsigned byte,spu_lifted_entry_fn fn,int ima
     memset(vm_base+ea,byte,16);
     spu_workload_register_img(spu_workload_fingerprint(vm_base+ea,16),fn,image,"manufactured scheduler fixture");
 }
-int main(void)
+/* PS3RECOMP_SPURS_STORE_WAKE=1: each stored request is served by its own wake.
+ * The timed pass is out of reach, so a wake lost between the coordinator's check
+ * and its sleep leaves a request that nobody serves. */
+static atomic_uint runs;
+static void counting_policy(spu_context* c)
 {
+    vm_write8(spu_ls_read32(c,0x1C4)+SPURS_WKL_READY1+spu_ls_read32(c,0x1DC),0);
+    atomic_fetch_add(&runs,1);
+    c->pc=SPURS_PM_EXIT_TO_KERNEL_LS;spu_indirect_branch(c);
+}
+static int no_wake_is_lost(void)
+{
+    pass_ms=10000;
+    register_pm(0x9000,0x11,counting_policy,77);
+    assert(cellSpursInitialize((CellSpurs*)0x1000,2,0,0,0)==0);
+    memset(vm_base+0x8020,1,8);
+    assert(cellSpursAddWorkload((CellSpurs*)0x1000,(u32*)0x8000,(void*)0x9000,16,0,(u8*)0x8020,1,1)==0);
+    unsigned seed=1;
+    for(unsigned n=1;n<=20000;n++) {
+        seed=seed*1103515245u+12345u;
+        for(volatile unsigned d=(seed>>16)%8000;d;d--) {}   /* meet the coordinator at every point of its loop */
+        vm_write8(0x1000+SPURS_WKL_READY1,1);
+        for(unsigned long long t0=ps3_ms_now();atomic_load(&runs)<n;)
+            if(ps3_ms_now()-t0>3000) { fprintf(stderr,"request %u woke nobody\n",n);abort(); }
+    }
+    puts("SPURS request wake: 20000 stored requests, none waited for the timed pass PASS");
+    return 0;   /* the coordinator sleeps for 10 s: no orderly teardown */
+}
+int main(int argc,char** argv)
+{
+    (void)argv;
     vm_base=calloc(1,ppu_vm_size);assert(vm_base);
+    if(argc>1) return no_wake_is_lost();
     register_pm(0x9000,0x11,consumer,77);register_pm(0x9100,0x22,producer,78);
     assert((u32)cellSpursInitialize((CellSpurs*)0x1000,7,0,0,0)==CELL_SPURS_CORE_ERROR_INVAL);
     assert(cellSpursInitialize((CellSpurs*)0x1000,2,0,0,0)==0);

@@ -1530,9 +1530,9 @@ static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
     D3D12_SAMPLER_DESC sd = {0};
     const u32 minf = (t->filter >> 16) & 0x7;
     const u32 magf = (t->filter >> 24) & 0x7;
-    const int min_linear = (minf == 2 || minf == 4 || minf == 6);
-    const int mag_linear = (magf == 2);
-    const int mip_linear = (minf == 5 || minf == 6);
+    const int min_linear = (minf == 2 || minf == 4 || minf == 6 || minf == 7);
+    const int mag_linear = (magf == 2 || magf == 4);
+    const int mip_linear = (minf == 5 || minf == 6 || minf == 7);
     const int mip_present = (minf >= 3);
     D3D12_FILTER_TYPE mnf = min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
     D3D12_FILTER_TYPE mgf = mag_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
@@ -2099,11 +2099,11 @@ static u32 texture_source_span(const rsx_dsp_texture* t)
         return 0;
     u32 n_mips = t->mipmaps ? t->mipmaps : 1;
     if (n_mips > 14) n_mips = 14;
-    /* A pitch-linear (LN) texture cannot carry a mip chain -- the RSX samples
-     * only its base level and ignores the mipmap count in SET_TEXTURE_FORMAT.
-     * Honouring that count instead walks `off += pitch * mh` through whatever
-     * guest memory follows the base image and builds every lower level out of
-     * it, and a minified draw then samples that garbage.
+    /* A pitch-linear (LN) texture is sampled at its base level only. It can
+     * carry a mip chain (rsx_texture_mip_chain; Tornado Outbreak's do), but
+     * titles also set a level count with no levels behind the base image, and
+     * honouring it walks `off += pitch * mh` through whatever guest memory
+     * follows, which a minified draw then samples.
      *
      * Cherry-picked by hand from flow/live-draw 3f4bdb9, where flOw's EULA
      * showed "banded olive stripes with a ghosted second copy of the page".
@@ -2197,17 +2197,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
         return NULL;
     u32 n_mips = t->mipmaps ? t->mipmaps : 1;
     if (n_mips > 14) n_mips = 14;
-    /* A pitch-linear (LN) texture cannot carry a mip chain -- the RSX samples
-     * only its base level and ignores the mipmap count in SET_TEXTURE_FORMAT.
-     * Honouring that count instead walks `off += pitch * mh` through whatever
-     * guest memory follows the base image and builds every lower level out of
-     * it, and a minified draw then samples that garbage.
-     *
-     * Cherry-picked by hand from flow/live-draw 3f4bdb9, where flOw's EULA
-     * showed "banded olive stripes with a ghosted second copy of the page".
-     * Twisted Metal binds PS1 VRAM pitch-linear (fmt 0xE2/0xE1 carry
-     * TEX_FMT_LINEAR) and shows banded green/magenta stripes, which is the same
-     * symptom on the same mechanism. */
+    /* The base level only, as texture_source_span counts it. */
     if (linear) n_mips = 1;
 
     if (base_fmt == TEX_FMT_DXT1 || base_fmt == TEX_FMT_DXT23 ||
@@ -4862,11 +4852,6 @@ static ID3D12PipelineState* get_pso(
     key = fnv1a(&fp_ctrl_key, sizeof(fp_ctrl_key), key);
     key = fnv1a(&cube_mask, sizeof(cube_mask), key);
     key = fnv1a(&vtex_mask, sizeof(vtex_mask), key);
-    /* BRB/CLB outcomes are baked into the program (rsx_vp_set_branch_bits). */
-    const int vp_branch_bits_used = rsx_vp_uses_branch_bits(vp_uc, vp_instrs * 16);
-    const u32 vp_branch_bits = vp_branch_bits_used ? rsx_dsp_reg(&g.rsx, 0x1FF8u) : 0;
-    if (vp_branch_bits_used)
-        key = fnv1a(&vp_branch_bits, sizeof(vp_branch_bits), key);
     /* Texel-addressed (RSX_TEX_FMT_UNNORM) units need their coordinates divided
      * by the texture size in the shader -- D3D12 has no unnormalised addressing
      * mode. The divisor is baked into the HLSL, so the sizes are part of the
@@ -4981,7 +4966,6 @@ static ID3D12PipelineState* get_pso(
     const LONGLONG decompile_begin = ld_profile_qpc();
 #endif
     rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
-    rsx_vp_set_branch_bits(vp_branch_bits);
     const int vi = masked_layout
         ? rsx_vp_decompile_compact_ex(
             vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
@@ -5316,7 +5300,9 @@ static int fetch_attr(u32 i, u32 base, u32 vertex_id, u32 base_index,
     const u32 divider_mask = rsx_dsp_reg(&g.rsx, 0x1FC0);
     if (a.frequency >= 2)
         g_ld_divider_fetches++;
-    const u32 source_element = rsx_vertex_element_index(
+    /* An INLINE_ARRAY vertex n reads element n of the stream: no divider,
+     * modulo or base index (see rsx_vertex_fetch_attr_value). */
+    const u32 source_element = dc.inl ? vertex_id : rsx_vertex_element_index(
         vertex_id, base_index, a.frequency,
         (divider_mask >> i) & 1u);
     const u8* p;
@@ -6415,12 +6401,7 @@ static void sink_immediate_vertex(void* user,const rsx_dispatch* r)
     if(!dc.fetch_ok)return;
     if(dc.n_immediate>=4096u) {dc.fetch_ok=0;return;}
     vtx_t vertex;
-    for(u32 attr=0;attr<16;attr++) {
-        rsx_dsp_vertex_default(r,attr,vertex.a[attr]);
-        const u32 base=(0x1C00u+attr*16u)>>2;
-        if(r->seen[base] || r->seen[base+1] || r->seen[base+2] || r->seen[base+3])
-            memcpy(vertex.a[attr],r->regs+base,16);
-    }
+    for(u32 attr=0;attr<16;attr++) rsx_dsp_vertex_default(r,attr,vertex.a[attr]);
     push_vert(&vertex);
     if(dc.fetch_ok) {dc.n_immediate++;g_ld_stats.packets_queued++;}
 }
@@ -7890,6 +7871,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
         xf[6] = vp.translate[2];
     }
+    rsx_vp_set_epilogue_branch_bits(xf, rsx_dsp_reg(&g.rsx, 0x1FF8u));
     u8* cbdst = g.cb_mapped + g.cb_used;
     memcpy(cbdst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);
     memcpy(cbdst + 512 * 16, xf, sizeof(xf));

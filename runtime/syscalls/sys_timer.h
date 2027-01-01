@@ -38,6 +38,11 @@ uint64_t ppu_timebase_now(void);
  * monotonic clock domain (pauses with ps3_guest_clock_pause). */
 uint64_t ps3_system_time_us(void);
 
+/* PS3_CLOCK_STEP_CAP=<ms>[,<from s>] (opt-in, default off): the guest clocks
+ * advance at most <ms> per guest frame, measured flip request to flip request.
+ * The video library calls ps3_clock_frame_mark at every flip request. */
+void ps3_clock_frame_mark(void);
+
 #ifndef _WIN32
 /* Nanoseconds on the host monotonic clock that every guest clock derives from
  * (the timebase above, sys_time_get_system_time, timer expirations), so they

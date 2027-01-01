@@ -26,6 +26,8 @@ float rsx_rd_half_be(const u8* p)
     float o; memcpy(&o, &f, 4); return o;
 }
 
+static void rsx_decode_array(const u8* p, u32 type, u32 n, int idx, const rsx_vertex_attrib* attr, float out[4]);
+
 void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
 {
     /* A disabled attribute array feeds the CONSTANT vertex attribute register
@@ -39,45 +41,58 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     out[3] = st->vertex_data4f[idx][3];
 
     const rsx_vertex_attrib* a = &st->vertex_attribs[idx];
-    if (!a->enabled || a->stride == 0 || !vm_base) return;
+    if (!a->enabled) return;
+    const u8* p;
+    if (st->inline_stride) {
+        /* No array offset, base index or frequency applies to FIFO data. */
+        if (vi >= st->inline_bytes / st->inline_stride) return;
+        p = st->inline_data + vi * st->inline_stride + st->inline_offset[idx];
+    } else {
+        if (!a->stride || !vm_base) return;
 
-    /* Vertex frequency divisor (instancing). An ordinary array
-     * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
-     * Otherwise the element index is either vertex/freq (DIVIDE: per-instance
-     * data advances once per freq verts) or vertex%freq (MODULO: a mesh
-     * repeats every freq verts). NV4097_SET_FREQUENCY_DIVIDER_OPERATION's
-     * per-attribute bit selects MODULO. DeferredShading's cube rings need
-     * this: the shared cube mesh is MODULO, the per-instance transform in
-     * attrib9 is DIVIDE -- without it attrib9 advanced every vertex and the
-     * instanced cubes drew with garbage transforms (only the baseplate,
-     * which isn't instanced, survived). */
-    u32 ei = vi;
-    if (!rsx_vertex_freq_plain(a->frequency,
-                               (st->frequency_divider_op >> idx) & 1u)) {
-        static int nofreq = -1;                 /* VP_NOFREQ: instancing kill-switch */
-        if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
-        if (!nofreq)
-            ei = (st->frequency_divider_op & (1u << idx))
-                     ? (vi % a->frequency)      /* MODULO: repeat mesh */
-                     : (vi / a->frequency);     /* DIVIDE: per-instance */
+        /* Vertex frequency divisor (instancing). An ordinary array
+         * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
+         * Otherwise the element index is either vertex/freq (DIVIDE: per-instance
+         * data advances once per freq verts) or vertex%freq (MODULO: a mesh
+         * repeats every freq verts). NV4097_SET_FREQUENCY_DIVIDER_OPERATION's
+         * per-attribute bit selects MODULO. DeferredShading's cube rings need
+         * this: the shared cube mesh is MODULO, the per-instance transform in
+         * attrib9 is DIVIDE -- without it attrib9 advanced every vertex and the
+         * instanced cubes drew with garbage transforms (only the baseplate,
+         * which isn't instanced, survived). */
+        u32 ei = vi;
+        if (!rsx_vertex_freq_plain(a->frequency,
+                                   (st->frequency_divider_op >> idx) & 1u)) {
+            static int nofreq = -1;                 /* VP_NOFREQ: instancing kill-switch */
+            if (nofreq < 0) nofreq = getenv("VP_NOFREQ") ? 1 : 0;
+            if (!nofreq)
+                ei = (st->frequency_divider_op & (1u << idx))
+                         ? (vi % a->frequency)      /* MODULO: repeat mesh */
+                         : (vi / a->frequency);     /* DIVIDE: per-instance */
+        }
+
+        /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
+         * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
+         * routing it through cellGcmResolveOffset lets the IO table win for any
+         * offset whose page the IO region also covers. One title's vertex arrays
+         * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
+         * the array was uploaded to VRAM 0xC0004480 but resolved to main
+         * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
+         * collapsed to the origin, while non-indexed geometry whose arrays lie
+         * outside the shadowed pages drew fine. */
+        u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
+        p = vm_base + ((a->offset & 0x80000000u)
+            ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
+            : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
     }
 
-    /* Bit 31 of the vertex-array OFFSET selects the context DMA: 0 = LOCAL
-     * (VRAM), 1 = MAIN (IO-mapped system memory). Resolve LOCAL as local --
-     * routing it through cellGcmResolveOffset lets the IO table win for any
-     * offset whose page the IO region also covers. One title's vertex arrays
-     * sit at offsets like 0x4480, shadowed by its 1MB IO window at 0x11100000:
-     * the array was uploaded to VRAM 0xC0004480 but resolved to main
-     * 0x11104480, which is empty -- so every INDEXED mesh fetched zeros and
-     * collapsed to the origin, while non-indexed geometry whose arrays lie
-     * outside the shadowed pages drew fine. */
-    u32 off = (a->offset & 0x7FFFFFFFu) + ei * a->stride;
-    const u8* p = vm_base + ((a->offset & 0x80000000u)
-        ? cellGcmResolveLocated(0, off)   /* MAIN:  IO offset table          */
-        : cellGcmResolveLocated(1, off)); /* LOCAL: VRAM, never the IO table */
-
     u32 n = a->size ? a->size : 4; if (n > 4) n = 4;
-    switch (a->type) {
+    rsx_decode_array(p, a->type, n, idx, a, out);
+}
+
+static void rsx_decode_array(const u8* p, u32 type, u32 n, int idx, const rsx_vertex_attrib* attr, float out[4])
+{
+    switch (type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
@@ -119,9 +134,9 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     default:
         { static int t = -1; if (t < 0) t = getenv("VTX_TYPEDBG") ? 1 : 0;
           if (t) { static u32 seen = 0;
-              if (!(seen & (1u << (a->type & 31)))) { seen |= 1u << (a->type & 31);
+              if (!(seen & (1u << (type & 31)))) { seen |= 1u << (type & 31);
                   fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
-                          a->type, idx, a->size, a->stride); } } }
+                          type, idx, attr ? attr->size : n, attr ? attr->stride : 0); } } }
         for (u32 k = 0; k < n; k++) out[k] = rsx_rd_bef(p + k * 4);
         break;
     }
@@ -135,4 +150,32 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
     if (n < 4) out[3] = 1.0f;
     if (n < 3) out[2] = 0.0f;
     if (n < 2) out[1] = 0.0f;
+}
+
+/* Prepare layout only. Guest bytes are still loaded on each fetch. */
+void rsx_prepare_nonfloat(const rsx_state* st, rsx_array_layout layout[16])
+{
+    for (int i = 0; i < 16; ++i) {
+        const rsx_vertex_attrib* a = &st->vertex_attribs[i];
+        rsx_array_layout* l = &layout[i];
+        l->stride = 0;
+        if (!a->enabled || !a->stride || a->type == 2 || !a->type || a->type > 7 ||
+            !rsx_vertex_freq_plain(a->frequency, (st->frequency_divider_op >> i) & 1u))
+            continue;
+        l->local = !(a->offset & 0x80000000u);
+        l->base = a->offset & 0x7fffffffu;
+        /* LOCAL is a fixed base plus offset. MAIN may cross an IO page
+         * boundary and still needs a fresh translation per vertex. */
+        if (l->local) l->base = cellGcmResolveLocated(1, l->base);
+        l->stride = a->stride;
+        l->type = a->type;
+        l->size = a->size && a->size <= 4 ? a->size : 4;
+    }
+}
+
+void rsx_fetch_nonfloat(const rsx_array_layout* l, u32 vi, float out[4])
+{
+    u32 address = l->base + vi * l->stride;
+    if (!l->local) address = cellGcmResolveLocated(0, address);
+    rsx_decode_array(vm_base + address, l->type, l->size, 0, NULL, out);
 }

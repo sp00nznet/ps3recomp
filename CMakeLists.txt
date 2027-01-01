@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # 2026 while the project shipped 0.6.x through 0.8.0, so every build printed
 # "ps3recomp runtime v0.3.0" and was believed. v0.9.0 is the first TAGGED one.
 project(ps3recomp_runtime
-    VERSION 0.21.0
+    VERSION 0.22.0
     LANGUAGES C CXX
     DESCRIPTION "ps3recomp - Static recompilation runtime for PS3 games"
 )
@@ -155,6 +155,11 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+option(PS3RECOMP_SPURS_TASK2 "Use the transactional SPURS Task2 backend" OFF)
+if(PS3RECOMP_SPURS_TASK2)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_SPURS_TASK2=1)
+endif()
+
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)
@@ -181,8 +186,28 @@ target_include_directories(ps3recomp_runtime PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+if(WIN32)
+    option(PS3RECOMP_D3D12_XXH3 "Use an installed xxHash header for full D3D12 texture checks" OFF)
+    if(PS3RECOMP_D3D12_XXH3)
+        find_path(PS3RECOMP_XXHASH_INCLUDE_DIR xxhash.h REQUIRED)
+        target_include_directories(ps3recomp_runtime SYSTEM PRIVATE "${PS3RECOMP_XXHASH_INCLUDE_DIR}")
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_XXH3=1)
+        if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND MSVC AND
+           CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_XXH3_AVX512=1)
+            set_property(SOURCE libs/video/rsx_texture_xxh3_avx512.c APPEND PROPERTY COMPILE_OPTIONS -mavx512f)
+        endif()
+    endif()
+endif()
+
 # Platform-specific link libraries
 if(WIN32)
+    option(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER
+        "Reserve 8192 legacy D3D12 draw records instead of 2048 (152 MiB constant uploads)" OFF)
+    if(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_LARGE_DRAW_BUFFER=1)
+    endif()
+
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
         ole32       # COM for WASAPI audio
@@ -550,6 +575,18 @@ if(PS3RECOMP_BUILD_TESTS)
     add_executable(test_log_first tests/test_log_first.c)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
+    # PS3_CLOCK_STEP_CAP's arithmetic (runtime/syscalls/clock_step_cap.h): the
+    # step limit, the 2% creep, the 250 ms bound and the off path, driven with
+    # made-up host times. And the cap-on path's lock discipline: the test also
+    # compiles sys_timer.c in with the host clock faked, so it needs the
+    # runtime's include dir.
+    add_executable(test_clock_step_cap tests/test_clock_step_cap.c)
+    target_include_directories(test_clock_step_cap PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        target_link_libraries(test_clock_step_cap PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME clock_step_cap COMMAND test_clock_step_cap)
 
     # ps3_fma / ps3_fmaf (runtime/ppu/ps3_fma.h) against the CPU's FMA instruction, bit for bit. The test calls the
     # integer functions directly (-mno-fma keeps the platform path off hardware FMA too); skips itself on a CPU without FMA.
@@ -627,6 +664,13 @@ if(PS3RECOMP_BUILD_TESTS)
         set_tests_properties(spu_lockline_wait PROPERTIES TIMEOUT 15)
 
     endif()
+    add_executable(test_d3d12_frame_textures libs/video/tests/test_d3d12_frame_textures.c)
+    add_test(NAME d3d12_frame_textures COMMAND test_d3d12_frame_textures)
+    add_executable(test_d3d12_mip_plan
+        libs/video/tests/test_d3d12_mip_plan.c libs/video/rsx_texture_layout.c)
+    target_include_directories(test_d3d12_mip_plan PRIVATE include)
+    add_test(NAME d3d12_mip_plan COMMAND test_d3d12_mip_plan)
+
     add_executable(test_rsx_present_policy tests/test_rsx_present_policy.c)
     target_include_directories(test_rsx_present_policy PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/libs/video")
@@ -936,6 +980,30 @@ if(UNIX)
                 ps3recomp_msl_translation
                 "-framework Metal" "-framework QuartzCore" "-framework AppKit")
             target_link_options(test_metal_point_size PRIVATE "-Wl,-dead_strip")
+
+            # SET_TRANSFORM_BRANCH_BITS read by the vertex program at run
+            # time, the same way.
+            add_executable(test_metal_vp_branch_bits
+                libs/video/tests/test_metal_vp_branch_bits.m
+                libs/video/rsx_shader_msl.cpp
+                libs/video/rsx_dispatch.c
+                libs/video/rsx_vertex_compact.c
+                libs/video/rsx_texture_layout.c
+                libs/video/rsx_vp_decompiler.c
+                libs/video/rsx_fp_decompiler.c
+                libs/video/rsx_tiling.c
+            )
+            set_source_files_properties(
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_metal_vp_branch_bits.m"
+                PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+            target_include_directories(test_metal_vp_branch_bits PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            )
+            target_link_libraries(test_metal_vp_branch_bits PRIVATE
+                ps3recomp_msl_translation
+                "-framework Metal" "-framework QuartzCore" "-framework AppKit")
+            target_link_options(test_metal_vp_branch_bits PRIVATE "-Wl,-dead_strip")
         endif()
     endif()
 

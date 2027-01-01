@@ -117,5 +117,14 @@ int main(int argc, char** argv)
 
     atomic_store(&gate,1);
     finalize(0x1000);
+
+    /* With 32 workloads those bytes are ready counts 16-31, so the call must
+     * refuse and leave them alone. */
+    assert(cellSpursAttributeInitialize((CellSpursAttribute*)0xB000,2,0,0,0)==0);
+    assert(cellSpursInitializeWithAttribute2((CellSpurs*)0x1000,(CellSpursAttribute*)0xB000)==0);
+    for(u32 w=0;w<17;w+=16) assert((u32)cellSpursRequestIdleSpu(0x1000,w,7)==0x8041080Fu);
+    for(u32 w=0;w<16;w++) assert(vm_read8(0x1000+SPURS_WKL_IDLE2+w)==0);
+    puts("SPURS RequestIdleSpu leaves a 32-workload instance's ready counts alone PASS");
+    finalize(0x1000);
     free(vm_base);return 0;
 }

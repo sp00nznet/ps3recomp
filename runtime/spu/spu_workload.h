@@ -110,7 +110,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
  * oBuffer, unified scratch+stack, cacheBuffer[0..3], all 1024-aligned), fills
  * ioBuffer from the descriptor's input DMA list, builds the context, and runs
  * the lifted entry. `job_desc_size` is the jobchain's sizeJobDescriptor (0 =>
- * assume 256). Returns 0 if the job ran, negative if it could not be staged. */
+ * assume 256). Returns 0 if the job ran, 1 if it ran but an event it sent the
+ * PPU reached no queue, negative if it could not be staged. */
 int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                       uint32_t job_ea, uint32_t job_desc_size);
 
@@ -119,7 +120,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
  * is not persistent (it runs to completion and returns to the manager), and a
  * chain's jobs are ordered by its own NEXT/CALL/RET commands, so the jobchain
  * thread is the right place to run them. Returns 1 if a lifted image matched
- * and ran, 0 if none is registered for this binary. */
+ * and ran, so that the PPU has heard whatever the job had to report; 0 if none
+ * is registered for this binary, it could not be staged, or an event it sent
+ * reached no queue: the caller then reports for it. */
 int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                               uint32_t job_ea, uint32_t job_desc_size);
 
@@ -149,6 +152,10 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
 /* Same, but runs the SPU job on its own detached host thread so the PPU caller
  * is not blocked. Required for persistent SPURS service/worker tasks that loop
  * waiting on PPU-side signals (running them inline deadlocks). */
+/* Explicit identity; shared signature with the pending #848/#883 fixes.
+ * Task2 callers never use the legacy global handoff. */
+int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
+                               uint32_t args_ea, uint32_t taskset_ea, uint32_t taskid);
 int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
                                 uint32_t args_ea);
 

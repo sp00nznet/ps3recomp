@@ -49,6 +49,23 @@ returns. A blocked workload still requires an available physical slot for its
 producer. Instances with all configured SPUs occupied cannot gain capacity by
 creating additional workers.
 
+## A start can be late
+
+On the console an idle SPU takes a ready workload within microseconds, and some
+games count on that without checking. Here the coordinator and the workers are
+host threads that share the cores with everything else. In *Starhawk*, on a
+6-core CPU that it keeps two thirds busy, one start in a hundred took over
+0.1 ms and a few a minute took over 8 ms. Thread priorities shift that, they do
+not rule it out.
+
+*Starhawk*'s PPU writes a semaphore anew as little as 0.15 ms after it released
+the job list that still has to pass it. A late list then waits for good, and the
+game stood still after 6 to 18 minutes. The cure belongs in the port: wait for the SPU
+right before the unsafe store (`ppu_lifter.py --insn-patches` with `call`, see
+TOOLS.md).
+
+## Test
+
 Run `python3 tools/test_spurs_scheduler.py` on a POSIX host. The fixture links
 the real SDK scheduler, policy runner, halt/unwind path, channels, and coherency
 implementation with manufactured policy modules. It checks producer/consumer

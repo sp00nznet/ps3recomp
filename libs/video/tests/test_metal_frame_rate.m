@@ -234,7 +234,11 @@ int main(int argc, char **argv) {
 #endif
    } else {
    /* No rendering thread is running: the title must still update on a stall. */
-   [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.2]];
+   /* A 1 s main-queue timer writes the title, and a busy runner can fire it
+    * late, so wait for the title rather than for a fixed time (#595). */
+   const double deadline=CACurrentMediaTime()+5.0;
+   while (![s_window.title containsString:@"display 0.0 FPS"] && CACurrentMediaTime()<deadline)
+    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
    assert([s_window.title containsString:@"display 0.0 FPS"]);
    assert([s_window.title containsString:@"guest 0.0 FPS"]);
    }

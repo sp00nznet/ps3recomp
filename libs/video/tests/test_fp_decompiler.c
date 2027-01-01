@@ -254,6 +254,18 @@ int main(void)
         check("mrt_alpha_type", hlsl, "PSOutput _rsx_out = _out;");
         check("mrt_alpha_cmp",  hlsl, "if (!(_rsx_out.t0.a > _rsx_alpha_ref)) discard;");
 
+        /* The alpha reference value is read in the colour target's format:
+         * SET_SURFACE_FORMAT 0xB is half float, 0xC and 0xD are float, and the
+         * remaining formats take the low byte as UNORM8. */
+        check_true("alpha_ref_half_fmt",
+                   rsx_fp_alpha_ref(0x3800u, 0xBu) == 0.5f);
+        check_true("alpha_ref_float_fmt",
+                   rsx_fp_alpha_ref(0x3F000000u, 0xCu) == 0.5f &&
+                   rsx_fp_alpha_ref(0x3F800000u, 0xDu) == 1.0f);
+        check_true("alpha_ref_unorm_fmt",
+                   rsx_fp_alpha_ref(0x80u, 0x85u) > 0.50f &&
+                   rsx_fp_alpha_ref(0x80u, 0x85u) < 0.51f);
+
         /* The same program under 16-bit exports: r2 is a plain temp there, so
          * the colour is h0 alone and nothing about the output changes. */
         rsx_fp_decompile(prog, sizeof(prog), CTRL_16BIT, hlsl, sizeof(hlsl));
@@ -297,6 +309,52 @@ int main(void)
         check_true("hash_distinguishes_mrt", hs != hm);
         check_true("hash_stable",
                    hs == rsx_fp_structural_hash(single, sizeof single, seed));
+    }
+
+    /* Test 9b: a program patched where it lies. The analysis is kept per
+     * address, so each answer must be the one a fresh copy of the same bytes
+     * gives: after a new constant, a new instruction and an earlier END. */
+    {
+        u8 prog[64], copy[3][64];
+        rsx_fp_constant_block c;
+        const u64 seed = 1469598103934665603ull;
+        put_word(prog + 0, OPC(0x01) | OUTMASK_ALL);                   /* MOV r0, const */
+        put_word(prog + 4, T_CONST | SWZ_IDENT | EXEC_ALWAYS);
+        put_word(prog + 8, 0);
+        put_word(prog + 12, 0);
+        for (u32 i = 0; i < 4; i++) put_float(prog + 16 + 4 * i, 1.0f);
+        for (u32 at = 32; at < 64; at += 16) {
+            put_word(prog + at, OPC(0x01) | OUTMASK_ALL | INSRC(1) | (at == 48 ? END : 0));
+            put_word(prog + at + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+            put_word(prog + at + 8, 0);
+            put_word(prog + at + 12, 0);
+        }
+        const u64 h0 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_start", h0 && rsx_fp_program_size(prog, sizeof prog) == 64);
+
+        put_float(prog + 16, 2.5f);
+        check_true("patched_constant", rsx_fp_structural_hash(prog, sizeof prog, seed) == h0 &&
+                   rsx_fp_collect_constants(prog, sizeof prog, &c) == 1 &&
+                   c.values[0][0] == 0x40200000u && c.values[0][1] == 0x3F800000u);
+
+        put_word(prog + 48, OPC(0x01) | OUTMASK_ALL | INSRC(2) | END);
+        memcpy(copy[0], prog, sizeof prog);
+        const u64 h1 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_instruction", h1 != h0 && h1 == rsx_fp_structural_hash(copy[0], sizeof prog, seed));
+
+        put_word(prog + 32, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END);
+        memcpy(copy[1], prog, sizeof prog);
+        const u64 h2 = rsx_fp_structural_hash(prog, sizeof prog, seed);
+        check_true("patched_end", rsx_fp_program_size(prog, sizeof prog) == 48 && h2 != h1 &&
+                   h2 == rsx_fp_structural_hash(copy[1], sizeof prog, seed));
+
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);         /* no constant any more */
+        put_word(prog + 16, OPC(0x01) | OUTMASK_ALL | INSRC(1) | END);
+        memcpy(copy[2], prog, sizeof prog);
+        check_true("patched_constant_away", rsx_fp_program_size(prog, sizeof prog) == 32 &&
+                   rsx_fp_collect_constants(prog, sizeof prog, &c) == 0 &&
+                   rsx_fp_structural_hash(prog, sizeof prog, seed) ==
+                       rsx_fp_structural_hash(copy[2], sizeof prog, seed));
     }
 
     /* Test 10: IFE with an else branch. The IFE's SRC1/SRC2 hold the else and
@@ -701,6 +759,27 @@ int main(void)
               "rsx_tex[4].SampleGrad(rsx_samp[4], ((h[3]).zwzz).xy, ((h[2]).zwzz).xy, ((h[3]).xyzw).xy)");
         check("txd_ddx", hlsl, "ddx((h[1]).xyzw)");
         check("txd_gamma_wrap", hlsl, "_rsx_gamma_input(");
+    }
+
+    /* Literal and legacy shaders must not share the b1 contract. */
+    {
+        u8 prog[32] = {0};
+        put_word(prog, OPC(1) | OUTMASK_ALL | INSRC(1) | END);
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        rsx_fp_decompile(prog, 16, CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_absent("literal_alpha", hlsl, "alpha_state");
+        int n = rsx_fp_decompile_legacy_d3d12(prog, 16, CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_true("legacy_count", n == 1);
+        check("legacy_slot", hlsl, "register(b1) { float4 alpha_state : packoffset(c4)");
+        check("legacy_r0", hlsl, "alpha_state.x != 0 && !rsx_alpha_pass(r[0].a)) discard;");
+        check_absent("legacy_literal", hlsl, "fp_constants");
+        put_word(prog, OPC(1) | OUTHALF | OUTMASK_ALL | INSRC(1));
+        put_word(prog + 16, OPC(1) | OUTHALF | OUTREG(4) | OUTMASK_ALL | INSRC(1) | END);
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        rsx_fp_decompile_legacy_d3d12(prog, 32, CTRL_16BIT, hlsl, sizeof(hlsl));
+        check("legacy_mrt", hlsl, "SV_TARGET1");
+        check("legacy_h0", hlsl, "!rsx_alpha_pass(h[0].a)) discard;");
+        check_absent("legacy_not_h4", hlsl, "!rsx_alpha_pass(h[4].a)");
     }
 
     printf("\n===========================================\n");

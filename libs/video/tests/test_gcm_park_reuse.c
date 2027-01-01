@@ -14,11 +14,17 @@
  * the same put, and finds the park standing again: it must wait on it, not
  * resync. Left unpatched past the grace, it still resyncs.
  *
+ * All that is for a park that was the write head. One that never was is a hole
+ * in a command list, for an SPU job to fill: the walker waits for it well past
+ * that grace, and gives it up only after GCM_HOLE_GRACE_MS. Once it has, every
+ * park of this title gets the short grace.
+ *
  * gcc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_park_reuse.c -ffunction-sections
  *   -fdata-sections -Wl,--gc-sections -pthread -o /tmp/test_gcm_park_reuse
  *   (clang on macOS: -Wl,-dead_strip)
  */
+#define GCM_HOLE_GRACE_MS 600ull
 #include "../cellGcmSys.c"
 #include "../rsx_tiling.c"
 #include <stdio.h>
@@ -29,6 +35,7 @@
 int spu_taskset_round_busy(uint32_t* ts, uint32_t* tid) { (void)ts; (void)tid; return 0; }
 uint8_t* vm_base;
 uint64_t ps3_system_time_us(void) { return 0; }   /* sys_timer.c */
+void ps3_clock_frame_mark(void) {}   /* sys_timer.c: flip = frame boundary */
 uint32_t ppu_vm_size;
 int g_resv_store_active;
 uint32_t g_ww_lo, g_ww_hi;
@@ -80,6 +87,7 @@ void rsx_raise_user_cmd(uint32_t arg) { (void)arg; }
 #define IO_SIZE   0x00100000u
 #define CMD_SIZE  0x00010000u
 #define SEG_B     0x00008000u
+#define SEG_C     0x0000A000u
 
 static uint32_t g_heap = 0x00400000u;
 static u32 host_alloc(u32 size, u32 align)
@@ -131,6 +139,8 @@ int main(void)
 
     s_fifo_getoff = 0;
     vm_write32(ctrl + 4, 0);
+    vm_write32(ctrl + 0, park);
+    cellGcm_rsx_process_fifo();
     vm_write32(ctrl + 0, put);
     cellGcm_rsx_process_fifo();
     check(seen_n == 1 && s_fifo_getoff == park, "the walker parks at the end of A");
@@ -155,6 +165,35 @@ int main(void)
     usleep((useconds_t)(GCM_PARK_GRACE_MS * 3u * 1000u));
     cellGcm_rsx_process_fifo();
     check(s_fifo_getoff == put, "an unpatched park past the grace resyncs to put");
+
+    /* The ring goes on at put: a JUMP to C and one more probe. C: a probe, then
+     * a hole that will become the JUMP back. */
+    gw32(IO_ADDR + put, 0x20000000u | SEG_C);
+    const u32 back = put + 4, end = put_probe(back, 2), hole = put_probe(SEG_C, 3);
+    gw32(IO_ADDR + hole, 0x20000000u | hole);
+    vm_write32(ctrl + 0, end);
+    cellGcm_rsx_process_fifo();
+    check(seen_n == 4 && s_fifo_getoff == hole, "the walker stops at the hole in C");
+    usleep((useconds_t)(GCM_PARK_GRACE_MS * 3u * 1000u));
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == hole, "...and still waits for it past the grace of a write-head park");
+    gw32(IO_ADDR + hole, 0x20000000u | back);
+    cellGcm_rsx_process_fifo();
+    check(seen_n == 5 && s_fifo_getoff == end, "the filled hole is followed to put");
+
+    /* Nobody fills this one. */
+    gw32(IO_ADDR + hole, 0x20000000u | hole);
+    s_fifo_getoff = SEG_C;
+    cellGcm_rsx_process_fifo();
+    usleep((useconds_t)((GCM_HOLE_GRACE_MS + 100u) * 1000u));
+    cellGcm_rsx_process_fifo();
+    check(seen_n == 6 && s_fifo_getoff == end, "a hole nobody fills is given up in the end");
+    s_fifo_getoff = SEG_C;
+    cellGcm_rsx_process_fifo();
+    check(seen_n == 7 && s_fifo_getoff == hole, "the next one is waited for");
+    usleep((useconds_t)(GCM_PARK_GRACE_MS * 3u * 1000u));
+    cellGcm_rsx_process_fifo();
+    check(s_fifo_getoff == end, "...but only for the short grace");
 
     printf("[gcm_park_reuse] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     free(vm_base);
