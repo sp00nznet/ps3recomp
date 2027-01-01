@@ -287,6 +287,9 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
             unsup = int(s.split()[0])
     flag = "  <-- UNSUPPORTED" if unsup else ""
     print(f"  {name:40} funcs={funcs:3} unsup={unsup:3} entry=0x{entry:X}{flag}")
+    for line in r.stderr.splitlines():   # the lifter's warnings (a range that cuts code) reach the log
+        if line.startswith("[spu_lifter] warning:"):
+            print("    " + line)
     return {
         "name": name, "prefix": prefix, "base": base, "entry": entry,
         "entry_off": entry_off, "sig": sig.hex(), "size": len(raw),

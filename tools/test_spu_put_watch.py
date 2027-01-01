@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PS3RECOMP_SPU_PUT_WATCH reports exactly the transfers that write the
 watched word (single PUTs, list-element PUTs, SDCRZ), with the right fields,
-and nothing when unset. Synthetic; no game files."""
+and nothing when unset. SPU_PUTLOG lists the writes and no reads, and
+SPU_GETWATCH the reads of a word. Synthetic; no game files."""
 import os
 from pathlib import Path
 import re
@@ -31,14 +32,14 @@ class SpuPutWatchTests(unittest.TestCase):
             cmd.insert(1, '-pthread')
         subprocess.run(cmd, check=True, capture_output=True, text=True)
 
-    def run_fixture(self, watch):
+    def run_fixture(self, watch, var='PS3RECOMP_SPU_PUT_WATCH', tag='[spu-put-watch]'):
         env = {k: v for k, v in os.environ.items() if not k.startswith(('SPU_', 'PS3RECOMP_SPU_'))}
         if watch is not None:
-            env['PS3RECOMP_SPU_PUT_WATCH'] = watch
+            env[var] = watch
         p = subprocess.run([str(self.exe)], capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('OK: put-watch transfers ran', p.stdout)
-        return [line for line in p.stderr.splitlines() if line.startswith('[spu-put-watch]')]
+        return [line for line in p.stderr.splitlines() if line.startswith(tag)]
 
     def test_unset_reports_nothing(self):
         self.assertEqual(self.run_fixture(None), [])
@@ -64,6 +65,15 @@ class SpuPutWatchTests(unittest.TestCase):
 
     def test_other_word_reports_nothing(self):
         self.assertEqual(self.run_fixture('30100'), [])
+
+    def test_putlog_lists_writes_only(self):
+        lines = self.run_fixture('100', 'SPU_PUTLOG', '[putlog]')
+        self.assertEqual(len(lines), 6, '\n'.join(lines))
+        self.assertNotIn('cmd=0x40', '\n'.join(lines))
+
+    def test_getwatch_below_and_above_2gb(self):
+        for word in ('20044', '80020044'):
+            self.assertEqual(len(self.run_fixture(word, 'SPU_GETWATCH', '[getwatch]')), 1, word)
 
 
 if __name__ == '__main__':

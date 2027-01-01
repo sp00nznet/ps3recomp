@@ -138,12 +138,60 @@ static void run_case(const char* name, uint16_t stack_qw, uint16_t scratch_qw)
         fprintf(stderr, "  $sp=0x%05X cacheBuffer[0]=0x%05X\n", g_sp, g_cache_ls);
 }
 
+/* Exercise two consecutive contexts. The second job must not inherit an
+ * unwritten local-store byte from its predecessor. */
+static unsigned staged;
+static void check_staging(spu_context* ctx)
+{
+    uint32_t desc = ctx->gpr[4]._u32[0];
+    uint32_t io = ls_get32(ctx, ctx->gpr[3]._u32[0]);
+    CHECK(io != 0 && ls_get32(ctx, io) == 0x76540000u + staged);
+    CHECK(ctx->ls == ctx->ls_store);
+    CHECK(!memcmp(ctx->ls, g_guest_mem + BIN_EA, BIN_SIZE - 16 * staged));
+    if (staged) CHECK(ls_get32(ctx, BIN_SIZE - 16) == 0);
+    CHECK(ls_get32(ctx, 0x80) == 0x12340000u + staged);
+    CHECK(ls_get32(ctx, desc + 0x70) == 0x87650000u + staged);
+    CHECK(ls_get32(ctx, 0x30000) == 0);
+    memset(ctx->ls + 0x30000, 0xa5, 4);
+    ++staged;
+}
+
+static void run_staging(void)
+{
+    TEST("fresh job local store and staged binary/descriptor");
+    for (unsigned i = 0; i < 2; ++i) {
+        build_job(0, 0);
+        put16(JOB_EA + 0x0A, 8); /* one input DMA entry, no cache entries */
+        put32(JOB_EA + 0x14, 16);
+        put32(JOB_EA + 0x24, 0);
+        put32(JOB_EA + 0x30, 16);
+        put32(CACHE_EA, 0x76540000u + i);
+        /* The shorter second binary must not inherit the previous tail. */
+        put16(JOB_EA + 0x08, (BIN_SIZE >> 4) - i);
+        put32(BIN_EA + BIN_SIZE - 16, 0xfeed1234u);
+        put32(BIN_EA + 0x80, 0x12340000u + i);
+        put32(JOB_EA + 0x70, 0x87650000u + i);
+        CHECK(spu_run_spurs_job(check_staging, 7, JOB_EA, 256) == 0);
+        CHECK(staged == i + 1);
+    }
+}
+
 int main(void)
 {
     run_case("default stack (sizeStack 0)", 0, 0);
     run_case("explicit stack, no scratch", 0x100, 0);
     run_case("stack and scratch", 0x80, 0x40);
 
+    TEST("reject empty and oversized images before staging");
+    build_job(0, 0);
+    g_ran = 0;
+    put16(JOB_EA + 0x08, 0);
+    CHECK(spu_run_spurs_job(job_entry, 7, JOB_EA, 256) == -1);
+    CHECK(!g_ran);
+    put16(JOB_EA + 0x08, (SPU_LS_SIZE >> 4) + 1);
+    CHECK(spu_run_spurs_job(job_entry, 7, JOB_EA, 256) == -1);
+    CHECK(!g_ran);
+    run_staging();
     printf("spurs job stack: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

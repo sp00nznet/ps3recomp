@@ -682,6 +682,32 @@ static inline void ppu_vstu4(void* v, const uint32_t in[4]) {
     for (int i = 0; i < 4; i++) { uint32_t b = ppu_vbswap32(in[i]); memcpy(p + i*4, &b, 4); }
 }
 
+/* vperm: each selector byte picks one byte of a:b. One shuffle per source with
+ * SSSE3 (build the generated code with -mssse3 or -march=x86-64-v2, which also
+ * turns the lane swaps above into single shuffles); d may alias a source. */
+#ifdef __SSSE3__
+#include <tmmintrin.h>
+#endif
+static inline void ppu_vperm(void* d, const void* a, const void* b, const void* c) {
+#ifdef __SSSE3__
+    const __m128i s = _mm_and_si128(_mm_loadu_si128((const __m128i*)c), _mm_set1_epi8(0x1F));
+    /* pshufb writes 0 where the selector's top bit is set */
+    const __m128i ra = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)a),
+                                        _mm_add_epi8(s, _mm_set1_epi8(0x70)));
+    const __m128i rb = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)b),
+                                        _mm_sub_epi8(s, _mm_set1_epi8(0x10)));
+    _mm_storeu_si128((__m128i*)d, _mm_or_si128(ra, rb));
+#else
+    const uint8_t *pa = (const uint8_t*)a, *pb = (const uint8_t*)b, *pc = (const uint8_t*)c;
+    uint8_t tmp[16];
+    for (int i = 0; i < 16; i++) {
+        uint8_t sel = pc[i] & 0x1F;
+        tmp[i] = (sel < 16) ? pa[sel] : pb[sel - 16];
+    }
+    memcpy(d, tmp, 16);
+#endif
+}
+
 /* The guest timebase (mftb/mftbu): one global monotonic clock scaled to the
  * PS3's 79.8 MHz, provided by the runtime (runtime/syscalls/sys_timer.c). */
 #ifdef __cplusplus
@@ -3227,15 +3253,8 @@ class PPULifter:
             va = int(ops[1][1:])
             vb = int(ops[2][1:])
             vc = int(ops[3][1:])
-            return (f"{{ uint8_t* a = (uint8_t*)&ctx->vr[{va}]; "
-                    f"uint8_t* b = (uint8_t*)&ctx->vr[{vb}]; "
-                    f"uint8_t* c = (uint8_t*)&ctx->vr[{vc}]; "
-                    f"uint8_t* d = (uint8_t*)&ctx->vr[{vd}]; "
-                    f"uint8_t tmp[16]; "
-                    f"for (int i = 0; i < 16; i++) {{ "
-                    f"uint8_t sel = c[i] & 0x1F; "
-                    f"tmp[i] = (sel < 16) ? a[sel] : b[sel - 16]; }} "
-                    f"memcpy(d, tmp, 16); }}")
+            return (f"ppu_vperm(&ctx->vr[{vd}],&ctx->vr[{va}],"
+                    f"&ctx->vr[{vb}],&ctx->vr[{vc}]);")
 
         # VMX splat (vspltw, vsplth, vspltb) — duplicate one element across vector
         if mn == "vspltw":

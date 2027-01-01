@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
 #include "ps3emu/ps3_trace.h"   /* PS3RECOMP_TRACE: one span per job */
@@ -152,7 +153,7 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
 #  define SPURS_JOB_TLS __thread
 #endif
 SPURS_JOB_TLS uint32_t g_spurs_job_mbox, g_spurs_job_mbox_intr;
-/* The command this job ran, read from its own command block. Only a query
+/* The command for a valid reply, or zero when there is no reply. Only a query
  * expects an answer back through the completion event. */
 SPURS_JOB_TLS uint32_t g_spurs_job_cmd;
 SPURS_JOB_TLS int g_spurs_job_mbox_valid;
@@ -206,8 +207,20 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     /* The whole job: DMA in, the run, DMA out. Its run and waits nest inside. */
     PS3_TRACE_SCOPE(PS3_TR_SPU_JOB, job_ea, (uint32_t)image_id);
 
-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
-    if (!ls) return -1;
+    /* Stage directly into the context's zero-initialized local store. */
+    spu_context ctx;
+#ifdef PS3RECOMP_SPURS_SKIP_IMAGE_CLEAR
+    /* size_bin was validated above. The immediately following copy defines
+     * exactly this prefix. All non-image bytes retain context_init semantics. */
+    memset(&ctx, 0, offsetof(spu_context, ls_store));
+    size_t end_image = offsetof(spu_context, ls_store) + size_bin;
+    memset((unsigned char *)&ctx + end_image, 0, sizeof(ctx) - end_image);
+    ctx.ls = ctx.ls_store;
+    ctx.status = SPU_STATUS_STOPPED;
+#else
+    spu_context_init(&ctx, 0);
+#endif
+    uint8_t* ls = ctx.ls;
 
     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
     memcpy(ls, vm_base + ea_bin, size_bin);
@@ -395,10 +408,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     }
 
     /* ---- enter the job -------------------------------------------------- */
-    spu_context ctx;
-    spu_context_init(&ctx, 0);
     ctx.image_id = image_id;
-    memcpy(ctx.ls, ls, SPU_LS_SIZE);
     /* SPU stack grows down. A function saves its link register in its
      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
      * above $sp. The cache buffers start right at stack_top: with $sp at
@@ -462,8 +472,15 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     g_spurs_job_mbox_intr = spu_channel_has_data(&ctx.ch_out_intr_mbox)
                           ? ctx.ch_out_intr_mbox.value : 0;
     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
-    { uint32_t _cb = g32(job_ea + 0x4C);
-      g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
+    /* Only classify a command when there is a reply to forward. Other jobs
+     * may use this descriptor field for data that is not a command pointer.
+     * Clear TLS so the preceding job cannot leave a stale classification.
+     * Keep the existing validity rule, including interrupt-only replies. */
+    g_spurs_job_cmd = 0;
+    if (g_spurs_job_mbox_valid) {
+        uint32_t cb = g32(job_ea + 0x4C);
+        g_spurs_job_cmd = cb ? (g32(cb) >> 16) : 0;
+    }
     { static int s_t = -1; if (s_t < 0) s_t = ps3_env_once("SPURS_JOB_MBOX") ? 1 : 0;
       static int n = 0;
       if (s_t && PS3_LOG_FIRST(n, 16) && g_spurs_job_mbox_valid)
@@ -490,6 +507,5 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
     spu_mfc_release(&ctx);
     spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
     { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
-    free(ls);
     return 0;
 }
