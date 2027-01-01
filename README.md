@@ -528,6 +528,11 @@ the SPU helpers. The changes that are on by default are marked below.*
 - **The SPURS coordinator cannot sleep through a request.** One that arrived
   just as it fell asleep woke nobody and waited for the next timed pass, for up
   to 4 ms with every SPU idle.
+- **A SPURS job chain no longer invents completion events.** Before SPU events
+  were delivered, the walker sent one of its own for every finished job. Jobs
+  have sent theirs for a while now, so a title heard about each job twice and
+  reused memory that a job was still working on. Wwise audio froze *Tornado
+  Outbreak* this way. The stand-in now only covers a job that could not report.
 - **Vector, byte-reversed and `dcbz` stores respect SPU reservations.** They
   wrote past the lock-line lock, so an SPU could put the old bytes back. Also a
   lifter change: re-lift to get it.
@@ -538,6 +543,12 @@ the SPU helpers. The changes that are on by default are marked below.*
   is 512 MB). *Starhawk* writes an index buffer's address where the offset
   belongs; we read the game's own code as indices and drew giant triangles in
   every second frame. Every renderer.
+- **A flip to a shrunken copy shows the finished frame** (shared draw engine).
+  *Tornado Outbreak* draws at 2560x1440 and scales the result into its display
+  buffer; we presented whatever was being drawn at that moment.
+- **A vertex colour set to all zeros is transparent**, not opaque black (shared
+  draw engine and D3D12 live draw). Zeros used to read as "never written".
+  *Tornado Outbreak*'s level-up effect blacked out the screen for good.
 - **The picture ends where the video mode does.** A display buffer can be taller
   than the mode. *Starhawk* registers 1280x768 in 720p, and all 768 lines were
   squeezed into the window (Vulkan; Metal still does it).
