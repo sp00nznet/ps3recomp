@@ -3371,7 +3371,10 @@ static u32 sink_bind_vertex_textures(
  * named after the pass count, and the capture runs on across presents until
  * RSX_ENGINE_PASS_DUMP_MAX passes (default 64). RSX_ENGINE_PASS_DUMP_DRAWS=1
  * also writes one line per draw to <dir>/draws.txt: its pipeline, colour
- * mask, blend, depth state and the textures it samples.
+ * mask, blend, depth state, the textures it samples, its fragment program,
+ * its vertex streams and its index array, with a hash of the program, of the
+ * vertex constants and of each stream's first 64 bytes (two frames of a
+ * double-buffered title compare by those, not by address).
  *
  * The question it answers is which pass of a multi-pass frame first comes out
  * wrong. */
@@ -3619,8 +3622,30 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
             if (!(tex_mask & (1u << u))) continue;
             rsx_dsp_texture t;
             eng_get_texture(u, &t);
-            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u m%u p%u", u, t.location, t.offset,
-                    t.format & 0xFFu, t.width, t.height, t.mipmaps, t.pitch);
+            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u m%u p%u w%X l%X s%X", u, t.location, t.offset,
+                    t.format & 0xFFu, t.width, t.height, t.mipmaps, t.pitch, t.wrap, t.control0, t.filter);
+        }
+        const u8* fp = NULL;
+        u32 fp_size = 0;
+        eng_guest_programs(NULL, NULL, &fp, &fp_size);
+        fprintf(s_pd.draws_log, " fp 0x%08X#%08X vc#%08X", rsx_dsp_reg(&g.rsx, 0x08E4),
+                (u32)eng_fnv1a(fp, fp_size, 0), (u32)eng_fnv1a(g.rsx.constants, sizeof g.rsx.constants, 0));
+        for (u32 a = 0; a < 16; a++) {
+            rsx_dsp_vertex_attr v;
+            rsx_dsp_get_vertex_attr(&g.rsx, a, &v);
+            if (!v.type || !v.size) continue;
+            const u32 at = v.offset + rsx_dsp_vertex_data_base_offset(&g.rsx);
+            const u8* p = eng_guest_ptr(NULL, v.location, at, 64);
+            fprintf(s_pd.draws_log, " a%u %u:0x%08X/%u %ux%u#%08X", a, v.location, at, v.stride, v.type, v.size,
+                    p ? (u32)eng_fnv1a(p, 64, 0) : 0u);
+        }
+        if (dc.n_idx) {
+            rsx_dsp_index_array ia;
+            rsx_dsp_get_index_array(&g.rsx, &ia);
+            u32 n = 0;
+            for (u32 b = 0; b < dc.n_idx; b++) n += dc.idx[b].count;
+            fprintf(s_pd.draws_log, " idx %u:0x%08X/u%u n%u", ia.location, ia.offset,
+                    ia.is_u32 ? 32u : 16u, n);
         }
         fprintf(s_pd.draws_log, "\n");
     }
