@@ -3107,18 +3107,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * which is the macOS path under PS3RECOMP_RSX_ENGINE=dispatch.
                  * It wants the raw method with its subchannel bits for the
                  * same reason the live engine does, and masks them itself. */
-                if (wdiag) { static int eng = -1;
+                if (wdiag) { static int eng = -1, fixed = -1;
                   if (eng < 0) eng = rsx_draw_engine_enabled();
-#ifdef PS3RECOMP_GCM_FIXED_SUBCHANNELS
-                  /* Only opt in for a known FIFO layout. 2D offsets alias
-                   * NV4097 state, but other titles bind 3D to different slots.
-                   * Keep the full driver method range in either layout. */
-                  u32 method = (subch << 13) | m;
-                  if (eng && (!subch || (subch == 1 && !s1_2d) || method >= 0xe000u))
-                      rsx_draw_engine_method(method, vm_read32(dea)); }
-#else
-                  if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
-#endif
+                  /* PS3RECOMP_GCM_FIXED_SUBCHANNELS=1, only for a known FIFO
+                   * layout: 2D offsets alias NV4097 state, but other titles
+                   * bind 3D to different slots. Keep the full driver method
+                   * range in either layout. */
+                  if (fixed < 0) { const char* e = getenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS"); fixed = e ? atoi(e) : 0; }
+                  const u32 full = (subch << 13) | m;
+                  if (eng && (!fixed || !subch || (subch == 1 && !s1_2d) || full >= 0xE000u))
+                      rsx_draw_engine_method(full, vm_read32(dea)); }
 
                 /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                  * for any run, live engine or not, so the method stream and the

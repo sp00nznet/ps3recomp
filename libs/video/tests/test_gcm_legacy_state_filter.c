@@ -5,6 +5,10 @@
  * gcm_legacy_method_has_effect). Subchannel 1 (not 2D by default) reaches
  * rsx_state the same way and is filtered the same way.
  *
+ * The draw engine is handed every subchannel, as some titles bind 3D to another
+ * one (argument "subchannels"); PS3RECOMP_GCM_FIXED_SUBCHANNELS=1 (argument
+ * "fixed") keeps 2D words, whose offsets alias 3D state, from it.
+ *
  * cc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_legacy_state_filter.c
  *   -ffunction-sections -fdata-sections -Wl,-dead_strip -o /tmp/test_gcm_legacy_state_filter
@@ -39,7 +43,7 @@ void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
 void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
 void rsx_state_init(rsx_state* state) { (void)state; }
 /* What the walker hands rsx_state, and the switches that decide it. */
-static u32 legacy_seen[64], legacy_n;
+static u32 legacy_seen[64], legacy_n, engine_seen[64], engine_n;
 static int engine_on;
 static rsx_backend* vtable;
 int  rsx_process_method(rsx_state* state, u32 method, u32 data)
@@ -49,7 +53,8 @@ rsx_backend* rsx_get_backend(void) { return vtable; }
 /* The walker hands vertex-program runs here (#554). */
 int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
 { (void)state; (void)method; (void)src; (void)count; return 0; }
-void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+void rsx_draw_engine_method(u32 method, u32 arg)
+{ (void)arg; if (engine_n < 64) engine_seen[engine_n++] = method; }
 void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
 void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
@@ -122,11 +127,30 @@ static int seen_exactly(const u32* want, u32 n)
     return 1;
 }
 
+/* What the draw engine gets of a 2D surface pitch (0x0304 on subchannel 3:
+ * alpha test enable in 3D) between a 3D method and a driver one. */
+static void check_engine(u32 ctrl, int fixed)
+{
+    static const u32 words[] = { (1u << 18) | 0x0A74u, 1, (1u << 18) | 0x6304u, 1, (1u << 18) | 0xE944u, 1 };
+    for (u32 i = 0; i < 6; i++) gw32(IO_ADDR + i * 4, words[i]);
+    engine_on = 1;
+    vm_write32(ctrl + 0, sizeof words);
+    cellGcm_rsx_process_fifo();
+    if (fixed)
+        check(engine_n == 2 && engine_seen[0] == 0x0A74u && engine_seen[1] == 0xE944u,
+              "fixed subchannels: the draw engine gets no 2D words");
+    else
+        check(engine_n == 3 && engine_seen[0] == 0x0A74u && engine_seen[1] == 0x6304u && engine_seen[2] == 0xE944u,
+              "the draw engine gets every subchannel");
+}
+
 int main(int argc, char** argv)
 {
     /* "trace": run under RSX_TRACE, which must keep the full stream. */
     const int trace = argc > 1 && strcmp(argv[1], "trace") == 0;
+    const int fixed = argc > 1 && strcmp(argv[1], "fixed") == 0;
     if (trace) setenv("RSX_TRACE", "1", 1); else unsetenv("RSX_TRACE");
+    if (fixed) setenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS", "1", 1); else unsetenv("PS3RECOMP_GCM_FIXED_SUBCHANNELS");
     setvbuf(stdout, NULL, _IONBF, 0);
     const uint32_t vm_size = ppu_hle_inject_base + 0x10000u;
     vm_base = (uint8_t*)calloc(1, vm_size);
@@ -135,6 +159,9 @@ int main(int argc, char** argv)
     u32 ctx_out = host_alloc(4, 4);
     (void)cellGcmSetupContext(ctx_out, CMD_SIZE, IO_SIZE, IO_ADDR, host_alloc, host_w32);
     const uint32_t ctrl = (uint32_t)(uintptr_t)cellGcmGetControlRegister();
+
+    /* On its own: the walker looks for a draw engine once. */
+    if (argc > 1 && !trace) { check_engine(ctrl, fixed); return fails; }
 
     engine_on = 0; vtable = NULL; walk(ctrl);
     check(seen_exactly(bare, N_METHODS), "without the draw engine every method reaches rsx_state");
