@@ -243,7 +243,7 @@ def module_seeds(raw, base=BASE):
     return inside
 
 
-def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
+def lift_module(raw, name, outdir, tmp_elf, flags, code_end=None,
                 base=BASE):
     """Lift one module image at `base` into <outdir>/<name>/. Returns its
     manifest entry, or None if the lifter failed. `base` is the LS address the
@@ -262,12 +262,10 @@ def lift_module(raw, name, outdir, tmp_elf, merge_chunks, code_end=None,
 
     cmd = [sys.executable, LIFTER, "--auto-functions", tmp_elf, "--base", hex(base),
            "--symbol-prefix", prefix, "-o", outsub,
-           "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"]
+           "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h", *flags]
     end = code_end or CODE_END.get(name)
     if end:
         cmd += ["--code-end", hex(end)]
-    if merge_chunks:
-        cmd += ["--merge-chunks"]
     inside = module_seeds(raw, base)
     if code_end:
         inside = [a for a in inside if int(a, 0) < code_end]
@@ -352,7 +350,12 @@ def main():
                     help="Pass --merge-chunks to spu_lifter.py: each run of chunks "
                          "between call targets becomes one C function with gotos "
                          "instead of chunks linked by trampolines.")
+    ap.add_argument("--local-regs", action="store_true",
+                    help="Pass --local-regs to spu_lifter.py: loops without calls and "
+                         "channel operations keep their registers in C locals.")
     args = ap.parse_args()
+    args.lift_flags = [f"--{f}" for f in ("merge-chunks", "local-regs")
+                       if getattr(args, f.replace("-", "_"))]
     OUTDIR  = args.out
     register_c = args.register or os.path.join(OUTDIR, "jobmods_register.c")
 
@@ -370,7 +373,7 @@ def main():
     for path in mods:
         raw = open(path, "rb").read()
         name = os.path.splitext(os.path.basename(path))[0]         # jobmod_<sha>_e<entry>
-        m = lift_module(raw, name, OUTDIR, tmp_elf, args.merge_chunks,
+        m = lift_module(raw, name, OUTDIR, tmp_elf, args.lift_flags,
                         base=module_base(raw))
         if m:
             manifest.append(m)
@@ -405,7 +408,7 @@ def lift_engine_elf(args, register_c):
         if code_end is None:
             print(f"  SKIP {name}: no reachable code", file=sys.stderr)
             continue
-        m = lift_module(raw, name, args.out, tmp_elf, args.merge_chunks, code_end)
+        m = lift_module(raw, name, args.out, tmp_elf, args.lift_flags, code_end)
         if not m:
             continue
         m.update(ea=eas[0], eas=eas, code_end=code_end)

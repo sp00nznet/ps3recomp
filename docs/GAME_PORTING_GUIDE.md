@@ -605,19 +605,21 @@ run of chunks between call targets as one C function, for speed; every chunk
 stays registered for indirect entry.
 
 **Speed.** A title often spends most of its time in a few dozen SPU loops. Three
-choices make lifted SPU code faster and change no result (clang on x86-64; the
-numbers are for 26 loops that take half of Twisted Metal's CPU time, run on
-states captured from the game):
+choices make lifted SPU code faster and change no result (clang on x86-64):
 
 - `--local-regs` (`spu_lifter.py`, `build_spu_workloads.py`, `lift_jobmods.py`)
-  keeps the registers of a loop in C locals instead of `ctx->gpr[]`. Functions
-  without a loop, and those that call or use a channel, stay as they were.
+  keeps the registers of a loop in C locals instead of `ctx->gpr[]`, between the
+  places that need them in the context (calls, channel operations).
 - `SPU_FLOAT_RZ=1` at run time makes a single-precision operation one host
   instruction and a check. If the port always runs with it, also compile the
   lifted SPU sources with `-DPS3RECOMP_SPU_RZ_FIRST=1`, which inlines only that
-  form. With both, the loops take 0.73 of the time; with `--local-regs` alone 0.84.
+  form.
 - `-DSPU_LS_PROBES=0` for the lifted SPU sources drops the local-store
-  diagnostics (0.71 with all three).
+  diagnostics.
+
+In a level of Twisted Metal, switching between lifts in one running game:
+`--local-regs` with `PS3RECOMP_SPU_RZ_FIRST` gave 16.0 fps instead of 13.7;
+leaving out the diagnostics gave 2 to 3 percent more, `--merge-chunks` nothing.
 
 Compile them for AVX2 and FMA (`-mavx2 -mfma`, `/arch:AVX2`) if the port may ask
 for such a CPU.
