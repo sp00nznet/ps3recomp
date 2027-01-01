@@ -509,6 +509,70 @@ def compute_link_returns(insns, bounds) -> set:
 
 
 
+_GPR = re.compile(r"ctx->gpr\[(\d+)\]")
+_GPR_SET = re.compile(r"ctx->gpr\[(\d+)\] = ")
+_GOTO = re.compile(r"goto (loc_[0-9A-F]+);")
+_LS_ACCESS = re.compile(r"\bspu_ls_(?:read|write)128\(ctx, ")
+_WAY_OUT = re.compile(r"\breturn;|\bSPU_(?:DIRECT|RET|RET_REG)\(")
+
+
+def localize_registers(lines: list[str]) -> list[str]:
+    """A function body with the registers of its loops in C locals (--local-regs).
+
+    A store to ctx->gpr[] has to reach memory; a local stays in a host register for as long as
+    the loop runs. A region spans the loops between two statements that need the registers in
+    ctx (a call, a channel operation, anything else that may look at the context). The locals
+    are loaded where control enters the region and stored back wherever it leaves.
+    """
+    def needs_ctx(s):
+        return "ctx" in _LS_ACCESS.sub("(", _GPR.sub("", s)) and (
+            "host_depth++" in s or not _WAY_OUT.search(s) or ("{" not in s and s.startswith("if")))
+
+    def leave(line, store):             # store back before the jump or the return of this line
+        if "{" in line:
+            at = line.index("{") + 1
+            return f"{line[:at]} {store}{line[at:].lstrip()}"
+        head, jump = re.match(r"(\s*(?:if \(.*\) )?)(.*)", line).groups()
+        return f"{head}{{ {store}{jump} }}"
+
+    label_at = {l.strip()[:-1]: i for i, l in enumerate(lines) if l.startswith("loc_")}
+    gotos = [(i, t) for i, l in enumerate(lines) for t in _GOTO.findall(l) if t in label_at]
+    cuts = [-1] + [i for i, l in enumerate(lines) if needs_ctx(l.strip())] + [len(lines)]
+    out, done, declared = [], 0, set()
+    for before, after in zip(cuts, cuts[1:]):
+        loops = [(label_at[t], i) for i, t in gotos if before < label_at[t] <= i < after]
+        if not loops:
+            continue
+        lo, hi = min(l for l, _ in loops), max(i for _, i in loops) + 1
+        text = "\n".join(lines[lo:hi])
+        used = sorted({int(r) for r in _GPR.findall(text)})
+        load = "    " + " ".join(f"r{r} = ctx->gpr[{r}];" for r in used)
+        store = "".join(f"ctx->gpr[{r}] = r{r}; " for r in sorted({int(r) for r in _GPR_SET.findall(text)}))
+        entered = {t for i, t in gotos if not lo <= i < hi}
+        declared |= set(used)
+        out += lines[done:lo]
+        for i in range(lo, hi):
+            line = lines[i]
+            name = line.strip()[:-1]
+            if name in label_at:
+                if i > lo and name in entered:
+                    out.append(f"    goto {name}_in;")
+                if i == lo or name in entered:
+                    out += [line, load]
+                out.append(f"{name}_in:")
+                continue
+            away = [t for t in _GOTO.findall(line) if not lo <= label_at.get(t, -1) < hi]
+            local = _GPR.sub(r"r\1", line)
+            if away or _WAY_OUT.search(line):
+                local = leave(local, store)
+            out.append(_GOTO.sub(lambda g: g[0] if g[1] in away else f"goto {g[1]}_in;", local))
+        out.append(f"    {store}".rstrip())
+        done = hi
+    if not declared:
+        return lines
+    return ["    u128 " + ", ".join(f"r{r}" for r in sorted(declared)) + ";"] + out + lines[done:]
+
+
 # lv2 stop-and-signal syscalls that resume at the next instruction (the same
 # set as find_spu_functions.LV2_RESUMING_STOPS, which decides function extents).
 LV2_RESUMING_STOPS = {0x100, 0x110, 0x111}
@@ -522,6 +586,7 @@ class SPULifter:
         self.fall_off_exits: list = []      # (start, end) of functions given the dispatcher exit
         self.image_name = prefix.rstrip("_") or "image"   # names the image in fall-off warnings
         self.trace = trace
+        self.local_regs = False             # --local-regs, see localize_registers()
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -628,6 +693,8 @@ class SPULifter:
                     "    spu_halt(ctx); return;",
                 ]
 
+        if self.local_regs:
+            func.body_lines = localize_registers(func.body_lines)
         self.functions.append(func)
         return func
 
@@ -1313,6 +1380,11 @@ def main() -> None:
                         "by trampolines. Every chunk is still emitted and "
                         "registered on its own for indirect entry, so this only "
                         "changes speed, not which code can be reached.")
+    p.add_argument("--local-regs", action="store_true",
+                   help="Keep the registers of loops in C locals, so that the compiler can "
+                        "hold them in host registers while a loop runs (not across calls and "
+                        "channel operations). With --merge-chunks it covers loops of several "
+                        "chunks too. Changes speed only.")
     p.add_argument("--reloc", action="store_true",
                    help="Position-independent code the title places at a different LS "
                         "address per load: lift once at --base, and offset every "
@@ -1444,6 +1516,7 @@ def main() -> None:
 
     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
     lifter.reloc = args.reloc
+    lifter.local_regs = args.local_regs
     if not args.symbol_prefix and args.input:   # name the image in the fall-off warnings
         lifter.image_name = os.path.basename(args.input)
     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)

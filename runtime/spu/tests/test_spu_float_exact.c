@@ -1,14 +1,15 @@
-/* spu_fa/fs/fm/fma/fms/fnms (the NEON, AVX2 or scalar form this build selects) against the exact
+/* spu_fa/fs/fm/fma/fms/fnms and the compares (the NEON, AVX2 or scalar form this build selects) against the exact
  * per-lane references (spu_*_ref: integer arithmetic, one truncation) -- every lane must match
- * bit for bit. Three passes:
+ * bit for bit. Four passes:
  *  1. classes: a word set with every biased exponent 0..255, both signs and edge fractions (0, 1,
  *     2, half, all-ones, ...); fa/fs/fm over every pair of it, so every exponent pair and gap,
- *     zero and denormal pattern and extended-range word meets every other;
+ *     zero and denormal pattern and extended-range word meets every other (the compares too);
  *  2. fma/fms/fnms over every triple of biased exponents (16.7M), fractions drawn per lane from
  *     the edge set or at random;
  *  3. random vectors from a mix of generators aimed at the hard spots: results near 2^-126 and
  *     2^128, cancellation in fa/fs and fma (z close to -x*y), fma sums rounded onto a 24-bit
- *     boundary, wide exponent gaps, zeros of every kind, extended-range words, raw words.
+ *     boundary, wide exponent gaps, zeros of every kind, extended-range words, raw words;
+ *  4. csflt/cuflt at every scale, over integers of every magnitude.
  * Build (arm64; x86 with -msse4.1 for the SSE4.1 form, or -mavx2 -mfma for the AVX2 form):
  *   cc -O2 -I runtime/spu -I include runtime/spu/tests/test_spu_float_exact.c -lm -o t && ./t [scale]
  * On x86 also with -mavx2 alone (the fma's double form) and with -msse4.1 alone (the scalar forms
@@ -31,7 +32,8 @@ static const uint32_t k_frac[] = { 0x000000u, 0x000001u, 0x000002u, 0x400000u, 0
 #define NFRAC (sizeof k_frac / sizeof k_frac[0])
 
 static long s_bad, s_lanes;
-static const char* const k_ops[6] = { "fa", "fs", "fm", "fma", "fms", "fnms" };
+#define NOPS 10
+static const char* const k_ops[NOPS] = { "fa", "fs", "fm", "fma", "fms", "fnms", "fceq", "fcgt", "fcmeq", "fcmgt" };
 
 static void run(int op, u128 a, u128 b, u128 c)
 {
@@ -42,7 +44,11 @@ static void run(int op, u128 a, u128 b, u128 c)
     case 2:  got = spu_fm(a, b);      ref = spu_fm_ref(a, b); break;
     case 3:  got = spu_fma(a, b, c);  ref = spu_fma_ref(a, b, c); break;
     case 4:  got = spu_fms(a, b, c);  ref = spu_fms_ref(a, b, c); break;
-    default: got = spu_fnms(a, b, c); ref = spu_fnms_ref(a, b, c); break;
+    case 5:  got = spu_fnms(a, b, c); ref = spu_fnms_ref(a, b, c); break;
+    case 6:  got = spu_fceq(a, b);    ref = spu_fceq_ref(a, b); break;
+    case 7:  got = spu_fcgt(a, b);    ref = spu_fcgt_ref(a, b); break;
+    case 8:  got = spu_fcmeq(a, b);   ref = spu_fcmeq_ref(a, b); break;
+    default: got = spu_fcmgt(a, b);   ref = spu_fcmgt_ref(a, b); break;
     }
     s_lanes += 4;
     for (int i = 0; i < 4; i++)
@@ -118,13 +124,13 @@ static __attribute__((noinline)) int all_passes(long scale, const char* mode)
     s_bad = 0; s_lanes = 0;
     printf("test_spu_float_exact: FPCR %s\n", mode);
 
-    /* pass 1: every pair of the class words for fa, fs, fm */
+    /* pass 1: every pair of the class words for fa, fs, fm and the compares */
     static uint32_t cls[256 * NFRAC * 2];
     int n = 0;
     for (uint32_t e = 0; e < 256; e++)
         for (unsigned f = 0; f < NFRAC; f++)
             for (uint32_t sg = 0; sg < 2; sg++) cls[n++] = word(sg, e, k_frac[f]);
-    for (int op = 0; op < 3; op++)
+    for (int op = 0; op < NOPS; op = op == 2 ? 6 : op + 1)
         for (int i = 0; i < n; i++) {
             u128 a, b, c; memset(&c, 0, 16);
             for (int j = 0; j < n; j += 4) {
@@ -162,9 +168,28 @@ static __attribute__((noinline)) int all_passes(long scale, const char* mode)
             /* mostly one generator per vector, sometimes one per lane */
             gen_lane((it & 0x30) ? kind : (int)(rnd32() % 10), &a._u32[k], &b._u32[k], &c._u32[k]);
         }
-        run((int)((it / 10) % 6), a, b, c);
+        run((int)((it / 10) % NOPS), a, b, c);
     }
     printf("test_spu_float_exact: pass 3 (random): %ld lanes, %ld mismatches\n", s_lanes - lanes2, s_bad);
+
+    /* pass 4: integers to floats */
+    const long lanes3 = s_lanes;
+    for (int i8 = 0; i8 < 256; i8++)
+        for (int it = 0; it < 4096; it++) {
+            u128 a, got, ref;
+            for (int k = 0; k < 4; k++) {
+                const uint32_t v = it < 256 ? (1u << (it & 31)) + (uint32_t)k - 2u : rnd32() >> (rnd32() & 31);
+                a._u32[k] = rnd32() & 1 ? 0u - v : v;
+            }
+            for (int u = 0; u < 2; u++) {
+                got = u ? spu_cuflt(a, i8) : spu_csflt(a, i8); ref = u ? spu_cuflt_ref(a, i8) : spu_csflt_ref(a, i8);
+                s_lanes += 4;
+                for (int k = 0; k < 4; k++)
+                    if (got._u32[k] != ref._u32[k] && s_bad++ < 20)
+                        printf("MISMATCH %s i8=%d a=%08X got=%08X ref=%08X\n", u ? "cuflt" : "csflt", i8, a._u32[k], got._u32[k], ref._u32[k]);
+            }
+        }
+    printf("test_spu_float_exact: pass 4 (csflt/cuflt): %ld lanes, %ld mismatches\n", s_lanes - lanes3, s_bad);
 
     if (s_bad) { printf("test_spu_float_exact: FAILED, %ld mismatching lanes of %ld\n", s_bad, s_lanes); return 1; }
     printf("test_spu_float_exact: ok, %ld lanes bit-identical\n", s_lanes);
@@ -182,7 +207,7 @@ static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
 #define TEST_RZ 1
 static unsigned s_csr0;
 static uint64_t fpcr_get(void) { return _mm_getcsr() & ~0x3Fu; }   /* without the sticky flags */
-static void fpcr_set(uint64_t v) { _mm_setcsr((unsigned)v); g_spu_float_rz = ((unsigned)v & SPU_MXCSR_RZFZ) != 0; }
+static void fpcr_set(uint64_t v) { _mm_setcsr((unsigned)v); spu_float_rz_set(((unsigned)v & SPU_MXCSR_RZFZ) != 0); }
 #define FPCR_DEFAULT s_csr0
 #define FPCR_RZ (s_csr0 | SPU_MXCSR_RZFZ)
 #endif
@@ -203,6 +228,10 @@ static long constants_under_rz(void)
     KONST(spu_fnms(splat(0xBFC00000), splat(0x3F8CCCCD), splat(0)), 0x3FD33333u);
     KONST(spu_fa(splat(0x00400000), splat(0x3F800000)), 0x3F800000u);                           /* a denormal is 0 */
     KONST(spu_fm(splat(0x80000000), splat(0x3F800000)), 0u);                                    /* and -0 is +0 */
+    KONST(spu_fcgt(splat(0x00400000), splat(0)), 0u);
+    KONST(spu_fceq(splat(0x80400000), splat(0)), 0xFFFFFFFFu);
+    KONST(spu_csflt(splat(0x01000003), 155), 0x4B800001u);                                      /* 2^24 + 3 */
+    KONST(spu_cuflt(splat(0xFFFFFFFF), 123), 0x3F7FFFFFu);                                      /* just below 1 */
     fpcr_set(FPCR_DEFAULT);
     return bad;
 }

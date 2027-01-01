@@ -210,6 +210,8 @@ def build_programs(args, registry_writer):
                         command += ['--return-entries', '--merge-chunks']
                     elif getattr(args, 'merge_chunks', False):
                         command += ['--merge-chunks']
+                    if getattr(args, 'local_regs', False):
+                        command += ['--local-regs']
                     result = subprocess.run(command, capture_output=True, text=True)
                     (outdir / 'lift.log').write_text(result.stdout + result.stderr)
                     if result.returncode:

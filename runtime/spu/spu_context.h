@@ -36,6 +36,13 @@ extern "C" {
 #else
 #  define SPU_NOINLINE_COLD __attribute__((noinline, cold))
 #endif
+/* A cold function that saves every register itself (x86-64, clang): the loop that may call it keeps
+ * its values in registers. Win64 and SysV have few or no vector registers a call preserves. */
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+#  define SPU_COLD_KEEP_REGS __attribute__((noinline, cold, preserve_all))
+#else
+#  define SPU_COLD_KEEP_REGS SPU_NOINLINE_COLD
+#endif
 
 /* Local store size: 256 KB */
 #define SPU_LS_SIZE         (256 * 1024)
@@ -656,7 +663,7 @@ static SPU_NOINLINE_COLD void spu_ls_read_probe(const spu_context* ctx, uint32_t
 
 /* The read diagnostics, then g_spu_ls_rdiag recomputed: it drops to 0 once
  * none is armed (the first call also settles g_spu_ls_watch_n). */
-static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t lsa)
+static SPU_COLD_KEEP_REGS void spu_ls_read_diag(const spu_context* ctx, uint32_t lsa)
 {
     spu_ls_read_probe(ctx, lsa);
     const uint32_t a = lsa & SPU_LS_MASK & ~0xFu;
@@ -749,7 +756,7 @@ static SPU_NOINLINE_COLD void spu_ls_write_probe_smc(spu_context* ctx, uint32_t 
 }
 
 /* The write diagnostics, after the store, then g_spu_ls_wdiag recomputed. */
-static SPU_NOINLINE_COLD void spu_ls_write_diag(spu_context* ctx, uint32_t lsa, u128 val)
+static SPU_COLD_KEEP_REGS void spu_ls_write_diag(spu_context* ctx, uint32_t lsa, u128 val)
 {
     const uint8_t* p = &ctx->ls[lsa];
     /* WWS code-buffer probe (SPU_WWS_PROBE=1): LBP's ChangeLoadToRunJob

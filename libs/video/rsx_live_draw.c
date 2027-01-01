@@ -2416,6 +2416,20 @@ static u64 texture_content_hash(const rsx_dsp_texture* t, int* readable)
      * deliberately cheap; this is a mutation detector, not a content ID. */
     u64 hash = 1469598103934665603ull;
     u32 i = 0;
+    /* Four independent lanes: one chain waits for each multiply in turn. */
+    if (span >= 64) {
+        u64 h[4] = { hash, hash ^ 1, hash ^ 2, hash ^ 3 };
+        for (; i + 32 <= span; i += 32) {
+            u64 w[4];
+            memcpy(w, src + i, sizeof w);
+            for (int k = 0; k < 4; k++)
+                h[k] = (h[k] ^ w[k]) * 1099511628211ull;
+        }
+        for (int k = 0; k < 4; k++) {
+            hash ^= h[k] ^ (h[k] >> 32);
+            hash *= 1099511628211ull;
+        }
+    }
     for (; i + 8 <= span; i += 8) {
         u64 word;
         memcpy(&word, src + i, sizeof(word));
@@ -6940,14 +6954,10 @@ static void fetch_batches_hoisted(
             dc.fetch_ok = 0;
             return;
         }
-        for (u32 i = 0; i < dc.n_refs; i++) {
-            u8* destination = layout->stride
-                ? dc.compact_verts + (u64)i * layout->stride : NULL;
-            if (!rsx_vertex_fetch_one(
-                    &dc.fetch_plan, &dc.refs[i], destination)) {
-                dc.fetch_ok = 0;
-                return;
-            }
+        if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                   dc.compact_verts)) {
+            dc.fetch_ok = 0;
+            return;
         }
     } else {
         /*
@@ -6967,13 +6977,10 @@ static void fetch_batches_hoisted(
             dc.fetch_ok = 0;
             return;
         }
-        for (u32 i = 0; i < dc.n_refs; i++) {
-            if (!rsx_vertex_fetch_one(
-                    &dc.fetch_plan, &dc.refs[i],
-                    (u8*)&dc.verts[i])) {
-                dc.fetch_ok = 0;
-                return;
-            }
+        if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                   (u8*)dc.verts)) {
+            dc.fetch_ok = 0;
+            return;
         }
     }
     dc.n_verts = dc.n_refs;

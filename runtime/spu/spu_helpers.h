@@ -834,6 +834,11 @@ SPU__SF_V3(spu__fnms_s, spu__fma_any(x, y, z, 0x80000000u, 0))
  * the flag instead of MXCSR (see spu__xr_fa below). */
 #define SPU_MXCSR_RZFZ 0xE040u   /* FTZ (bit 15), RC = 11 toward zero (bits 13-14), DAZ (bit 6) */
 SPU_GATE int g_spu_float_rz = 0;
+SPU_GATE SPU_ALIGN16 int32_t g_spu_rz_limit[4] = { -1, -1, -1, -1 };   /* see spu__xr_redo */
+static inline void spu_float_rz_set(int on) {
+    for (int i = 0; i < 4; i++) g_spu_rz_limit[i] = on ? 0x7F7FFFFE : -1;
+    __atomic_store_n(&g_spu_float_rz, on, __ATOMIC_RELEASE);
+}
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 /* Four lanes at a time, every lane exact, with no FPCR change. The host rounds to nearest (the
  * thread's default FPCR: RN, no flush-to-zero -- writing FPCR per op serializes, ~17 ns on an
@@ -1441,9 +1446,13 @@ static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__fnms_s(a, b, c
  * constant operands that way, and drop the + 0.0 where it "knows" the result is not -0.0.
  *
  * The form is chosen by g_spu_float_rz: MXCSR can only be read through memory, and clang neither
- * shares that read between ops nor keeps it off the exact path. */
+ * shares that read between ops nor keeps it off the exact path.
+ *
+ * PS3RECOMP_SPU_RZ_FIRST, for the lifted SPU sources of a port that runs with SPU_FLOAT_RZ=1,
+ * inlines only this form. With the mode off the range check sends every lane to the exact path:
+ * the same results, slowly. */
 #define SPU__XR_INLINE static inline __attribute__((always_inline))
-#define SPU__XR_SLOW   static __attribute__((noinline, cold, unused))
+#define SPU__XR_SLOW   static SPU_COLD_KEEP_REGS __attribute__((unused))
 #ifdef __AVX__
 #define SPU__XR_OP(name, op) SPU__XR_INLINE __m128 name(__m128 x, __m128 y) { __m128 r; \
     __asm__("v" op " %2, %1, %0" : "=x"(r) : "x"(x), "x"(y)); return r; }
@@ -1481,22 +1490,30 @@ SPU__XR_INLINE __m128 spu__xr_nmadd(__m128 x, __m128 y, __m128 z) { return spu__
 #endif
 SPU__XR_INLINE __m128 spu__xr_ld(u128 a) { __m128 v; memcpy(&v, &a, 16); return v; }
 SPU__XR_INLINE u128 spu__xr_st(__m128 r) { u128 o; r = _mm_add_ps(r, _mm_setzero_ps()); memcpy(&o, &r, 16); return o; }   /* -0 -> +0 */
-/* lanes to redo: |r| at or above the largest single */
+/* lanes to redo: |r| at or above the largest single; every lane with the mode off */
 SPU__XR_INLINE int spu__xr_redo(__m128 r) {
+#if defined(PS3RECOMP_SPU_RZ_FIRST)
+    const __m128i limit = _mm_load_si128((const __m128i*)g_spu_rz_limit);
+#else
+    const __m128i limit = _mm_set1_epi32(0x7F7FFFFE);
+#endif
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(
-        _mm_castps_si128(_mm_andnot_ps(_mm_set1_ps(-0.0f), r)), _mm_set1_epi32(0x7F7FFFFE))));
+        _mm_castps_si128(_mm_andnot_ps(_mm_set1_ps(-0.0f), r)), limit)));
 }
 SPU__XR_SLOW u128 spu__xr_fa_fix(__m128 r, int m, u128 a, u128 b, uint32_t negb) {
+    if (!g_spu_float_rz) return SPU__X86_FA(a, b, negb);
     u128 v = spu__xr_st(r);
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fa_any(a._u32[i], b._u32[i] ^ negb);
     return v;
 }
 SPU__XR_SLOW u128 spu__xr_fm_fix(__m128 r, int m, u128 a, u128 b) {
+    if (!g_spu_float_rz) return SPU__X86_FM(a, b);
     u128 v = spu__xr_st(r);
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);
     return v;
 }
 SPU__XR_SLOW u128 spu__xr_fma_fix(__m128 r, int m, u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+    if (!g_spu_float_rz) return SPU__X86_FMA(a, b, c, negp, negc);
     u128 v = spu__xr_st(r);
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fma_any(a._u32[i], b._u32[i], c._u32[i], negp, negc);
     return v;
@@ -1542,7 +1559,11 @@ SPU__XR_INLINE u128 spu__xr_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const int m = spu__xr_redo(r);
     return spu__xr_check(__builtin_expect(m, 0) ? spu__xr_fma_fix(r, m, a, b, c, negp, negc) : spu__xr_st(r), 2, a, b, c, negp, negc);
 }
+#if defined(PS3RECOMP_SPU_RZ_FIRST)
+#define SPU__X86_SEL(rz, exact) (rz)
+#else
 #define SPU__X86_SEL(rz, exact) (g_spu_float_rz ? (rz) : (exact))
+#endif
 SPU__XR_INLINE u128 spu_fa(u128 a, u128 b) { return SPU__X86_SEL(spu__xr_fa(a, b, 0), SPU__X86_FA(a, b, 0)); }
 SPU__XR_INLINE u128 spu_fs(u128 a, u128 b) { return SPU__X86_SEL(spu__xr_fa(a, b, 0x80000000u), SPU__X86_FA(a, b, 0x80000000u)); }
 SPU__XR_INLINE u128 spu_fm(u128 a, u128 b) { return SPU__X86_SEL(spu__xr_fm(a, b), SPU__X86_FM(a, b)); }
@@ -1571,25 +1592,24 @@ SPU__SF_V2(spu_fcmeq_ref, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPU__SF_V2(spu_fcmgt_ref, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 #if (defined(__SSE2__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
 #include <emmintrin.h>
-/* SSE2 forms (tests/test_spu_helpers.c checks them against the _ref loops,
- * which compilers leave scalar and branchy). A magnitude is at most
- * 0x7FFFFFFF and its negation fits too, so the keys compare as int32. */
-static inline __m128i spu__sse_mag(__m128i x) {
-    const __m128i m = _mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF));
-    const __m128i denorm = _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
-    return _mm_andnot_si128(denorm, m);
+/* SSE2 forms (tests/test_spu_helpers.c and test_spu_float_exact.c check them against the _ref
+ * loops, which compilers leave scalar and branchy). Two words order like sign-magnitude integers
+ * unless both are zeros, and a denormal is one: then the exponents have no bit set in either. */
+static inline __m128i spu__sse_zeros(__m128i x, __m128i y) {
+    return _mm_cmpeq_epi32(_mm_and_si128(_mm_or_si128(x, y), _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
 }
-static inline __m128i spu__sse_key(__m128i x) {
-    const __m128i neg = _mm_srai_epi32(x, 31);
-    return _mm_sub_epi32(_mm_xor_si128(spu__sse_mag(x), neg), neg);
+static inline __m128i spu__sse_gt(__m128i x, __m128i y) {       /* both negative: the order of the inverted words */
+    const __m128i neg = _mm_srai_epi32(_mm_and_si128(x, y), 31);
+    return _mm_cmpgt_epi32(_mm_xor_si128(x, neg), _mm_xor_si128(y, neg));
 }
-#define SPU__SSE_CMP(name, cmp, key) static inline u128 name(u128 a, u128 b) { \
-    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16); \
-    const __m128i r = cmp(key(A), key(B)); u128 out; memcpy(&out, &r, 16); return out; }
-SPU__SSE_CMP(spu_fceq,  _mm_cmpeq_epi32, spu__sse_key)
-SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
-SPU__SSE_CMP(spu_fcmeq, _mm_cmpeq_epi32, spu__sse_mag)
-SPU__SSE_CMP(spu_fcmgt, _mm_cmpgt_epi32, spu__sse_mag)
+#define SPU__SSE_CMP(name, mask, r) static inline u128 name(u128 a, u128 b) { \
+    __m128i x, y; memcpy(&x, &a, 16); memcpy(&y, &b, 16); \
+    x = _mm_and_si128(x, _mm_set1_epi32(mask)); y = _mm_and_si128(y, _mm_set1_epi32(mask)); \
+    const __m128i z = spu__sse_zeros(x, y), v = r; u128 out; memcpy(&out, &v, 16); return out; }
+SPU__SSE_CMP(spu_fceq,  -1,         _mm_or_si128(z, _mm_cmpeq_epi32(x, y)))
+SPU__SSE_CMP(spu_fcgt,  -1,         _mm_andnot_si128(z, spu__sse_gt(x, y)))
+SPU__SSE_CMP(spu_fcmeq, 0x7FFFFFFF, _mm_or_si128(z, _mm_cmpeq_epi32(x, y)))
+SPU__SSE_CMP(spu_fcmgt, 0x7FFFFFFF, _mm_andnot_si128(z, _mm_cmpgt_epi32(x, y)))
 #undef SPU__SSE_CMP
 #else
 static inline u128 spu_fceq(u128 a, u128 b)  { return spu_fceq_ref(a, b); }
@@ -1654,6 +1674,36 @@ static inline u128 spu_csflt_ref(u128 a, int i8) { u128 r; for (int i = 0; i < 4
     r._u32[i] = v ? spu__sf_pack(v < 0 ? 0x80000000u : 0, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, -(155 - (i8 & 0xFF))) : 0; } return r; }
 static inline u128 spu_cuflt_ref(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
     r._u32[i] = v ? spu__sf_pack(0, v, -(155 - (i8 & 0xFF))) : 0; } return r; }
+
+#if defined(SPU__X86_FA)
+/* csflt/cuflt under SPU_FLOAT_RZ on x86: the host's conversion truncates too. Scaling by
+ * 2^-(155 - i8) is exact: from i8 = 29 up neither the factor nor a result is a denormal.
+ * cuflt: 2^23 + the low half, plus 2^39 + the high half * 2^16 - (2^39 + 2^23). The second part is
+ * exact, so the one addition is the one truncation. */
+SPU__XR_INLINE u128 spu__xr_cxflt(__m128 r, int i8) {
+    r = _mm_mul_ps(r, _mm_castsi128_ps(_mm_set1_epi32((i8 - 28) << 23)));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+SPU__XR_INLINE u128 spu__xr_csflt(u128 a, int i8) {
+    __m128 r;
+#ifdef __AVX__
+    __asm__("vcvtdq2ps %1, %0" : "=x"(r) : "x"(spu__xr_ld(a)));
+#else
+    __asm__("cvtdq2ps %1, %0" : "=x"(r) : "x"(spu__xr_ld(a)));
+#endif
+    return spu__xr_cxflt(r, i8);
+}
+SPU__XR_INLINE u128 spu__xr_cuflt(u128 a, int i8) {
+    const __m128i v = _mm_castps_si128(spu__xr_ld(a));
+    const __m128 lo = _mm_castsi128_ps(_mm_blend_epi16(v, _mm_set1_epi32(0x4B000000), 0xAA));
+    const __m128 hi = _mm_castsi128_ps(_mm_blend_epi16(_mm_srli_epi32(v, 16), _mm_set1_epi32(0x53000000), 0xAA));
+    return spu__xr_cxflt(spu__xr_add(_mm_sub_ps(hi, _mm_castsi128_ps(_mm_set1_epi32(0x53000080))), lo), i8);
+}
+#define SPU__XR_CXFLT(op, a, i8) \
+    if (((i8) & 0xFF) >= 29 && ((i8) & 0xFF) <= 155 && g_spu_float_rz) return spu__xr_##op(a, (i8) & 0xFF)
+#else
+#define SPU__XR_CXFLT(op, a, i8) (void)0
+#endif
 
 /* fi -- Floating Interpolate (SPU ISA v1.2, p. 219; frest/frsqest output
  * format p. 215; single-precision rules section 9.1).
@@ -2175,14 +2225,19 @@ SPU__XE_INLINE __m128i spu__xe_cxflt(__m256d d, __m128i sign, __m128i nz, int i8
     const __m128i flush = _mm_cmpgt_epi32(_mm_set1_epi32(1), biased);
     return _mm_and_si128(_mm_andnot_si128(flush, r), nz);
 }
-SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) {
+#if defined(PS3RECOMP_SPU_RZ_FIRST)
+#define SPU__XE_CXFLT SPU__XR_SLOW
+#else
+#define SPU__XE_CXFLT SPU__XE_INLINE
+#endif
+SPU__XE_CXFLT u128 spu__xe_csflt(u128 a, int i8) {
     const __m128i v = spu__xe_ld(a);
     const __m256d d = _mm256_andnot_pd(_mm256_set1_pd(-0.0), _mm256_cvtepi32_pd(v));          /* |v|, exact */
     const __m128i sign = _mm_and_si128(v, _mm_set1_epi32((int)0x80000000u));
     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
     return spu__xe_st(spu__xe_cxflt(d, sign, nz, i8));
 }
-SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
+SPU__XE_CXFLT u128 spu__xe_cuflt(u128 a, int i8) {
     const __m128i v = spu__xe_ld(a);
     /* unsigned -> double: flip the top bit, convert as signed, add 2^31 back (all exact) */
     const __m256d d = _mm256_add_pd(_mm256_cvtepi32_pd(_mm_xor_si128(v, _mm_set1_epi32((int)0x80000000u))),
@@ -2190,6 +2245,8 @@ SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) {
     const __m128i nz = _mm_xor_si128(_mm_cmpeq_epi32(v, _mm_setzero_si128()), _mm_set1_epi32(-1));
     return spu__xe_st(spu__xe_cxflt(d, _mm_setzero_si128(), nz, i8));
 }
+SPU__XE_INLINE u128 spu_csflt(u128 a, int i8) { SPU__XR_CXFLT(csflt, a, i8); return spu__xe_csflt(a, i8); }
+SPU__XE_INLINE u128 spu_cuflt(u128 a, int i8) { SPU__XR_CXFLT(cuflt, a, i8); return spu__xe_cuflt(a, i8); }
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
 #include <arm_neon.h>
 /* fi and cflts four lanes at a time on ARM64 (the others keep their references).
@@ -2243,8 +2300,8 @@ static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 static inline u128 spu_frsqest(u128 a)         { return spu_frsqest_ref(a); }
 static inline u128 spu_cflts(u128 a, int i8)   { return spu_cflts_ref(a, i8); }
 static inline u128 spu_cfltu(u128 a, int i8)   { return spu_cfltu_ref(a, i8); }
-static inline u128 spu_csflt(u128 a, int i8)   { return spu_csflt_ref(a, i8); }
-static inline u128 spu_cuflt(u128 a, int i8)   { return spu_cuflt_ref(a, i8); }
+static inline u128 spu_csflt(u128 a, int i8)   { SPU__XR_CXFLT(csflt, a, i8); return spu_csflt_ref(a, i8); }
+static inline u128 spu_cuflt(u128 a, int i8)   { SPU__XR_CXFLT(cuflt, a, i8); return spu_cuflt_ref(a, i8); }
 #endif
 
 /* ---- Phase 3: sign extension ----

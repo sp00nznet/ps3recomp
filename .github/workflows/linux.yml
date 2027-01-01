@@ -173,15 +173,21 @@ jobs:
           done
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -DPS3RECOMP_SPU_RZ_FIRST \
+            -std=gnu17 -O2 -msse4.1 -ffp-contract=off -UNDEBUG -I include -I runtime/spu \
+            -o /tmp/test_spu_float_exact_rz_first runtime/spu/tests/test_spu_float_exact.c -lm
+          /tmp/test_spu_float_exact_rz_first
 
       # The AVX2 form, and with FMA the one-instruction fma of SPU_FLOAT_RZ.
       - name: Run the SPU float exactness test (AVX2, FMA)
         run: |
           if grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo; then
-            ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
-              -std=gnu17 -O2 -mavx2 -mfma -ffp-contract=off -UNDEBUG -I include -I runtime/spu \
-              -o /tmp/test_spu_float_exact_avx2 runtime/spu/tests/test_spu_float_exact.c -lm
-            /tmp/test_spu_float_exact_avx2
+            for d in "" -DPS3RECOMP_SPU_RZ_FIRST; do
+              ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} $d \
+                -std=gnu17 -O2 -mavx2 -mfma -ffp-contract=off -UNDEBUG -I include -I runtime/spu \
+                -o /tmp/test_spu_float_exact_avx2 runtime/spu/tests/test_spu_float_exact.c -lm
+              /tmp/test_spu_float_exact_avx2
+            done
           else
             echo "no AVX2 with FMA on this runner: skipped"
           fi
