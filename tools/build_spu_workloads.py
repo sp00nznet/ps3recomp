@@ -133,8 +133,10 @@ def main():
                          "inside it are gotos instead of trampoline round trips")
     ap.add_argument("--return-entries", action="append", default=[], metavar="IMAGE",
                     help="Pass --return-entries --merge-chunks to spu_lifter.py for IMAGE "
-                         "(discovered content name or 'ALL') -- needed for FMOD mixers "
-                         "whose overlay plugins return into the middle of mixer functions")
+                         "(its name, discovered or under --images, or 'ALL') -- needed for "
+                         "FMOD mixers whose overlay plugins return into the middle of mixer "
+                         "functions, and for a job that takes interrupts: the host frames "
+                         "of its calls are gone after one")
     ap.add_argument("--handled", metavar="JSON",
                     help="With --input: {sha256: reason} for discovered programs another path "
                          "already provides (an existing registration, an interpreter route). They "
@@ -181,7 +183,9 @@ def main():
             if img in extra_funcs:
                 cmd += ["--extra-funcs", extra_funcs[img]]
                 print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
-            if args.merge_chunks:
+            if {img, "ALL"} & set(args.return_entries):
+                cmd += ["--return-entries", "--merge-chunks"]
+            elif args.merge_chunks:
                 cmd += ["--merge-chunks"]
             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
             if subprocess.run(cmd).returncode != 0:

@@ -3,7 +3,9 @@
  * leaves Sn pending. A resumed list runs inline, inside the MFC_WrListStallAck
  * that resumes it, so its next stall can land before the handler acknowledges
  * the event it was taken for; on hardware the MFC gets there after the ack.
- * Other bits, and Sn with no list parked, are acknowledged as before. */
+ * Other bits, and Sn with no list parked, are acknowledged as before. Reading
+ * the stall mask completes an ack that was held back; without an ack the read
+ * leaves Sn alone. */
 #include "../spu_helpers.h"
 #include "../spu_interp.h"
 #include <stdio.h>
@@ -12,6 +14,7 @@
 uint8_t* vm_base;
 uint32_t ppu_vm_size;
 extern void spu_wrch(spu_context*, uint32_t, u128);
+extern u128 spu_rdch(spu_context*, uint32_t);
 
 static spu_context ctx;
 static int fails;
@@ -29,6 +32,14 @@ int main(void)
     ctx.list_stall_mask = ctx.list_stall_stat = 1u << 4;
     ctx.event_status = 0x2u | 0x400u;
     ack(0x2u | 0x400u);
+    CHECK(ctx.event_status == 0x2u);
+    CHECK(spu_rdch(&ctx, MFC_RdListStallStat)._u32[0] == 1u << 4);
+    CHECK(ctx.event_status == 0);
+
+    /* The mask read first: Sn waits for its ack. */
+    ctx.list_stall_stat = 1u << 4;
+    ctx.event_status = 0x2u;
+    spu_rdch(&ctx, MFC_RdListStallStat);
     CHECK(ctx.event_status == 0x2u);
 
     /* Nothing parked: Sn is acked like any other event. */
