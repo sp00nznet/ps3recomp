@@ -33,6 +33,8 @@ uint64_t ppu_guest_call(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
 void ppu_prof_stamp(void*, unsigned) {}
 void ppu_gcm_pump(void) {}
 uint32_t ppu_prof_resolve_host(void*) { return 0; }
+int ppu_prof_snapshot(int, unsigned*, unsigned*, const char**) { return 0; }
+uint32_t cellGcm_flip_request_count(void) { return 0; }
 void ps3_msf(const char*, ...) {}
 void ppu_dump_guest_stack(ppu_context*, const char*) {}
 void ppu_dump_bctrl_ring(uint32_t, const char*) {}
