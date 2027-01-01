@@ -41,6 +41,8 @@ def check(tmp):
                                 env=env, stdout=subprocess.PIPE, text=True)
         files = {f.name: f.read_bytes() for f in (tmp / mode).glob("dxbc-*.bin")}
         count = 2 + (int(variants) + int(has_b1) if mode != "off" else 0)
+        if not any(b"alpha_state" in b for b in files.values()):
+            raise RuntimeError("the fragment record is not the text the backend compiles")
         if has_b1 and mode != "off" and not any(b"fp_constants[128]" in b for b in files.values()):
             raise RuntimeError("missing legacy b1 shader")
         if len(files) != count or "discovered=2 programs=2" not in result.stdout:

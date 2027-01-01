@@ -156,7 +156,7 @@ int main(int argc, char **argv)
         } else {
             unsigned ctrl = (p[program + 19] ? 0 : 0x40) | (p[program + 20] ? 0xe : 0);
             /* The parser has validated the complete microcode range. */
-            if (rsx_fp_decompile(p + ucode, size, ctrl, text, sizeof text) <= 0) {
+            if (rsx_fp_decompile_legacy_d3d12(p + ucode, size, ctrl, text, sizeof text) <= 0) {
                 ++failed;
                 continue;
             }
