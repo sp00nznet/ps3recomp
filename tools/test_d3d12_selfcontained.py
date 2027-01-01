@@ -16,6 +16,8 @@ TESTS = {
     "test_d3d12_bc_heap": [],
     "test_d3d12_cpu_readback": [],
     "test_d3d12_fp_source": [],
+    "test_d3d12_frame_textures": [],
+    "test_d3d12_mip_plan": ["libs/video/rsx_texture_layout.c"],
     "test_d3d12_pipeline_cache": [],
     "test_dxbc_producer": [],
 }

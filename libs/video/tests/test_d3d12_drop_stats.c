@@ -125,9 +125,50 @@ static void check_texture_changes(void)
     CHECK(vp_tex_hash(bytes, &tl, 3) == two_rows, "16-bit source, 32-bit decode");
 }
 
+static UINT created_levels;
+static HRESULT STDMETHODCALLTYPE create_texture(ID3D12Device* device, const D3D12_HEAP_PROPERTIES* heap,
+    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+    const D3D12_CLEAR_VALUE* clear, REFIID iid, void** out)
+{
+    (void)device; (void)heap; (void)flags; (void)state; (void)clear; (void)iid; (void)out;
+    created_levels = desc->MipLevels;
+    return E_OUTOFMEMORY;   /* the upload stops here, so no command list is needed */
+}
+static ULONG STDMETHODCALLTYPE release_texture(ID3D12Resource* res) { (void)res; return 0; }
+
+/* A cached BC1 chain whose smaller levels are no longer readable. */
+static void check_mip_fallback(void)
+{
+    static ID3D12DeviceVtbl dv;
+    static ID3D12ResourceVtbl rv;
+    ID3D12Device device = { &dv };
+    ID3D12Resource old = { &rv };
+    dv.CreateCommittedResource = create_texture;
+    rv.Release = release_texture;
+    /* 64x128 BC1: level zero fills the second page, the other levels follow it. */
+    vm_base = VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_READWRITE);
+    if (!vm_base || !VirtualAlloc(vm_base + 4096, 4096, MEM_COMMIT, PAGE_READWRITE)) exit(1);
+    s_d3d.device = &device;
+    s_d3d.srv_heap = (ID3D12DescriptorHeap*)&device;
+    VPTexSlot* t = &s_d3d.vp_tex[0];
+    t->res = &old; t->off = t->key = 4096; t->w = 64; t->h = 128; t->fmt = 0x86;
+    t->requested_mips = 8; t->chain_bytes = 5472;
+    vp_upload_tex_slot(4096, 64, 128, 0x86, 0, 8, 0);
+    CHECK(created_levels == 1 && !t->res, "an unreadable chain is replaced by level zero");
+    if (!VirtualAlloc(vm_base + 8192, 4096, MEM_COMMIT, PAGE_READWRITE)) exit(1);
+    vp_upload_tex_slot(4096, 64, 128, 0x86, 0, 8, 0);
+    CHECK(created_levels == 8, "a readable chain keeps every level");
+    memset(t, 0, sizeof *t);
+    VirtualFree(vm_base, 0, MEM_RELEASE);
+    vm_base = NULL;
+    s_d3d.device = NULL;
+    s_d3d.srv_heap = NULL;
+}
+
 int main(void)
 {
     check_texture_changes();
+    check_mip_fallback();
     record_surface_copy(32, 32, 128, 16, 4);
     record_surface_copy(32, 512, 128, 33, 4);
     if (s_copy_count) return 1;

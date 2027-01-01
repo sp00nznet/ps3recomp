@@ -3348,11 +3348,14 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * format rsx_texture_decode unpacks. */
     u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
     u64 up_bytes = (u64)pitch * (dxt ? blkrows : h) * (cube ? 6 : 1);
+    const u64 base_bytes = up_bytes;
     RSXMipPlan plan;
     plan.count = 1;
-    if (!cube && mips > 1 && (dxt || tl.swizzled)) {
-        if (!rsx_mip_plan(&plan, fmt, w, h, mips, pitch_arg, off, &up_bytes) ||
-            !vp_chain_readable(vm_base + off, plan.bytes)) return -1;
+    if (!cube && mips > 1 && (dxt || tl.swizzled) &&
+        (!rsx_mip_plan(&plan, fmt, w, h, mips, pitch_arg, off, &up_bytes) ||
+         !vp_chain_readable(vm_base + off, plan.bytes))) {
+        plan.count = 1;            /* level zero alone, as before mip chains */
+        up_bytes = base_bytes;
     }
     /* Before the decode: if the guest writes in between, the next frame
      * sees a difference and uploads again. */
@@ -3365,7 +3368,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * cube path copies 6 subresources and writes a 6x upload buffer -- which
      * crashes. */
     if (t->res && (t->w != w || t->h != h || t->fmt != fmt || t->cube != cube ||
-                   t->pitch != pitch_arg || t->requested_mips != mips)) {
+                   t->pitch != pitch_arg || t->requested_mips != mips ||
+                   !t->chain_bytes != (plan.count == 1))) {
         t->res->lpVtbl->Release(t->res); t->res = NULL;
         bc_heap_detach(slot);
         if (t->up) { t->up->lpVtbl->Release(t->up); t->up = NULL; }
