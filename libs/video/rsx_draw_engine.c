@@ -3063,16 +3063,8 @@ static void sink_immediate_vertex(void* user, const rsx_dispatch* r)
         dc.immediate = p;
         dc.cap_immediate = next;
     }
-    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
-        float* value = dc.immediate[dc.n_immediate][attr];
-        rsx_dsp_vertex_default(r, attr, value);
-        /* The legacy default getter treats all-zero words as unwritten.
-         * Direct and folded constants may explicitly set W/alpha to zero. */
-        const u32 base = (0x1C00u + attr * 16u) >> 2;
-        if (r->seen[base] || r->seen[base + 1] ||
-            r->seen[base + 2] || r->seen[base + 3])
-            memcpy(value, &r->regs[base], 16u);
-    }
+    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++)
+        rsx_dsp_vertex_default(r, attr, dc.immediate[dc.n_immediate][attr]);
     dc.n_immediate++;
 }
 

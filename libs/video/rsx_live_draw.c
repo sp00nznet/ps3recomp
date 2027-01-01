@@ -6401,12 +6401,7 @@ static void sink_immediate_vertex(void* user,const rsx_dispatch* r)
     if(!dc.fetch_ok)return;
     if(dc.n_immediate>=4096u) {dc.fetch_ok=0;return;}
     vtx_t vertex;
-    for(u32 attr=0;attr<16;attr++) {
-        rsx_dsp_vertex_default(r,attr,vertex.a[attr]);
-        const u32 base=(0x1C00u+attr*16u)>>2;
-        if(r->seen[base] || r->seen[base+1] || r->seen[base+2] || r->seen[base+3])
-            memcpy(vertex.a[attr],r->regs+base,16);
-    }
+    for(u32 attr=0;attr<16;attr++) rsx_dsp_vertex_default(r,attr,vertex.a[attr]);
     push_vert(&vertex);
     if(dc.fetch_ok) {dc.n_immediate++;g_ld_stats.packets_queued++;}
 }

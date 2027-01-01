@@ -51,6 +51,7 @@ int main(void)
         return 2;
     const float white[4] = {1, 1, 1, 1};
     const float black[4] = {0, 0, 0, 1};
+    const float zero[4] = {0, 0, 0, 0};
     const float color[4] = {0.25f, 0.5f, 0.75f, 1};
 
     rsx_dispatch_init(rsx, NULL);
@@ -66,6 +67,19 @@ int main(void)
     rsx_dispatch_init(rsx, NULL);
     rsx_dispatch_method(rsx, 0x194C, 0xFF000000);
     check_fetch("explicit packed 4UB color", rsx, 3, black);
+
+    /* All zero is a value too: a transparent colour that only writes depth,
+     * as the 4F registers and as packed bytes, and not for the colour only. */
+    rsx_dispatch_init(rsx, NULL);
+    for (u32 i = 0; i < 4; i++) {
+        rsx_dispatch_method(rsx, 0x1C30 + i * 4, 0);
+        rsx_dispatch_method(rsx, 0x1C40 + i * 4, 0);
+    }
+    check_fetch("explicit transparent 4F color", rsx, 3, zero);
+    check_fetch("explicit all-zero non-color", rsx, 4, zero);
+    rsx_dispatch_init(rsx, NULL);
+    rsx_dispatch_method(rsx, 0x194C, 0);
+    check_fetch("explicit transparent packed 4UB color", rsx, 3, zero);
 
     /* Presence is independent of value, and a write to any component
      * establishes an explicit current attribute. */
