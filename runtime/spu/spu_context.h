@@ -399,6 +399,7 @@ typedef struct spu_context {
      * cleared per-tag by WrListStallAck. Modelled here as per-tag arrays. */
     uint32_t list_stall_mask;             /* bit t set = tag t has a parked list */
     uint32_t list_stall_stat;             /* readable notify mask (rdch clears) */
+    uint32_t list_stall_sn_acked;         /* Sn acknowledged with the mask unread */
     uint32_t list_stall_elem_lsa[32];     /* LS addr of NEXT element, per tag */
     uint32_t list_stall_remaining[32];    /* elements left after stall, per tag */
     uint32_t list_stall_dest_lsa[32];     /* accumulated destination LSA, per tag */

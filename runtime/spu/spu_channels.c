@@ -1147,9 +1147,12 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
          * so its next stall can land BEFORE the handler acknowledges the event
          * it was taken for; on hardware the MFC gets there later, after the
          * ack. Acking then cleared that new edge while the list stayed parked
-         * (list_stall_stat set, Sn clear). */
-        if ((v & 0x2u) && ctx->list_stall_stat)
+         * (list_stall_stat set, Sn clear). Reading the mask completes the ack
+         * (MFC_RdListStallStat). */
+        if ((v & 0x2u) && ctx->list_stall_stat) {
             SPU_EVENT_SET(ctx, 0x2u);
+            ctx->list_stall_sn_acked = 1;
+        }
         spu_lockline_unlock();
         break;
     case SPU_WrSRR0:         ctx->srr0 = v & 0x3FFFCu;   /* a word-aligned LS address */ break;
