@@ -451,6 +451,164 @@ licence requires.
 
 ## Changelog
 
+### v0.22.0 — *"Sixty-Seven"* (January 2027)
+
+*67 pull requests from fourteen contributors, seven of them here for the first
+time. More than half of the batch is @xuxinsss's work on the D3D12 renderer and
+the SPU helpers. The changes that are on by default are marked below.*
+
+**Default-behaviour changes**
+- **The RSX's memory copy engine works.** `cellGcmSetTransferData` sends copies
+  to NV0039 on FIFO subchannel 1, and every one was read as blend and stencil
+  state instead: nothing moved, and the state was damaged. Titles that compact
+  their texture memory with it showed wrong textures, and fragment program
+  constants that libgcm patches this way never changed. Routing by bound object
+  is *[@djrobson5](https://github.com/djrobson5)*'s #815, which also keeps the
+  other 2D engines out of the 3D state (*Folklore*'s and *Gran Turismo 5*'s black
+  foliage). `GCM_SUBCH1_2D=0` restores the old routing.
+- **A guest `longjmp` lands in the frame of its `setjmp`**
+  (*[@JonathanDC64](https://github.com/JonathanDC64)*, from their fork). It used
+  to return to its own caller, so a script error that a game catches on a PS3
+  ran on with the wrong registers. The SDK's pair is in 11 of the 25 titles
+  tried here. It is a lifter change, so a port picks it up when it re-lifts.
+- **SPURS and lv2**: a PPU push to a SPURS LFQueue reaches the SPU
+  (*[@DriifterSelf](https://github.com/DriifterSelf)*, #766), a signal on a
+  shared event flag wakes the right task, and a task is told its own id by the
+  dispatch that runs it (*[@pclapida](https://github.com/pclapida)*, new, #848).
+  Tasksets take a workload id, and `cellSpursRequestIdleSpu` refuses on an
+  instance with 32 workloads. lv2 syscall 352 and the page access rights answer
+  from the real state. **If your port unpacks Edge Zlib requests itself** because
+  the SPU never got them, turn that off: each block would now be unpacked twice,
+  which hung *Twisted Metal*.
+- **`cellVideoOutGetDeviceInfo` and `cellAudioOutGetDeviceInfo`** fill the
+  console's layout (*[@dysasm](https://github.com/dysasm)*, #858), and the
+  `cellPamf` stream info is big-endian (*@dysasm*, #862).
+- **HLE imports that take a float or double** read it from the FP registers
+  (*[@arithon-f](https://github.com/arithon-f)*, new, #940), and trophy info
+  reaches the guest big-endian (#939).
+- **Files and saves**: `cellFsRename` and `cellFsTruncate` work where
+  `cellFsOpen` wrote the file, and a missing AutoLoad2 slot reports no data
+  (*[@xuxinsss](https://github.com/xuxinsss)*, #881).
+- **Audio**: `cellAudioSetPortLevel` and a port's initial level are honoured,
+  and a level of 0 is silence (*[@Pepe424](https://github.com/Pepe424)*, new,
+  #964).
+- **Every renderer**: the alpha test reads its reference in the colour target's
+  format (#966), convolution filters sample linearly (#967), signed 8-bit
+  textures stay signed (#969), and draws without a guest program obey the alpha
+  test on Vulkan and Metal (#968)
+  (*[@locossaurorex](https://github.com/locossaurorex)*, new). Vertex programs
+  read the transform branch bits at run time
+  (*[@n0madic](https://github.com/n0madic)*, #757), and `INLINE_ARRAY` vertices
+  ignore an earlier draw's divider
+  (*[@undecuple](https://github.com/undecuple)*, #904).
+- **Legacy D3D12** (*@xuxinsss*): the per-draw alpha test (#928),
+  `INLINE_ARRAY` draws (#926), strips and fans across index batches (#922), the
+  guest's LOD limits (#878), whole mip chains (#959), surface copies in draw
+  order (#954), and a texture slot reused only after every row compares equal
+  (#918).
+- **Network**: the client is now open-net's (*@undecuple*, #965), which began as
+  `sp00nznet/psnr`; it works with either server. `cellHttp` takes request
+  headers and bodies and drops a header that does not fit (#903).
+- **Project template**: each flip is presented once, not twice
+  (*[@manueltarouca](https://github.com/manueltarouca)*, new, #974).
+- **macOS and Steam Deck**: the main thread pumps window events on macOS
+  (*@arithon-f*, #941), and SDL calls share a lock with the Vulkan window, which
+  fixes a crash at launch on the Deck
+  (*[@kannibalk1w1](https://github.com/kannibalk1w1)*, new, #937).
+- **SPU**: a function that runs off the end of its lifted range goes on at the
+  next address (*@undecuple*, #936), and a DMA over a thread stack's guard page
+  is skipped and logged on Linux and macOS (*@locossaurorex*, #971).
+- A FIFO ring recycled while GET is at its start publishes the tail first
+  (*@xuxinsss*, #916).
+- **Vector, byte-reversed and `dcbz` stores respect SPU reservations.** They
+  wrote past the lock-line lock, so an SPU could put the old bytes back. Also a
+  lifter change: re-lift to get it.
+- **Linear textures use one pitch for every mip level.** The smaller levels were
+  read from the wrong rows, which showed as stripes on anything drawn small
+  (shared draw engine and Metal).
+- **A main-memory offset keeps only the address bits the RSX has** (its IO window
+  is 512 MB). *Starhawk* writes an index buffer's address where the offset
+  belongs; we read the game's own code as indices and drew giant triangles in
+  every second frame. Every renderer.
+- **The picture ends where the video mode does.** A display buffer can be taller
+  than the mode. *Starhawk* registers 1280x768 in 720p, and all 768 lines were
+  squeezed into the window (Vulkan; Metal still does it).
+- **Vulkan gives each sampler state its own sampler.** The table held 64, and
+  every later state got nearest filtering without mip levels. Border colours are
+  honoured too, as they are on Metal.
+- **Polygon offset has the guest's depth steps** on the shared draw engine, not
+  the host's: shadow maps got a fraction of the bias the title asked for.
+- **What the RSX draws into main memory gets there** (shared draw engine, so
+  Vulkan and Metal). SPU code that read such a target saw old bytes. It is now
+  stored before the RSX releases a label (`RSX_ENGINE_MAIN_TARGETS=0` for the
+  old way).
+- **The SPU DMA watchdog leaves sleeping SPUs alone.** A task that read one
+  header per signal looked stuck after 30 s and was halted, which froze movies
+  that play while a game loads.
+
+**Opt-in**
+- **D3D12** (*@xuxinsss*): shaders and pipelines kept on disk (#930, #932,
+  #956), pooled heaps for compressed textures (#931), reused HLSL (#933), shared
+  views and descriptor tables (#925, #960), prepared vertex layouts (#927),
+  larger draw and vertex budgets (#915, #952), sampled depth that is still bound
+  (#887), and faster target, state and pipeline lookups (#944, #948, #949,
+  #958).
+- **SPU and VMX** (*@xuxinsss*): vector lookups for `shufb`, `rotqby` and the
+  estimates (#945), packed VMX float operations (#942), AVX-512 extended-range
+  repair (#963), exact fingerprint reuse (#943), and no clearing of memory a job
+  image is about to fill (#962).
+- **Input and mods** (*@kannibalk1w1*): a thread for controllers
+  (`PS3RECOMP_PAD_THREAD=1`, #979), rumble strength
+  (`PS3RECOMP_PAD_RUMBLE=<percent>`, #982), and replacement game files from a
+  mods folder (`PS3_MODS_ROOT`, #980).
+- **Clocks**: `PS3_CLOCK_STEP_CAP=<ms>` lets a title slow down instead of taking
+  large steps (*[@MaChInEgUn3](https://github.com/MaChInEgUn3)*, #911), and
+  `PS3RECOMP_FRAME_QPC=1` runs the template's frame clock off the Windows
+  performance counter (*@xuxinsss*, #921).
+- **SPURS Task2** (`-DPS3RECOMP_SPURS_TASK2=ON`): create with BinInfo, join, and
+  taskset teardown (*@xuxinsss*, #786).
+
+**Speed**
+- HLE SPURS jobs are staged straight into the context's local store, a 256 KiB
+  copy less per job (#917), and read their completion pointer only after a valid
+  reply (#914). AVX-512 builds round the SPU's `fma` with lane masks (#920). The
+  legacy D3D12 path repeats less work per draw (#919, #923, #924) (*@xuxinsss*).
+- `vperm` lifts to two `pshufb` on SSSE3 hosts (*@kannibalk1w1*, #975).
+- The shared draw engine does less per draw: a texture's change check is cheaper,
+  a fragment program's analysis is kept until its code changes, and floats and
+  bytes are fetched a vector at a time on SSE4.1 (*@kannibalk1w1*, three commits
+  of #978, which itself stays open).
+
+**Fixes and tools**
+- The PPU lifter ends a mid-function tail where its control flow ends, and the
+  boot harness can run on Vulkan on Windows.
+- `SPU_LOCKLINE_STATS=1` names the holder of long lock-line waits
+  (*@MaChInEgUn3*, #905). `EVT_PUSH_WATCH`, `SPU_PUTLOG` and `SPU_GETWATCH`
+  follow data between SPU and PPU
+  (*[@riverzhou](https://github.com/riverzhou)*, new, #934). A port can hook
+  trophy unlocks to draw its own pop-up (*@kannibalk1w1*, #976).
+- `SPU_PRINTF_TEXT=1` prints what an SPU program passes to `spu_printf`. The
+  pass capture's draw log (`RSX_ENGINE_PASS_DUMP_DRAWS=1`) also lists each draw's
+  sampler state, program, vertex streams and index array.
+- Issue reports that led to fixes: *[@ohkora](https://github.com/ohkora)*
+  (#686, LFQueue), *[@erikomis](https://github.com/erikomis)* (#664, syscall 352)
+  and *[@ksknsjekss-netizen](https://github.com/ksknsjekss-netizen)* (#875,
+  #876, *Dynasty Warriors: Strikeforce*). Restoring the runtime's counters on a
+  throw comes from *[@tekulvw](https://github.com/tekulvw)*'s #735.
+
+**Held for the next round**
+- A rebase or a small fix first: #750, #751, #769, #773, #853, #859, #862, #898.
+- Waiting for a PR they build on: #955, #957 and #961 (on #929, two of whose
+  options undo #922 and #928); #884 and #951 (on #883, which needs an off
+  switch); #977, #981 and the rest of #978 (on #938, which needs splitting).
+- A measurement or a run-time switch: #946, #947, #970.
+- Opt-in or a gate A/B: #772, #809, #812, #868, #869, #889, #894, #896. #833
+  hangs Tokyo Jungle in `cellSpursJoinJobChain` and #857 leaves VF5 spinning in
+  `cellSyncBarrierTryWait`, as in v0.21.0.
+- Drafts: #870, #890, #891.
+- Covered by something in this release: #735 (by the new `longjmp`) and #953 (by
+  #757).
+
 ### v0.21.0 — *"Forty-Four"* (December 2026)
 
 *44 pull requests from thirteen contributors. Three of them are here for the

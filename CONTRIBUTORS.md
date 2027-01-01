@@ -1158,9 +1158,11 @@ First release here, 1 PR in **v0.20.0**.
 ### Dysasm — [@dysasm](https://github.com/dysasm)
 First release here, 9 PRs in **v0.21.0**: a sweep of the HLE modules against
 the console's own layouts and codes, each with a test.
-- **v0.22.0, 1 PR.** `cellVideoOutGetDeviceInfo` and `cellAudioOutGetDeviceInfo`
+- **v0.22.0, 2 PRs.** `cellVideoOutGetDeviceInfo` and `cellAudioOutGetDeviceInfo`
   in the console's layout: every display and sound mode a game read was shifted,
-  and the port type, state, latency and refresh rates were wrong (#858).
+  and the port type, state, latency and refresh rates were wrong (#858). The
+  `cellPamf` reader stores picture size and sample rate big-endian, and the
+  filter id goes to the guest's address (#862).
 - **Module error codes on the firmware's bases** across about 40 module
   headers: sysutil, NP, codecs, SPURS, input and network (#855).
 - **A differential firmware-call trace**: `PS3_CALLTRACE=<file>` writes every
