@@ -1117,7 +1117,7 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
  * object: every Darwin TLV access is a call, and this runs on every MFC command. */
 static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
 /* The SPU sleeps until something wakes it. That is not a stuck job, even if it
- * then makes the same transfer as last time: Starhawk's decompression tasks read
+ * then makes the same transfer as last time: Starhawk's post-processing tasks read
  * one header per signal, and the watchdog halted them after 30 s of no work. */
 static inline void spu_dma_repeat_reset(void) { t_rep.rep = 0; t_rep.since = 0; }
 
