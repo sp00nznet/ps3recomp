@@ -85,7 +85,7 @@ void spu_lockline_lock(void)
     static int s_sleep = -1;
     unsigned spins = 0, rounds = 0;
     if (!_InterlockedExchange(&g_lockline, 1)) {
-        if (SPU_LL_UNLIKELY(s_ll_stats != 0)) spu_lockline_note_holder(SPU_LL_RA);
+        if (SPU_LL_UNLIKELY(s_ll_stats != 0) && spu_lockline_stats_on()) spu_lockline_note_holder(SPU_LL_RA);
         return;
     }
     /* The wait is timed, and the holder snapshotted, only with the switch on:

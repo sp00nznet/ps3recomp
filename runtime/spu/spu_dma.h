@@ -217,13 +217,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     { static uint32_t s_pw = 1u;   /* 1: not read yet, 0: off, else the watched word */
       if (s_pw == 1u) { const char* e = getenv("PS3RECOMP_SPU_PUT_WATCH");
                         s_pw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
-      /* No mfc_is_put() filter: that condition hid PUTL (list) and the atomic
-       * line ops (PUTLLC/PUTLLUC), which write guest memory through the same
-       * memcpy but do not satisfy it. A watch that silently skips a whole class
-       * of transfers reads as "nobody writes this", which is the wrong
-       * conclusion and a hard one to notice. SDCRZ keeps its own test because
-       * it has no LSA operand. */
-      if (s_pw && (!mfc_is_get(cmd) || (cmd & 0xFFFFu) == MFC_SDCRZ_CMD) &&
+      if (s_pw && (mfc_is_put(cmd) || (cmd & 0xFFFFu) == MFC_SDCRZ_CMD) &&
           !(ea >> 32) && (uint32_t)ea <= s_pw && s_pw - (uint32_t)ea < size)
           spu_put_watch_hit(spu, lsa, ea, size, cmd, s_pw);
       /* SPU_PUTLOG=<n> (opt-in): report the first n guest-memory writes whatever
@@ -234,7 +228,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
       { static long s_pl = -2;
         if (s_pl == -2) { const char* e = getenv("SPU_PUTLOG");
                           s_pl = (e && *e) ? atol(e) : -1; }
-        if (s_pl > 0 && !(ea >> 32)) {
+        if (s_pl > 0 && !(ea >> 32) && (mfc_is_put(cmd) || (cmd & 0xFFFFu) == MFC_SDCRZ_CMD)) {
             static long s_n = 0;
             if (s_n < s_pl) {
                 s_n++;
@@ -249,11 +243,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
        * covers that word -- the read-side counterpart of SPU_PUTLOG. It answers
        * "did this SPU ever DMA that structure in", which is how you tell "the
        * SPU saw the data and ignored it" from "the SPU never asked for it". */
-      { static long s_gw = -2;
-        if (s_gw == -2) { const char* e = getenv("SPU_GETWATCH");
-                          s_gw = (e && *e) ? (long)strtoul(e, 0, 16) : -1; }
-        if (s_gw > 0 && mfc_is_get(cmd) && !(ea >> 32)
-            && (uint32_t)ea <= (uint32_t)s_gw && (uint32_t)s_gw - (uint32_t)ea < size) {
+      { static uint32_t s_gw = 1u;   /* as s_pw; a long is 32 bits on Windows, so EAs >= 2 GB were negative */
+        if (s_gw == 1u) { const char* e = getenv("SPU_GETWATCH");
+                          s_gw = e && *e ? (uint32_t)strtoul(e, 0, 16) & ~3u : 0u; }
+        if (s_gw && mfc_is_get(cmd) && !(ea >> 32)
+            && (uint32_t)ea <= s_gw && s_gw - (uint32_t)ea < size) {
             static int s_n = 0;
             if (PS3_LOG_FIRST(s_n, 400)) {
                 fprintf(stderr, "[getwatch] img=%d pc=0x%05X lr=0x%05X cmd=0x%02X"

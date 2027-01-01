@@ -477,7 +477,7 @@ static inline u128 spu_selb(u128 a, u128 b, u128 c) { return spu_selb_ref(a, b, 
  * special selectors (C bit 7 set) come from one lookup on the top nibble.
  * 9 vector operations against 15 for swap / select / swap back (clang -O2 -msse4.1). */
 static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
-#if defined(PS3RECOMP_SPU_VECTOR_LOOKUP) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VL__)
+#if SPU_X86 && defined(PS3RECOMP_SPU_VECTOR_LOOKUP) && defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VL__)
     const __m128i A=spu__xl(a),B=spu__xl(b),C=spu__xl(c);
     /* SPU bytes are reversed inside each host word. The selector already
        occupies its destination byte, only the source index needs XOR 3. */

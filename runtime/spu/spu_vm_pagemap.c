@@ -16,7 +16,12 @@ unsigned char g_vm_page_bitmap[65536 / 8];
 /* 4 KiB guard-page map for pages made PROT_NONE through vm_protect. The MFC
  * range check sees only 64 KiB page bases in g_vm_page_bitmap/VirtualQuery, so
  * a guard page inside a readable 64 KiB chunk was missed and memcpy faulted.
- * One bit per 64 KiB chunk says quickly whether to walk its 16 4 KiB bits. */
+ * One bit per 64 KiB chunk says quickly whether to walk its 16 4 KiB bits.
+ *
+ * Not on Windows: there the port's demand-commit handler opens a guard page on
+ * first touch, for a PPU store and an SPU copy alike, so refusing the DMA would
+ * drop a transfer whose PPU twin completes. */
+#ifndef _WIN32
 #include "../memory/vm_guard_hooks.h"
 
 static unsigned char g_vm_guard64[65536 / 8];
@@ -60,16 +65,9 @@ static int vm_guard_range_has_impl(uint32_t first, uint32_t last)
     return 0;
 }
 
-static void vm_guard_install(void)
+__attribute__((constructor)) static void vm_guard_install(void)
 {
     ps3_vm_guard_hook.note_protect = vm_guard_note_protect_impl;
     ps3_vm_guard_hook.range_has_guard = vm_guard_range_has_impl;
 }
-
-#if defined(_MSC_VER)
-#pragma section(".CRT$XCU", read)
-static void __cdecl vm_guard_ctor(void) { vm_guard_install(); }
-__declspec(allocate(".CRT$XCU")) void (__cdecl* vm_guard_ctor_)(void) = vm_guard_ctor;
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((constructor)) static void vm_guard_ctor(void) { vm_guard_install(); }
 #endif

@@ -70,6 +70,9 @@ int main(void)
     /* 6: SDCRZ over the word's 128-byte block -> one report, word zeroed. */
     check(mfc_do_transfer(ctx, 0, 0x20000, 128, MFC_SDCRZ_CMD) == 0, "SDCRZ covering");
     check(memory[WATCH] == 0 && memory[WATCH + 3] == 0, "SDCRZ zeroed");
+    /* 7: a GET above 2 GB, for SPU_GETWATCH (every page is marked committed). */
+    vm_base = (uint8_t*)((uintptr_t)memory - 0x80000000u);
+    check(mfc_do_transfer(ctx, 0x1100, 0x80020040u, 16, MFC_GET_CMD) == 0, "GET above 2 GB");
 
     free(ctx);
     puts("OK: put-watch transfers ran");

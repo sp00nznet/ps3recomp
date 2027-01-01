@@ -150,6 +150,18 @@ jobs:
             echo "no AVX2 on this runner: skipped"
           fi
 
+      # PS3RECOMP_VMX_FMA (#942): the packed vmaddfp/vaddfp/vsubfp against the per-lane forms.
+      - name: Run the VMX packed float test (FMA)
+        run: |
+          if grep -qw fma /proc/cpuinfo; then
+            ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} \
+              -std=c++17 -O2 -mfma -msse4.1 -ffp-contract=off -DPS3RECOMP_VMX_FMA \
+              -o /tmp/test_vmx_fma runtime/ppu/tests/test_vmx_fma.cpp
+            /tmp/test_vmx_fma
+          else
+            echo "no FMA on this runner: skipped"
+          fi
+
       # The SSE4.1 single-precision form (the default x86-64 build) against the scalar per-lane
       # forms and against the exact references, bit for bit, built as the runtime is.
       - name: Run the SPU float vector tests (SSE4.1)
@@ -161,6 +173,28 @@ jobs:
           done
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
+
+      # The AVX-512 forms (#920) and the opt-in ones (#945, #963), bit for bit against the same
+      # references. Only some hosted runners have AVX-512, so this checks them when it lands on one.
+      - name: Run the SPU vector tests (AVX-512)
+        run: |
+          if grep -qw avx512dq /proc/cpuinfo && grep -qw avx512vbmi /proc/cpuinfo; then
+            for d in "" "-DPS3RECOMP_SPU_WIDE_REPAIR -DPS3RECOMP_SPU_NATIVE_RZ -DPS3RECOMP_SPU_VECTOR_LOOKUP"; do
+              for t in test_spu_float_vector_scalar test_spu_float_exact test_spu_float_est test_spu_shufb test_spu_int_x86; do
+                ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+                  -std=gnu17 -O2 -mavx2 -mfma -mavx512f -mavx512vl -mavx512dq -mavx512bw -mavx512vbmi $d \
+                  -ffp-contract=off -UNDEBUG -I include -I runtime -I runtime/spu \
+                  -o /tmp/${t}_avx512 runtime/spu/tests/$t.c -lm
+              done
+              /tmp/test_spu_float_vector_scalar_avx512 4
+              /tmp/test_spu_float_exact_avx512
+              /tmp/test_spu_float_est_avx512
+              /tmp/test_spu_shufb_avx512
+              /tmp/test_spu_int_x86_avx512
+            done
+          else
+            echo "no AVX-512 VBMI on this runner: skipped"
+          fi
 
       # #716's SSE4.1 spu_shufb against the byte-loop reference: every selector pair per lane.
       - name: Run the SPU shufb test (SSE4.1)
