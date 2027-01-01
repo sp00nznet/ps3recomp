@@ -537,7 +537,7 @@ changes that are on by default are marked below.*
   *[@dean-k-pearce](https://github.com/dean-k-pearce)* (#823, PPU floats) and
   *@erikomis* (#664, libspurs_jq).
 
-**Held for the next round** (each PR carries the reason): rebases or small
+**Held for the next round**: rebases or small
 fixes on #750, #751, #766, #769, #773, #853, #859, #862, #878, #881, #898;
 opt-in or a gate A/B on #757, #772, #786, #809, #812, #868, #869, #883, #887,
 #889, #894, #896; drafts #848, #870, #890, #891. #833, #857 and #858 were
