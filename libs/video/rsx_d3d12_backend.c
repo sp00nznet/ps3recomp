@@ -4815,6 +4815,10 @@ static void render_frame(void)
      * costs little. */
     wait_for_gpu();
     draw_views_retire(&s_draw_views);
+    /* The sampler key includes the guest's LOD limits, so a title that animates
+     * them would fill the heap and then get the default samplers. Start over
+     * while the GPU is idle: every draw looks its samplers up again below. */
+    if (s_d3d.samp_n > 1536) s_d3d.samp_n = 2;
     rdoc_frame_begin(s_d3d.draw_count);
 
     /* Compile the real vertex program once its microcode is captured, and keep
