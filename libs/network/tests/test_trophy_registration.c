@@ -28,7 +28,7 @@ static void callback(u32 opd, u64 context, u64 status, u64 completed, u64 total,
     assert(status == (calls ? 8 : 3)); calls++;
 }
 static int hooked = -1;
-static void on_unlock(int id) { assert(sceNpTrophyHostUnlockTime(id)); hooked = id; }
+static void on_unlock(int id) { assert(ps3_trophy_unlock_time(id)); hooked = id; }
 int main(void)
 {
     char root[] = "/tmp/ps3recomp-trophy-XXXXXX";
@@ -53,14 +53,14 @@ int main(void)
     cellSysutilCheckCallback(); assert(calls == 2);
     /* The host hears of an unlock once, and can ask when it was. */
     s_contexts[1].total_trophies = 3;
-    sceNpTrophySetHostUnlockHook(on_unlock);
-    assert(!sceNpTrophyHostUnlockTime(2) && !sceNpTrophyHostUnlockTime(-1));
+    ps3_trophy_set_unlock_hook(on_unlock);
+    assert(!ps3_trophy_unlock_time(2) && !ps3_trophy_unlock_time(-1));
     assert(sceNpTrophyUnlockTrophy(1, 1, 2, NULL) == CELL_OK);
-    assert(hooked == 2 && sceNpTrophyHostUnlockTime(2) > 1 && !sceNpTrophyHostUnlockTime(1));
+    assert(hooked == 2 && ps3_trophy_unlock_time(2) > 1 && !ps3_trophy_unlock_time(1));
     hooked = -1;
     assert(sceNpTrophyUnlockTrophy(1, 1, 2, NULL) == SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED);
     assert(hooked == -1);
-    sceNpTrophySetHostUnlockHook(NULL);
+    ps3_trophy_set_unlock_hook(NULL);
     assert(sceNpTrophyUnlockTrophy(1, 1, 0, NULL) == CELL_OK);
     assert(sceNpTrophyTerm() == CELL_OK);
     char file[256]; snprintf(file, sizeof(file), "%s/NPWR00000.json", root);

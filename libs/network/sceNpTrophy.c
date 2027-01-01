@@ -202,10 +202,10 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
 
 static void (*s_unlock_hook)(int id);
 
-void sceNpTrophySetHostUnlockHook(void (*hook)(int id)) { s_unlock_hook = hook; }
+void ps3_trophy_set_unlock_hook(void (*hook)(int id)) { s_unlock_hook = hook; }
 
 /* When the first registered set's trophy was unlocked, or 0 if it is locked. */
-u64 sceNpTrophyHostUnlockTime(int id)
+u64 ps3_trophy_unlock_time(int id)
 {
     if (id < 0 || id >= SCE_NP_TROPHY_MAX_NUM_TROPHIES) return 0;
     for (int i = 1; i <= SCE_NP_TROPHY_MAX_CONTEXTS; i++)

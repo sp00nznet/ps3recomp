@@ -170,11 +170,12 @@ s32 sceNpTrophyGetGameProgress(SceNpTrophyContext context,
 void sceNpTrophySetStoragePath(const char* path);
 
 /* For the host program, so that it can draw its own pop-up and trophy list.
- * The hook runs on the guest thread that unlocked the trophy, once it is saved. */
-void sceNpTrophySetHostUnlockHook(void (*hook)(int id));
+ * The hook runs on the guest thread that unlocked the trophy, once it is saved.
+ * (Not sceNp*: gen_hle_nids.py registers those as firmware imports.) */
+void ps3_trophy_set_unlock_hook(void (*hook)(int id));
 /* Seconds since 1970 when the registered set's trophy was unlocked, 1 if the
  * time is unknown, 0 if it is locked or there is no such trophy. */
-u64 sceNpTrophyHostUnlockTime(int id);
+u64 ps3_trophy_unlock_time(int id);
 
 #ifdef __cplusplus
 }
