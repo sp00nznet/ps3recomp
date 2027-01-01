@@ -36,7 +36,13 @@ static void no_guest(const char* what) { fprintf(stderr, "FAIL fixture reached g
 CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index) { (void)index; no_guest("display buffers"); return NULL; }
 u32 cellGcmGetCurrentDisplayBufferId(void) { no_guest("display buffer id"); return 0; }
 unsigned cellGcm_flip_request_count(void) { no_guest("flip count"); return 0; }
-int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h) { (void)off; (void)pitch; (void)w; (void)h; no_guest("scanout"); return 0; }
+static u32 scanout_w, scanout_h;
+int cellGcm_current_scanout(u32* off, u32* pitch, u32* w, u32* h)
+{
+    if (!scanout_w) no_guest("scanout");
+    *off = 0; *pitch = scanout_w * 4; *w = scanout_w; *h = scanout_h;
+    return 1;
+}
 u32 cellGcmResolveOffset(u32 offset) { (void)offset; no_guest("offset"); return 0; }
 u32 cellGcmResolveLocated(int location, u32 offset)
 {
@@ -165,10 +171,63 @@ static void check_mip_fallback(void)
     s_d3d.srv_heap = NULL;
 }
 
+/* A frame without draws shows the title's own display buffer. It can be larger
+ * than the window, and a copy past the back buffer's edge loses the device. */
+static u8 shown[2 * 256];
+static UINT copied_w, copied_h;
+static HRESULT STDMETHODCALLTYPE map_shown(ID3D12Resource* res, UINT sub, const D3D12_RANGE* range, void** out)
+{ (void)res; (void)sub; (void)range; *out = shown; return S_OK; }
+static void STDMETHODCALLTYPE unmap_shown(ID3D12Resource* res, UINT sub, const D3D12_RANGE* range)
+{ (void)res; (void)sub; (void)range; }
+static HRESULT STDMETHODCALLTYPE create_shown(ID3D12Device* device, const D3D12_HEAP_PROPERTIES* heap,
+    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+    const D3D12_CLEAR_VALUE* clear, REFIID iid, void** out)
+{
+    static ID3D12ResourceVtbl rv;
+    static ID3D12Resource res = { &rv };
+    (void)device; (void)heap; (void)flags; (void)state; (void)clear; (void)iid;
+    if (desc->Width > sizeof shown) return E_OUTOFMEMORY;
+    rv.Map = map_shown; rv.Unmap = unmap_shown;
+    *out = &res;
+    return S_OK;
+}
+static void STDMETHODCALLTYPE ignore_barrier(ID3D12GraphicsCommandList* list, UINT n, const D3D12_RESOURCE_BARRIER* b)
+{ (void)list; (void)n; (void)b; }
+static void STDMETHODCALLTYPE note_copy(ID3D12GraphicsCommandList* list, const D3D12_TEXTURE_COPY_LOCATION* dst,
+    UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box)
+{
+    (void)list; (void)dst; (void)x; (void)y; (void)z; (void)box;
+    copied_w = src->PlacedFootprint.Footprint.Width;
+    copied_h = src->PlacedFootprint.Footprint.Height;
+}
+static void check_scanout_size(void)
+{
+    static ID3D12DeviceVtbl dv;
+    static ID3D12GraphicsCommandListVtbl lv;
+    ID3D12Device device = { &dv };
+    ID3D12GraphicsCommandList list = { &lv };
+    static u8 guest[4 * 8 * 4];                        /* 8x4 pixels, A,R,G,B */
+    for (u32 i = 0; i < 32; ++i) { guest[i * 4 + 1] = (u8)(i + 1); guest[i * 4 + 3] = (u8)(i + 101); }
+    dv.CreateCommittedResource = create_shown;
+    lv.ResourceBarrier = ignore_barrier;
+    lv.CopyTextureRegion = note_copy;
+    s_d3d.device = &device; s_d3d.cmd_list = &list;
+    s_d3d.width = 4; s_d3d.height = 2;
+    scanout_w = 8; scanout_h = 4;
+    vm_base = (u8*)((uintptr_t)guest - 0xC0000000u);   /* RSX local memory */
+    scanout_auto_present(0);
+    CHECK(copied_w == 4 && copied_h == 2, "a display buffer larger than the window is copied at the window's size");
+    CHECK(shown[0] == 1 && shown[4] == 3 && shown[256 + 12 + 2] == 101 + 2 * 8 + 6, "and shows the whole picture");
+    vm_base = NULL; scanout_w = scanout_h = 0;
+    s_d3d.device = NULL; s_d3d.cmd_list = NULL;
+    s_d3d.width = s_d3d.height = 0;
+}
+
 int main(void)
 {
     check_texture_changes();
     check_mip_fallback();
+    check_scanout_size();
     record_surface_copy(32, 32, 128, 16, 4);
     record_surface_copy(32, 512, 128, 33, 4);
     if (s_copy_count) return 1;

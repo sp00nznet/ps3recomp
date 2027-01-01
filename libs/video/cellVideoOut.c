@@ -22,6 +22,7 @@
  * -----------------------------------------------------------------------*/
 
 static u8  s_resolution_id  = CELL_VIDEO_OUT_RESOLUTION_720;
+static u8  s_output_id      = CELL_VIDEO_OUT_RESOLUTION_720;   /* the display's best mode */
 static u8  s_color_format   = CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8;
 static u8  s_aspect         = CELL_VIDEO_OUT_ASPECT_16_9;
 static u32 s_pitch          = 1280 * 4;
@@ -34,7 +35,7 @@ static void get_resolution_wh(u32 resId, u16* w, u16* h);
 
 void cellVideoOut_set_resolution(u8 resolutionId)
 {
-    s_resolution_id = resolutionId;
+    s_resolution_id = s_output_id = resolutionId;
 
     /* Update pitch based on resolution (host-endian helper; the public
      * cellVideoOutGetResolution writes guest big-endian now) */
@@ -215,36 +216,23 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
     const u16 rates_be = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ |
                                      CELL_VIDEO_OUT_REFRESH_RATE_50HZ);
 
-    /* Report supported modes */
+    /* The modes up to the output's own: a title may take the best one listed
+     * (The Simpsons Arcade Game does), and this is a 720p display unless the
+     * port has set another (cellVideoOut_set_resolution). */
+    static const u8 modes[] = { CELL_VIDEO_OUT_RESOLUTION_480, CELL_VIDEO_OUT_RESOLUTION_576,
+                                CELL_VIDEO_OUT_RESOLUTION_720, CELL_VIDEO_OUT_RESOLUTION_1080 };
+    u16 w, h, best;
+    get_resolution_wh(s_output_id, &w, &best);
     int idx = 0;
-
-    /* 480p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_480;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    info->availableModes[idx].refreshRates = rates_be;
-    idx++;
-
-    /* 576p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_576;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    info->availableModes[idx].refreshRates = rates_be;
-    idx++;
-
-    /* 720p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_720;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    info->availableModes[idx].refreshRates = rates_be;
-    idx++;
-
-    /* 1080p */
-    info->availableModes[idx].resolutionId = CELL_VIDEO_OUT_RESOLUTION_1080;
-    info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
-    info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
-    info->availableModes[idx].refreshRates = rates_be;
-    idx++;
+    for (u32 i = 0; i < sizeof modes; i++) {
+        get_resolution_wh(modes[i], &w, &h);
+        if (h > best) continue;
+        info->availableModes[idx].resolutionId = modes[i];
+        info->availableModes[idx].scanMode     = CELL_VIDEO_OUT_SCAN_MODE_PROGRESSIVE;
+        info->availableModes[idx].aspect       = CELL_VIDEO_OUT_ASPECT_16_9;
+        info->availableModes[idx].refreshRates = rates_be;
+        idx++;
+    }
 
     info->availableModeCount = (u8)idx;
 

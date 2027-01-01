@@ -4880,15 +4880,16 @@ static void scanout_auto_present(u32 fi)
         return;
     extern u8* vm_base;
     if (!vm_base) return;
-    const u32 up_pitch = (gw * 4u + 255u) & ~255u;   /* 256-byte rows */
+    /* The picture fills the window whatever size the title's buffer has: a copy
+     * larger than the back buffer (1080p in a 720p window) loses the device. */
+    const u32 w = s_d3d.width, h = s_d3d.height;
+    const u32 up_pitch = (w * 4u + 255u) & ~255u;   /* 256-byte rows */
     static ID3D12Resource* up = NULL;
-    static u32 up_w = 0, up_h = 0;
-    if (!up || up_w != gw || up_h != gh) {
-        if (up) { up->lpVtbl->Release(up); up = NULL; }
+    if (!up) {
         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC bd = {0};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width  = (u64)up_pitch * gh; bd.Height = 1;
+        bd.Width  = (u64)up_pitch * h; bd.Height = 1;
         bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -4897,7 +4898,6 @@ static void scanout_auto_present(u32 fi)
                 D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
                 &IID_ID3D12Resource, (void**)&up)))
             return;
-        up_w = gw; up_h = gh;
     }
     /* RSX local memory is mapped at guest 0xC0000000. The guest is a
      * big-endian PPC title: its 32-bit pixels land as A,R,G,B bytes, so
@@ -4907,17 +4907,18 @@ static void scanout_auto_present(u32 fi)
     { const u8* srow = vm_base + 0xC0000000u + off;
       void* m = NULL; D3D12_RANGE nr = {0, 0};
       if (FAILED(up->lpVtbl->Map(up, 0, &nr, &m)) || !m) return;
-      for (u32 y = 0; y < gh; y++) {
-          const u8* s = srow + (size_t)y * gpitch;
+      for (u32 y = 0; y < h; y++) {
+          const u8* row = srow + (size_t)(y * gh / h) * gpitch;
           u8* dp = (u8*)m + (size_t)y * up_pitch;
-          for (u32 x = 0; x < gw; x++) {
-              dp[x*4+0] = s[x*4+1];
-              dp[x*4+1] = s[x*4+2];
-              dp[x*4+2] = s[x*4+3];
+          for (u32 x = 0; x < w; x++) {
+              const u8* s = row + (size_t)(x * gw / w) * 4;
+              dp[x*4+0] = s[1];
+              dp[x*4+1] = s[2];
+              dp[x*4+2] = s[3];
               dp[x*4+3] = 0xFF;
           }
       }
-      D3D12_RANGE wr = {0, (SIZE_T)up_pitch * gh};
+      D3D12_RANGE wr = {0, (SIZE_T)up_pitch * h};
       up->lpVtbl->Unmap(up, 0, &wr); }
 
     D3D12_RESOURCE_BARRIER gb = {0};
@@ -4934,8 +4935,8 @@ static void scanout_auto_present(u32 fi)
     sl.pResource = up; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     sl.PlacedFootprint.Offset = 0;
     sl.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sl.PlacedFootprint.Footprint.Width    = gw;
-    sl.PlacedFootprint.Footprint.Height   = gh;
+    sl.PlacedFootprint.Footprint.Width    = w;
+    sl.PlacedFootprint.Footprint.Height   = h;
     sl.PlacedFootprint.Footprint.Depth    = 1;
     sl.PlacedFootprint.Footprint.RowPitch = up_pitch;
     s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dl, 0, 0, 0, &sl, NULL);

@@ -483,7 +483,11 @@ the SPU helpers. The changes that are on by default are marked below.*
   which hung *Twisted Metal*.
 - **`cellVideoOutGetDeviceInfo` and `cellAudioOutGetDeviceInfo`** fill the
   console's layout (*[@dysasm](https://github.com/dysasm)*, #858), and the
-  `cellPamf` stream info is big-endian (*@dysasm*, #862).
+  `cellPamf` stream info is big-endian (*@dysasm*, #862). Titles can now read
+  the list of display modes, and some take its largest, so the list ends at
+  720p. A port that wants 1080p calls
+  `cellVideoOut_set_resolution(CELL_VIDEO_OUT_RESOLUTION_1080)` before the game
+  starts.
 - **HLE imports that take a float or double** read it from the FP registers
   (*[@arithon-f](https://github.com/arithon-f)*, new, #940), and trophy info
   reaches the guest big-endian (#939).
@@ -558,6 +562,9 @@ the SPU helpers. The changes that are on by default are marked below.*
 - **The picture ends where the video mode does.** A display buffer can be taller
   than the mode. *Starhawk* registers 1280x768 in 720p, and all 768 lines were
   squeezed into the window (Vulkan; Metal still does it).
+- **A 1080p title no longer loses the legacy D3D12 device.** A frame without
+  draws copied the display buffer 1:1 into the window, and 1080p did not fit. It
+  is now scaled. *The Simpsons Arcade Game* runs in 1080p this way.
 - **Vulkan draws into the same targets share a render pass** under
   `VK_DRAW_BATCH=1`. Each draw had a pass and a full barrier of its own, and the
   GPU did little else: 2,000 test quads take 4 ms instead of 24. The dialogue

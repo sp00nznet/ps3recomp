@@ -61,13 +61,20 @@ static void test_device_info_layouts(void)
           "cellVideoOutGetDeviceInfo(PRIMARY) succeeds");
     CHECK(vm_read8(vinfo_ea + 0x00) == 1, "VideoOutDeviceInfo.portType == HDMI (1)");
     CHECK(vm_read16(vinfo_ea + 0x02) == 100, "VideoOutDeviceInfo.latency == BE 100");
-    CHECK(vm_read8(vinfo_ea + 0x04) == 4, "VideoOutDeviceInfo.availableModeCount == 4");
+    CHECK(vm_read8(vinfo_ea + 0x04) == 3, "VideoOutDeviceInfo.availableModeCount == 3");
+    CHECK(vm_read8(vinfo_ea + 0x20 + 2 * 8) == CELL_VIDEO_OUT_RESOLUTION_720,
+          "a 720p display offers nothing above 720p");
     CHECK(vm_read8(vinfo_ea + 0x05) == 1, "VideoOutDeviceInfo.state == AVAILABLE (1)");
     CHECK(vm_read32(vinfo_ea + 0x1C) == 100, "VideoOutDeviceInfo.colorInfo.gamma == BE 100 @+0x1C");
     CHECK(vm_read8(vinfo_ea + 0x20) == CELL_VIDEO_OUT_RESOLUTION_480,
           "VideoOutDeviceInfo.availableModes[0] starts at +0x20");
     CHECK(vm_read16(vinfo_ea + 0x26) == 0x0005u,
           "VideoOutDeviceInfo.availableModes[0].refreshRates == BE 0x0005");
+    cellVideoOut_set_resolution(CELL_VIDEO_OUT_RESOLUTION_1080);
+    cellVideoOutGetDeviceInfo(CELL_VIDEO_OUT_PRIMARY, 0, (CellVideoOutDeviceInfo*)(uintptr_t)vinfo_ea);
+    CHECK(vm_read8(vinfo_ea + 0x04) == 4 &&
+          vm_read8(vinfo_ea + 0x20 + 3 * 8) == CELL_VIDEO_OUT_RESOLUTION_1080,
+          "a port that sets 1080p offers it");
 
     /* 2. CellAudioOutDeviceInfo (136 bytes = 0x88, latency @+0x06, 8-byte modes @+0x08) */
     const u32 ainfo_ea = 0x3200;
