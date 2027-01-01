@@ -5,6 +5,7 @@ All settings are optional. Set them before starting the program. Choose trusted 
 - `PS3RECOMP_D3D12_SHADER_CACHE` names the writable directory for newly compiled variants. The parent must exist.
 - `PS3RECOMP_D3D12_INITIAL_CACHE` names the root of a read-only seed pack. Records live in its `dxbc-v2` subdirectory. Keep the writable directory separate.
 - `PS3RECOMP_D3D12_DXBC_PRELOAD=1` reads up to 2,048 validated records and 64 MiB of payload on startup, seed first, then local. This trades startup I/O and memory for fewer reads at first use. Entries outside the budget still use disk lookup.
+- `PS3RECOMP_D3D12_TRUSTED_DXBC_PRODUCER=<stamp>:<size>` (eight hex digits each) also accepts seed records built by that compiler DLL. It needs `PS3RECOMP_D3D12_DXBC_PRELOAD=1` and does not cover records beyond the preload budget. It selects a compiler and does not authenticate the pack.
 - `PS3RECOMP_D3D12_SHADER_CACHE_DISABLE=1` bypasses caching.
 
 With either directory configured, a 128-entry hot cache holds up to 32 MiB of source and bytecode. Keys include source bytes, entry point, profile, flags and the compiler DLL timestamp and image size. Missing, stale or damaged records fall back to the compiler. Pipeline creation stays on demand. No driver cache settings change.
