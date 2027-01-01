@@ -3589,8 +3589,8 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
             if (!(tex_mask & (1u << u))) continue;
             rsx_dsp_texture t;
             eng_get_texture(u, &t);
-            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u", u, t.location, t.offset,
-                    t.format & 0xFFu, t.width, t.height);
+            fprintf(s_pd.draws_log, " t%u %u:0x%08X f%02X %ux%u m%u p%u", u, t.location, t.offset,
+                    t.format & 0xFFu, t.width, t.height, t.mipmaps, t.pitch);
         }
         fprintf(s_pd.draws_log, "\n");
     }
