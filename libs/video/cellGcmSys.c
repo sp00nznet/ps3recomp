@@ -2274,6 +2274,7 @@ void cellGcm_ref_on_poll(void)
 
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
 static uint64_t s_tr_sema_t0;          /* PS3RECOMP_TRACE: the same */
+static unsigned long long s_sema_bound_t0;   /* GCM_SEMA_ACQUIRE_MS: the same, 0 = not waiting */
 
 /* RSX_WALKER_PROF=<file>: an in-process sampling profile of the FIFO walker
  * thread, for hosts where an external sampler cannot attach. Once
@@ -3014,6 +3015,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                         ps3_trace_span(PS3_TR_RSX_SEMA_WAIT, s_tr_sema_t0, ps3_trace_now(), s_sema_offset, v);
                         s_tr_sema_t0 = 0;
                     }
+                    if (m == 0x68u && vm_read32(la) == v) s_sema_bound_t0 = 0;
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
                         /* First what was drawn into main memory, then the label. */
@@ -3048,12 +3050,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * label nobody services yet) would wedge the drain, so after
                  * <ms> on the same acquire it is consumed and said so. inFAMOUS 2
                  * acquires a label its SPU lighting writes each frame: waiting
-                 * here is what orders the RSX's sampling after that write. */
-                static u32 b_off, b_val; static unsigned long long b_t0;
+                 * here is what orders the RSX's sampling after that write.
+                 * The bound is per wait: Twisted Metal's frame limiter acquires
+                 * the same label with the same value every frame, and a clock
+                 * left running after a satisfied wait cut one short every <ms>. */
+                static u32 b_off, b_val;
                 extern unsigned long long ps3_ms_now(void);
                 const unsigned long long now = ps3_ms_now();
-                if (!b_t0 || b_off != s_sema_offset || b_val != v) { b_off = s_sema_offset; b_val = v; b_t0 = now; }
-                if (!blk_ms || now - b_t0 < blk_ms) {
+                if (!s_sema_bound_t0 || b_off != s_sema_offset || b_val != v) { b_off = s_sema_offset; b_val = v; s_sema_bound_t0 = now; }
+                if (!blk_ms || now - s_sema_bound_t0 < blk_ms) {
                     if (PS3_FT_ON() && !s_ft_sema_t0) s_ft_sema_t0 = ps3_ft_now();
                     if (!s_tr_sema_t0 && ps3_trace_on()) s_tr_sema_t0 = ps3_trace_now();
                     sem_blocked = 1; break;
@@ -3061,7 +3066,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 { static int tn; if (PS3_LOG_FIRST(tn, 12))
                     fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %u ms (label 0x%08X)\n",
                             s_sema_offset, v, blk_ms, vm_read32(la)); }
-                b_t0 = 0;
+                s_sema_bound_t0 = 0;
                 if (s_tr_sema_t0) {   /* PS3RECOMP_TRACE: the bounded wait ended without the value */
                     ps3_trace_span(PS3_TR_RSX_SEMA_WAIT, s_tr_sema_t0, ps3_trace_now(), s_sema_offset, v);
                     s_tr_sema_t0 = 0;
