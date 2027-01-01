@@ -32,6 +32,7 @@ extern "C" {
 /* cellSpursRemoveWorkload while a policy module still runs. A title's teardown
  * loop retries on exactly this value. */
 #define CELL_SPURS_POLICY_MODULE_ERROR_BUSY     0x8041080A
+#define CELL_SPURS_POLICY_MODULE_ERROR_STAT     0x8041080F
 
 #define CELL_SPURS_TASK_ERROR_AGAIN             (CELL_ERROR_BASE_SPURS_TASK | 0x01)
 #define CELL_SPURS_TASK_ERROR_INVAL             (CELL_ERROR_BASE_SPURS_TASK | 0x02)

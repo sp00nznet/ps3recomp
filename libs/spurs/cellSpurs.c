@@ -4017,15 +4017,21 @@ s32 cellSpursQueuePopBody(u64 queue_ea, u64 data_ea, u32 isPeek, u32 isBlocking)
 
 /* cellSpursRequestIdleSpu(spurs, wid, count): the workload may also run on up to
  * `count` SPUs beyond its ready count. Stored in the instance byte the
- * kernel reads (SPURS_WKL_IDLE2). */
+ * kernel reads (SPURS_WKL_IDLE2).
+ *
+ * An instance with 32 workloads has no idle counts: those bytes are the ready
+ * counts of workloads 16-31, so storing one there started the wrong workload.
+ * Starhawk's job manager names the answer it expects instead: it asserts unless
+ * the call returns CELL_OK or 0x8041080F. */
 s32 cellSpursRequestIdleSpu(u64 spurs_ea, u64 wid64, u64 count64)
 {
     const u32 wid = (u32)wid64, count = (u32)count64;
     if (!spurs_ea) return CELL_SPURS_CORE_ERROR_NULL_POINTER;
-    if (wid >= CELL_SPURS_MAX_WORKLOAD) return CELL_SPURS_CORE_ERROR_INVAL;
     struct SpursInst* si;
     s32 rc = spurs_api_lock((u32)spurs_ea, &si);
     if (rc) return rc;
+    if (si->is2) { spurs_api_unlock(si); return CELL_SPURS_POLICY_MODULE_ERROR_STAT; }
+    if (wid >= CELL_SPURS_MAX_WORKLOAD) { spurs_api_unlock(si); return CELL_SPURS_CORE_ERROR_INVAL; }
     if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != si->ea) {
         spurs_api_unlock(si); return CELL_SPURS_CORE_ERROR_SRCH;   /* same as SetMaxContention */
     }
