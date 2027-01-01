@@ -929,7 +929,7 @@ First release here, 2 PRs in **v0.18.0**.
   records the hop before waking the next worker (#882). Guest point size and
   point-sprite coordinates on Vulkan (#885), and on D3D12, which had dropped
   non-indexed point draws, as quads (#886).
-- **v0.22.0, 37 PRs.** The legacy D3D12 renderer, default changes: the per-draw
+- **v0.22.0, 38 PRs.** The legacy D3D12 renderer, default changes: the per-draw
   alpha test in guest shaders (#928), `INLINE_ARRAY` draws (#926), strips and
   fans that continue across index batches and honour the restart index (#922),
   the guest's LOD limits (#878), whole mip chains (#959), 1:1 surface copies
@@ -949,9 +949,10 @@ First release here, 2 PRs in **v0.18.0**.
     (#942), AVX-512 extended-range repair (#963), exact fingerprint reuse
     (#943), and no clearing of memory a job image is about to fill (#962).
   - The FIFO tail is published before a ring is recycled with GET at its start
-    (#916), and a missing AutoLoad2 slot reports no data (#881). Opt-in: 2D
-    FIFO offsets kept out of the draw state (#950), and a high-resolution frame
-    clock in the project template (#921).
+    (#916), and a missing AutoLoad2 slot reports no data (#881). 2D FIFO
+    offsets are kept out of the draw state (#950, first as an opt-in).
+    Opt-in: a high-resolution frame clock in the project template (#921), and
+    SPURS Task2 on top of pclapida's #848 (`PS3RECOMP_SPURS_TASK2`, #786).
 
 ### feanor-noldorin — [@feanor-noldorin](https://github.com/feanor-noldorin)
 First release here, 1 PR in **v0.18.0**.
@@ -1118,6 +1119,11 @@ First release here, 4 PRs in **v0.20.0**, from a *Folklore* port on macOS.
   instead of the driver's choice (#813).
 - Opt-in sharing of one own-target copy between a pass's draws,
   `PS3RECOMP_ENG_FEEDBACK_PER_PASS=1` (#814).
+- **v0.22.0, 1 PR.** The RSX's 2D engines no longer write the 3D draw state: a
+  FIFO subchannel belongs to the object bound to it (#815). *Folklore*'s leaf
+  cards had drawn as black boxes, and so had *Gran Turismo 5*'s foliage, which
+  nycdubliner confirmed. The same rule now routes the FIFO walker, which is how
+  the missing memory copy engine turned up.
 
 ### pedrowallybandeira — [@pedrowallybandeira](https://github.com/pedrowallybandeira)
 First release here, 3 PRs in **v0.20.0**.
@@ -1239,6 +1245,11 @@ First release here, 1 PR in **v0.22.0**.
   the pushes to one event queue, `SPU_PUTLOG` the first SPU writes, and
   `SPU_GETWATCH` every DMA read of an address (#934).
 - Ported *Initial D Extreme Stage* on ps3recomp (#935).
+
+### pclapida — [@pclapida](https://github.com/pclapida)
+First release here, 1 PR in **v0.22.0**.
+- **A SPURS task is told which task it is by the dispatch that runs it**, not by
+  globals that two dispatches could overwrite (#848).
 
 ### ksknsjekss-netizen — [@ksknsjekss-netizen](https://github.com/ksknsjekss-netizen)
 - **Issues #875 and #876**: a fixed memory size from lv2 syscall 352 and a wrong
