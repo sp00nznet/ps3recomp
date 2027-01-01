@@ -5362,6 +5362,43 @@ static u32 ld_shadow_descs(const u8* fp_uc, u32 fp_size, rsx_fp_shadow_desc out[
     return mask;
 }
 
+/* What SET_TEXTURE_ADDRESS asks of each fetch, as the shared draw engine bakes
+ * it into the program (rsx_draw_engine.c): gamma, sRGB texels made linear, and
+ * the expansion of unsigned texels to -1..1. Returns whether any unit the
+ * program samples wants either. Without it Twisted Metal came out pale: orange
+ * flames cream, an olive sky teal. LD_COLOR_CONVERT=0: neither of them, nor the
+ * sRGB framebuffer write, as before. */
+static int ld_color_convert(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("LD_COLOR_CONVERT"); on = !(e && *e == '0'); }
+    return on && ld_fp_constants_buffered();      /* that translator only */
+}
+
+static int ld_color_units(const u8* fp_uc, u32 fp_size, u8 gamma[16], u8 expand[16])
+{
+    memset(gamma, 0, 16);
+    memset(expand, 0, 16);
+    if (!ld_color_convert()) return 0;
+    u32 any = 0;
+    for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+        rsx_dsp_texture t;
+        rsx_dsp_get_texture(&g.rsx, u, &t);
+        if (!t.enabled) continue;
+        gamma[u]  = rsx_texture_gamma_mask(t.format, t.remap, t.filter, t.wrap);
+        expand[u] = rsx_texture_expand_mask(t.format, t.remap, t.filter, t.wrap);
+        any |= gamma[u] | expand[u];
+    }
+    if (!any) return 0;                           /* the common draw: no program scan */
+    const u32 gamma_units  = rsx_fp_texture_gamma_units(fp_uc, fp_size, gamma);
+    const u32 expand_units = rsx_fp_texture_expand_units(fp_uc, fp_size, expand);
+    for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
+        if (!((gamma_units >> u) & 1u)) gamma[u] = 0;
+        if (!((expand_units >> u) & 1u)) expand[u] = 0;
+    }
+    return (gamma_units | expand_units) != 0;
+}
+
 /* A graphics PSO with the depth bounds test enabled.
  *
  * D3D12_GRAPHICS_PIPELINE_STATE_DESC has no field for the test: it lives in
@@ -6287,6 +6324,19 @@ static ID3D12PipelineState* get_pso(
     rsx_fp_shadow_desc shadow[16];
     const u32 shadow_mask = ld_shadow_descs(fp_uc, fp_size, shadow);
     if (shadow_mask) key = fnv1a(shadow, sizeof(shadow), key);
+    u8 gamma[16], expand[16];
+    const int color_units = ld_color_units(fp_uc, fp_size, gamma, expand);
+    if (color_units) {
+        key = fnv1a(gamma, sizeof(gamma), key);
+        key = fnv1a(expand, sizeof(expand), key);
+    }
+    /* 0x1FEC SET_SHADER_PACKER, 0x0208 SET_SURFACE_FORMAT */
+    const u32 srgb_output = ld_color_convert() && rsx_fp_srgb_output_enabled(
+        rsx_dsp_reg(&g.rsx, 0x1FECu), fp_ctrl, rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
+    if (srgb_output) {
+        static const u32 srgb_tag = 0x42475253u;  /* "SRGB" */
+        key = fnv1a(&srgb_tag, sizeof(srgb_tag), key);
+    }
     /* Units whose fetch is wrapped to rebuild a float from RGBA8 bytes
      * (ld_x32_surface): baked into the HLSL, so identity. Only when set. */
     const u32 x32_mask = ld_x32_units();
@@ -6379,13 +6429,11 @@ static ID3D12PipelineState* get_pso(
     u32 decompiled_constant_count = 0;
     int fi;
     if (ld_fp_constants_buffered()) {
-        fi = shadow_mask
-            ? rsx_fp_decompile_buffered_shadow_ex(
-                fp_uc, fp_size, fp_ctrl, cube_mask, shadow, ps_hlsl,
-                sizeof(ps_hlsl), &decompiled_constant_count)
-            : rsx_fp_decompile_buffered_ex(
-                fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
-                sizeof(ps_hlsl), &decompiled_constant_count);
+        const u8* const gm = color_units ? gamma : NULL;
+        const u8* const xm = color_units ? expand : NULL;
+        fi = rsx_fp_decompile_buffered_shadow_color_expand_ex(
+                fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask ? shadow : NULL, gm, xm,
+                ps_hlsl, sizeof(ps_hlsl), &decompiled_constant_count);
         if (fi <= 0 && shadow_mask) {
             /* The comparison is refused for some fetches (TXB/TXL/TXD on a
              * comparing unit). Draw it uncompared, as before, rather than
@@ -6395,12 +6443,16 @@ static ID3D12PipelineState* get_pso(
                 fprintf(stderr, "[shadow16] comparison rejected by the translator "
                                 "(units 0x%X); program translated without it\n",
                         shadow_mask);
-            fi = rsx_fp_decompile_buffered_ex(
-                fp_uc, fp_size, fp_ctrl, cube_mask, ps_hlsl,
-                sizeof(ps_hlsl), &decompiled_constant_count);
+            fi = rsx_fp_decompile_buffered_shadow_color_expand_ex(
+                fp_uc, fp_size, fp_ctrl, cube_mask, NULL, gm, xm,
+                ps_hlsl, sizeof(ps_hlsl), &decompiled_constant_count);
         }
         if (fi > 0 &&
             decompiled_constant_count != g.fp_constants.count)
+            fi = -1;
+        /* before the alpha test, which reads alpha only and leaves it alone */
+        if (fi > 0 && srgb_output &&
+            rsx_fp_apply_srgb_output(ps_hlsl, sizeof(ps_hlsl)) < 0)
             fi = -1;
         if (fi > 0 && rs.alpha_test_enable &&
             rsx_fp_apply_alpha_test_buffered(
