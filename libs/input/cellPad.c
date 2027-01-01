@@ -100,7 +100,11 @@ typedef struct {
 static int           s_pad_initialized = 0;
 static u32           s_max_connect = 0;
 static u32           s_port_setting[CELL_PAD_MAX_PORT_NUM];
-static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
+static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];   /* what the title reads */
+/* Where the pollers write: s_host_state itself, or the input thread's own copy
+ * (see pad_thread_main), which is published whole. A poll clears a port with no
+ * controller before the keyboard fills it, so a title must not read it midway. */
+static PadHostState* s_poll_state = s_host_state;
 /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
 static int s_data_fresh[PAD_MAX_HOST_PORTS];
 
@@ -122,6 +126,7 @@ static int s_sdl_inited = 0;
  * here, and the Vulkan backend's pump, run under this lock. */
 static SDL_SpinLock s_sdl_lock;
 void ps3recomp_sdl_lock(void)   { SDL_AtomicLock(&s_sdl_lock); }
+int  ps3recomp_sdl_trylock(void) { return SDL_AtomicTryLock(&s_sdl_lock) == SDL_TRUE; }
 void ps3recomp_sdl_unlock(void) { SDL_AtomicUnlock(&s_sdl_lock); }
 #endif
 
@@ -153,6 +158,10 @@ static volatile char s_poll_lock;
 static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
 static void pad_lock(void)     { while (!pad_lock_try()) pad_yield(); }
 static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
+/* Around one copy of a report, never across a host call. */
+static volatile char s_publish_lock;
+static void pad_publish_lock(void)   { while (__atomic_test_and_set(&s_publish_lock, __ATOMIC_ACQUIRE)) pad_yield(); }
+static void pad_publish_unlock(void) { __atomic_clear(&s_publish_lock, __ATOMIC_RELEASE); }
 
 /* CELL_PAD_STATUS_ASSIGN_CHANGES: a port whose reported connection changed
  * since the title last asked (cellPadGetInfo/GetInfo2/PeriphGetInfo), as
@@ -195,6 +204,9 @@ typedef struct {
     unsigned long long sent_ms; /* when (pad_now_ms), 0 = nothing to renew */
 } PadRumble;
 static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
+#if PAD_BACKEND_SDL2
+static int s_rumble_req[PAD_MAX_HOST_PORTS];   /* set by a title, sent by the input thread */
+#endif
 
 static unsigned long long pad_now_ms(void);
 
@@ -337,7 +349,7 @@ static void pad_poll_keyboard(void)
     if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
     if (off) return;
 
-    PadHostState* hs = &s_host_state[0];
+    PadHostState* hs = &s_poll_state[0];
 #ifdef PAD_OSK_OWNS_KEYBOARD
     /* Typing into an open native OSK must not also drive the pad, and a key
      * that closed it (Return on OK) is ignored until it is released. */
@@ -629,7 +641,7 @@ static void pad_sdl_close(int p, int gone)
     s_sdl_controllers[p] = NULL;
     s_sdl_ids[p] = -1;
     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
-    pad_host_release(&s_host_state[p]);
+    pad_host_release(&s_poll_state[p]);
 }
 
 /* Open every game controller SDL lists that no port has yet. */
@@ -700,15 +712,16 @@ static void pad_poll_sdl2(void)
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         SDL_GameController* gc = s_sdl_controllers[i];
         if (!gc) {
-            pad_host_release(&s_host_state[i]);
+            pad_host_release(&s_poll_state[i]);
             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
             continue;
         }
 
-        s_host_state[i].connected = 1;
+        s_poll_state[i].connected = 1;
 
         /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
-        if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
+        if (__atomic_exchange_n(&s_rumble_req[i], 0, __ATOMIC_ACQUIRE) ||
+            (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS))
             pad_sdl_rumble_send(i);
 
         u16 btns = 0;
@@ -733,29 +746,29 @@ static void pad_poll_sdl2(void)
         if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
 
-        s_host_state[i].buttons = btns;
+        s_poll_state[i].buttons = btns;
 
         /* Analog sticks */
-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
+        s_poll_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
+        s_poll_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+        s_poll_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
+        s_poll_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
 
         /* Triggers */
-        s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
-        s_host_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
+        s_poll_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
+        s_poll_state[i].trigger_r2 = pad_sdl_trigger_to_u8(rt);
 
         /* Pressure: SDL has digital buttons, so 0 or 255 */
-        s_host_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
-        s_host_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
-        s_host_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
-        s_host_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
-        s_host_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
-        s_host_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
-        s_host_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
-        s_host_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
-        s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
-        s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+        s_poll_state[i].press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        s_poll_state[i].press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        s_poll_state[i].press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        s_poll_state[i].press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        s_poll_state[i].press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        s_poll_state[i].press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        s_poll_state[i].press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        s_poll_state[i].press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        s_poll_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        s_poll_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
     }
 }
 
@@ -838,8 +851,82 @@ static unsigned long long pad_now_ms(void)
 #endif
 }
 
+#if PAD_BACKEND_SDL2
+/* Input thread. SDL's controller update stalls now and then while it looks for
+ * devices (about 8 ms every second or two on a Steam Deck), and a rumble call
+ * takes 1-3 ms. On the guest thread that asked, usually the title's main
+ * thread, each is a missed frame. So one thread makes every controller call
+ * and publishes the state; a title reads the latest and leaves its rumble
+ * requests to be sent. On by default on Linux; PS3RECOMP_PAD_THREAD=0 polls on
+ * the calling thread as before, =1 turns the thread on elsewhere. */
+static SDL_Thread*  s_pad_thread;               /* cellPadInit/End only */
+static int          s_pad_thread_on;            /* titles leave the polling to it */
+static int          s_pad_thread_stop;
+static PadHostState s_thread_state[PAD_MAX_HOST_PORTS];
+
+static int SDLCALL pad_thread_main(void* arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&s_pad_thread_stop, __ATOMIC_ACQUIRE)) {
+        pad_lock();
+        ps3recomp_sdl_lock();
+        pad_poll_sdl2();
+        if (!s_thread_state[0].connected) pad_poll_keyboard();
+        ps3recomp_sdl_unlock();
+        pad_publish_lock();
+        memcpy(s_host_state, s_thread_state, sizeof s_host_state);
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) __atomic_store_n(&s_data_fresh[i], 1, __ATOMIC_RELEASE);
+        pad_publish_unlock();
+        pad_track_assign();
+        pad_unlock();
+        SDL_Delay(PAD_POLL_INTERVAL_MS);
+    }
+    return 0;
+}
+
+static void pad_thread_start(void)
+{
+#ifdef __linux__
+    int on = 1;
+#else
+    int on = 0;
+#endif
+    const char* e = getenv("PS3RECOMP_PAD_THREAD");
+    if (e && *e) on = e[0] != '0';
+    if (!on || s_pad_thread) return;
+#ifdef SDL_HINT_AUTO_UPDATE_JOYSTICKS
+    /* or the window's event pump would run the controller update as well */
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+#endif
+    memcpy(s_thread_state, s_host_state, sizeof s_thread_state);
+    memset(s_rumble_req, 0, sizeof s_rumble_req);
+    s_poll_state = s_thread_state;
+    s_pad_thread_stop = 0;
+    __atomic_store_n(&s_pad_thread_on, 1, __ATOMIC_RELEASE);
+    s_pad_thread = SDL_CreateThread(pad_thread_main, "cellPad", NULL);
+    if (!s_pad_thread) {
+        s_poll_state = s_host_state;
+        __atomic_store_n(&s_pad_thread_on, 0, __ATOMIC_RELEASE);
+    }
+}
+
+/* Not under pad_lock: the thread takes it. */
+static void pad_thread_finish(void)
+{
+    if (!s_pad_thread) return;
+    __atomic_store_n(&s_pad_thread_stop, 1, __ATOMIC_RELEASE);
+    SDL_WaitThread(s_pad_thread, NULL);
+    s_pad_thread = NULL;
+    s_poll_state = s_host_state;
+    __atomic_store_n(&s_pad_thread_on, 0, __ATOMIC_RELEASE);
+}
+#endif
+
 static void pad_poll_backend(void)
 {
+#if PAD_BACKEND_SDL2
+    if (__atomic_load_n(&s_pad_thread_on, __ATOMIC_ACQUIRE)) return;   /* s_host_state is kept fresh */
+#endif
     static unsigned long long s_last_ms = 0;
     unsigned long long now = pad_now_ms();
     if (s_last_ms && now - s_last_ms < PAD_POLL_INTERVAL_MS) return;
@@ -906,6 +993,9 @@ s32 cellPadInit(u32 max_connect)
         s_port_reported[i] = s_host_state[i].connected || i == 0;
         s_port_changed[i] = 0;
     }
+#if PAD_BACKEND_SDL2
+    pad_thread_start();
+#endif
 
     return CELL_OK;
 }
@@ -917,6 +1007,9 @@ s32 cellPadEnd(void)
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
 
+#if PAD_BACKEND_SDL2
+    pad_thread_finish();
+#endif
     pad_lock();
 #if PAD_BACKEND_SDL2
     ps3recomp_sdl_lock();
@@ -1013,14 +1106,22 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
     }
 skip_inject: ;
 
-    if (port_no >= PAD_MAX_HOST_PORTS || (!s_host_state[port_no].connected && port_no != 0)) {
+    /* One whole report: the input thread may be publishing the next one. */
+    PadHostState snap;
+    memset(&snap, 0, sizeof snap);
+    if (port_no < PAD_MAX_HOST_PORTS) {
+        pad_publish_lock();
+        snap = s_host_state[port_no];
+        pad_publish_unlock();
+    }
+    if (port_no >= PAD_MAX_HOST_PORTS || (!snap.connected && port_no != 0)) {
         goto emit;   /* data stays zeroed -> len=0 */
     }
     /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
      * physical device, which yields no-buttons-pressed data below. */
 
     {
-    PadHostState* hs = &s_host_state[port_no];
+    PadHostState* hs = &snap;
     u32 setting = s_port_setting[port_no];
 
     /* Determine data length based on port settings */
@@ -1038,8 +1139,8 @@ skip_inject: ;
         static int always = -1;
         if (always < 0) always = getenv("PAD_ALWAYS_CHANGE") ? 1 : 0;
         if (!always && port_no < PAD_MAX_HOST_PORTS && data->len) {
-            if (!s_data_fresh[port_no]) data->len = 0;   /* nothing new: end the drain */
-            else                        s_data_fresh[port_no] = 0;
+            if (!__atomic_exchange_n(&s_data_fresh[port_no], 0, __ATOMIC_ACQ_REL))
+                data->len = 0;                           /* nothing new: end the drain */
         }
     }
     /* button[0] is reserved and 0 on hardware; button[1] carries the pad mode
@@ -1581,6 +1682,10 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
 #endif
 
 #if PAD_BACKEND_SDL2
+    if (__atomic_load_n(&s_pad_thread_on, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&s_rumble_req[port_no], 1, __ATOMIC_RELEASE);
+        return CELL_OK;
+    }
     pad_lock();
     ps3recomp_sdl_lock();
     pad_sdl_rumble_send((int)port_no);

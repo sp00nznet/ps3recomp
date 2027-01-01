@@ -283,6 +283,12 @@ jobs:
           clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs)
           /tmp/test_pad_keyboard
 
+      # cellPad's input thread: a stall in SDL does not reach the title.
+      - name: Run the pad input thread test
+        run: |
+          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_thread libs/input/tests/test_pad_thread.c $(sdl2-config --libs)
+          /tmp/test_pad_thread
+
       # Drives a real NV4097 command buffer through cellGcm -> RSX -> the Metal
       # backend and asserts the presented pixel matches the guest clear colour.
       # Headless, so it needs no display: exit 0 means the whole graphics bridge
