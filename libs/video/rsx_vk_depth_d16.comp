@@ -1,0 +1,38 @@
+#version 450
+// A D32_SFLOAT depth target (copied to the front of `data`, one float per
+// pixel, rows of `size.x`) as the texels a linear DEPTH16 texture decode gives
+// for its Z16 values in guest memory: round(d * 0xFFFF), taken exactly as
+// rsx_vk_depth_argb.comp takes the 24-bit one. Two texels to a word, in rows
+// of (size.x + 1) / 2 words behind the floats: a copy takes them into an R16
+// image, which needs no 16-bit storage image format of the device.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Data { uint data[]; };
+layout(push_constant) uniform PC { uvec2 size; } pc;
+
+uint depth_round16(float d)
+{
+    if (d >= 1.0) return 0xFFFFu;
+    if (!(d > 0.0)) return 0u;
+    uint b = floatBitsToUint(d);
+    uint e = (b >> 23) & 0xFFu;
+    uint m = (b & 0x7FFFFFu) | (e != 0u ? 0x800000u : 0u);
+    uint s = 150u - max(e, 1u);                 // d = m * 2^-s, s > 23 here
+    if (s >= 64u) return 0u;
+    uint hi, lo;
+    umulExtended(m, 0xFFFFu, hi, lo);           // m * (2^16 - 1)
+    uint carry;
+    if (s - 1u < 32u) { lo = uaddCarry(lo, 1u << (s - 1u), carry); hi += carry; }
+    else hi += 1u << (s - 33u);
+    return s >= 32u ? hi >> (s - 32u) : (lo >> s) | (hi << (32u - s));
+}
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;         // one word, two texels
+    uint words = (pc.size.x + 1u) / 2u;
+    if (p.x >= words || p.y >= pc.size.y) return;
+    uint at = p.y * pc.size.x + p.x * 2u;
+    uint v = depth_round16(uintBitsToFloat(data[at]));
+    if (p.x * 2u + 1u < pc.size.x) v |= depth_round16(uintBitsToFloat(data[at + 1u])) << 16;
+    data[pc.size.x * pc.size.y + p.y * words + p.x] = v;
+}

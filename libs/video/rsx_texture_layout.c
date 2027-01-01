@@ -189,6 +189,18 @@ static void swap_components(u8* d, const u8* s, u32 n, u32 width)
             d[c * width + b] = s[c * width + (width - 1u - b)];
 }
 
+/* The component width when a texel is only such components, else 0. */
+static u32 swapped_component(const rsx_tex_layout* tl)
+{
+    if (tl->base_format == 0x90u) return 0;             /* DEPTH24_D8: converted to a float */
+    switch (tl->fmt) {
+    case RSX_TEXFMT_R16: case RSX_TEXFMT_R16G16: case RSX_TEXFMT_R16G16F:
+    case RSX_TEXFMT_R16G16B16A16F:                     return 2;
+    case RSX_TEXFMT_R32F: case RSX_TEXFMT_R32G32B32A32F: return 4;
+    default:                                           return 0;
+    }
+}
+
 /* One source texel at `s` to one host texel at `d`, which receives
  * tl->dst_bytes_per_texel bytes. */
 static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
@@ -322,6 +334,32 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
         return;
     }
 #endif
+
+    /* Linear texels that are nothing but big-endian half-words or words swap a
+     * row at a time, which the compiler vectorizes as well: shadow maps and
+     * floating-point targets read back as textures, and lookup tables a title
+     * rewrites every frame. Same bytes as decode_texel. */
+    const u32 cw = tl->swizzled ? 0u : swapped_component(tl);
+    if (cw) {
+        const size_t n = (size_t)w * sbpp / cw;
+        for (u32 y = 0; y < h; y++) {
+            const u8* srow = src + (size_t)y * tl->row_bytes;
+            u8* drow = d + (size_t)y * dst_pitch;
+            if (cw == 2u) for (size_t i = 0; i < n; i++) {
+                u16 v;
+                memcpy(&v, srow + i * 2u, 2);
+                v = (u16)(v >> 8 | v << 8);
+                memcpy(drow + i * 2u, &v, 2);
+            }
+            else for (size_t i = 0; i < n; i++) {
+                u32 v;
+                memcpy(&v, srow + i * 4u, 4);
+                v = v >> 24 | (v >> 8 & 0xFF00u) | (v & 0xFF00u) << 8 | v << 24;
+                memcpy(drow + i * 4u, &v, 4);
+            }
+        }
+        return;
+    }
 
     /* Morton order interleaves the low bits of x and y, so a swizzled image
      * has to be walked texel by texel; so does anything the host cannot take
