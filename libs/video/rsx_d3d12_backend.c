@@ -2090,6 +2090,7 @@ static void vp_remember(const rsx_state* st, const u8* code, u32 available, u32 
     s_d3d.last_vp.hash = s_d3d.vp_vs[i].hash;
     s_d3d.last_vp.vs = s_d3d.vp_vs[i].vs;
 }
+#include "rsx_vp_decompiler.h"
 
 /* Hash + compile the CURRENT rsx_state vertex program into the VS cache;
  * returns the cache slot (or -1). Called at draw-record time so each draw
@@ -3954,6 +3955,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
     if (vs_[2] != 0.0f) { vpx[2] = vs_[2]; vpx[6] = vo_[2]; }
     else                { vpx[2] = 1.0f;   vpx[6] = 0.0f;   }
+    rsx_vp_set_epilogue_branch_bits(vpx, st->transform_branch_bits);
     /* DBG_ZOOM=<k> with DBG_CENTER="cx,cy": a debug camera applied in CLIP space,
      * not a framebuffer crop -- the geometry is re-rasterized at full resolution.
      * The shader epilogue already computes

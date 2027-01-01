@@ -1612,6 +1612,7 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
     float* point = (float*)(vpc + (RSX_MAX_VERTEX_CONSTANTS + 2u) * 16u);
     point[0] = 1.0f; point[1] = (st->vertex_attrib_output_mask & RSX_VP_OUTPUT_MASK_POINT_SIZE) ? 1.0f : 0.0f;
     point[2] = s_vk.point_size_max < RSX_VP_POINT_SIZE_MAX ? s_vk.point_size_max : RSX_VP_POINT_SIZE_MAX; point[3] = 1.0f;
+    rsx_vp_set_epilogue_branch_bits(vpx, st->transform_branch_bits);
     /* PSConstants: inline constants as host-order bit patterns, then fp_alpha. */
     u8* fpc = (u8*)s_g.ubo.ptr + s_g.ps_off;
     memset(fpc, 0, fp_len);
