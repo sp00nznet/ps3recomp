@@ -1159,11 +1159,27 @@ static unsigned long long park_since;
  * following `put` dropped the commands in between, a fence with them, so
  * the boot stopped. The RSX itself would just wait. */
 #define GCM_PARK_GRACE_MS 50ull
-static unsigned long long gcm_park_grace_ms(void)
+/* That is for a park that marks the end of a segment: it was the write head
+ * once (s_put_seen: the last ones the drain saw). Any other is a hole in a
+ * command list. An SPU job or another thread writes the missing commands over
+ * it (Edge geometry reserves them so), and following `put` instead drops the
+ * rest of the frame: one Starhawk job came later than 50 ms, and the game then
+ * waited on its label for the rest of the run. A hole is given up too, so that
+ * a job that never ran cannot stop the FIFO for good, but only after this long.
+ * If that ever happens the title does abandon its parks, and all of them get
+ * the short grace from then on. GCM_PARK_GRACE_MS sets both. */
+#ifndef GCM_HOLE_GRACE_MS
+#define GCM_HOLE_GRACE_MS 10000ull
+#endif
+static u32 s_put_seen[8];
+static int s_hole_expired;
+static unsigned long long gcm_park_grace_ms(int hole)
 {
-    static long long ms = -1;
-    if (ms < 0) { const char* e = getenv("GCM_PARK_GRACE_MS"); ms = e ? atoll(e) : (long long)GCM_PARK_GRACE_MS; }
-    return (unsigned long long)ms;
+    static long long ms = -1, hole_ms;
+    if (ms < 0) { const char* e = getenv("GCM_PARK_GRACE_MS");
+                  ms = e ? atoll(e) : (long long)GCM_PARK_GRACE_MS;
+                  hole_ms = e ? ms : (long long)GCM_HOLE_GRACE_MS; }
+    return (unsigned long long)(hole ? hole_ms : ms);
 }
 /* How close `current` must get to `end` before the runtime will recycle a ring
  * on the title's behalf. One gcmReserve is 8 bytes; a page of slack keeps a
@@ -2614,6 +2630,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * then runs off the end of the previous frame's bytes until it meets a
      * word that is not a command, and parks there forever. */
     atomic_thread_fence(memory_order_acquire);
+    if (put != s_put_seen[0]) {
+        memmove(s_put_seen + 1, s_put_seen, sizeof s_put_seen - sizeof *s_put_seen);
+        s_put_seen[0] = put;
+    }
 
     /* GCM_CTXDBG=1: which context the title is actually driving. Ours is written
      * once at init; if the title repoints gCellGcmCurrentContext at a buffer of
@@ -2792,8 +2812,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * commands the title was about to link in. */
         u32 jump_tgt = 0;
         const int is_jump = gcm_fifo_jump_target(w, &jump_tgt);
-        if (park_off && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off))
+        if (park_off && (s_fifo_getoff != park_off || !is_jump || jump_tgt != park_off)) {
+            const unsigned long long stood = ps3_ms_now() - park_since;
+            static int late = 0;
+            if (stood >= GCM_PARK_GRACE_MS && late++ < 20)
+                printf("[cellGcmSys] FIFO park 0x%08X was filled after %llu ms\n", park_off, stood);
             park_off = 0;
+        }
 
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
@@ -2884,9 +2909,11 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   if (put != s_fifo_getoff) {
                       extern unsigned long long ps3_ms_now(void);
                       const unsigned long long now = ps3_ms_now();
+                      int hole = !s_hole_expired;
+                      for (unsigned i = 0; i < 8; i++) hole &= s_put_seen[i] != s_fifo_getoff;
                       if (park_off != s_fifo_getoff || park_put != put) {
                           park_off = s_fifo_getoff; park_put = put; park_since = now;
-                      } else if (now - park_since >= gcm_park_grace_ms() &&
+                      } else if (now - park_since >= gcm_park_grace_ms(hole) &&
                                  /* Read the park again before giving up on it.
                                   * An SPU job that fills a command-buffer hole
                                   * (Edge geometry reserves them as self-JUMPs)
@@ -2895,6 +2922,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                   * commands it just wrote. */
                                  vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                           park_off = 0;
+                          s_hole_expired |= hole;
                           gcm_fifo_dump_around(s_fifo_getoff);
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }

@@ -520,6 +520,10 @@ the SPU helpers. The changes that are on by default are marked below.*
   is skipped and logged on Linux and macOS (*@locossaurorex*, #971).
 - A FIFO ring recycled while GET is at its start publishes the tail first
   (*@xuxinsss*, #916).
+- **The FIFO waits for a hole in a command list.** An SPU job can fill one late.
+  After 50 ms the walker used to skip to the write head and lose the rest of the
+  frame, which froze *Starhawk*; it now waits up to 10 s. A park that was the
+  write head keeps its 50 ms. `GCM_PARK_GRACE_MS` sets both.
 - **Vector, byte-reversed and `dcbz` stores respect SPU reservations.** They
   wrote past the lock-line lock, so an SPU could put the old bytes back. Also a
   lifter change: re-lift to get it.
