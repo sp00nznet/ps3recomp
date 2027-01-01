@@ -24,6 +24,11 @@ static void STDMETHODCALLTYPE create_view(ID3D12Device* device, ID3D12Resource* 
     (void)device; (void)res; (void)desc; (void)dst;
     ++writes;
 }
+/* These CPU-only fixtures must never issue a fenced guest write. */
+void spu_lockline_lock(void) { abort(); }
+void spu_lockline_unlock(void) { abort(); }
+int spu_coh_is_reserved(uint32_t addr) { (void)addr; abort(); }
+void spu_coh_notify_write(uint32_t addr) { (void)addr; abort(); }
 
 /* The fixture has no guest: none of these may be reached on its paths. */
 u8* vm_base; u32 ppu_vm_size, ppu_hle_inject_base;
@@ -66,7 +71,7 @@ static void inline_draw(void* ud, u32 prim, u32 first, u32 count)
 void ps3_ms(const char* key) { (void)key; }
 unsigned long long ps3_ms_now(void) { return 0; }
 
-static void check_texture_hint(void);
+static void check_frame_texture(void);
 static int failures, checks;
 #define CHECK(v, name) do { checks++; if (!(v)) { failures++; fprintf(stderr, "FAIL %s\n", name); } \
                             else fprintf(stderr, "ok   %s\n", name); } while (0)
@@ -120,9 +125,68 @@ static void check_texture_changes(void)
     CHECK(vp_tex_hash(bytes, &tl, 3) == two_rows, "16-bit source, 32-bit decode");
 }
 
+static UINT created_levels;
+static HRESULT STDMETHODCALLTYPE create_texture(ID3D12Device* device, const D3D12_HEAP_PROPERTIES* heap,
+    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+    const D3D12_CLEAR_VALUE* clear, REFIID iid, void** out)
+{
+    (void)device; (void)heap; (void)flags; (void)state; (void)clear; (void)iid; (void)out;
+    created_levels = desc->MipLevels;
+    return E_OUTOFMEMORY;   /* the upload stops here, so no command list is needed */
+}
+static ULONG STDMETHODCALLTYPE release_texture(ID3D12Resource* res) { (void)res; return 0; }
+
+/* A cached BC1 chain whose smaller levels are no longer readable. */
+static void check_mip_fallback(void)
+{
+    static ID3D12DeviceVtbl dv;
+    static ID3D12ResourceVtbl rv;
+    ID3D12Device device = { &dv };
+    ID3D12Resource old = { &rv };
+    dv.CreateCommittedResource = create_texture;
+    rv.Release = release_texture;
+    /* 64x128 BC1: level zero fills the second page, the other levels follow it. */
+    vm_base = VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_READWRITE);
+    if (!vm_base || !VirtualAlloc(vm_base + 4096, 4096, MEM_COMMIT, PAGE_READWRITE)) exit(1);
+    s_d3d.device = &device;
+    s_d3d.srv_heap = (ID3D12DescriptorHeap*)&device;
+    VPTexSlot* t = &s_d3d.vp_tex[0];
+    t->res = &old; t->off = t->key = 4096; t->w = 64; t->h = 128; t->fmt = 0x86;
+    t->requested_mips = 8; t->chain_bytes = 5472;
+    vp_upload_tex_slot(4096, 64, 128, 0x86, 0, 8, 0);
+    CHECK(created_levels == 1 && !t->res, "an unreadable chain is replaced by level zero");
+    if (!VirtualAlloc(vm_base + 8192, 4096, MEM_COMMIT, PAGE_READWRITE)) exit(1);
+    vp_upload_tex_slot(4096, 64, 128, 0x86, 0, 8, 0);
+    CHECK(created_levels == 8, "a readable chain keeps every level");
+    memset(t, 0, sizeof *t);
+    VirtualFree(vm_base, 0, MEM_RELEASE);
+    vm_base = NULL;
+    s_d3d.device = NULL;
+    s_d3d.srv_heap = NULL;
+}
+
 int main(void)
 {
     check_texture_changes();
+    check_mip_fallback();
+    record_surface_copy(32, 32, 128, 16, 4);
+    record_surface_copy(32, 512, 128, 33, 4);
+    if (s_copy_count) return 1;
+    record_surface_copy(32, 512, 128, 16, 4);
+    record_surface_copy(96, 576, 128, 16, 4);
+    if (s_copy_count != 1 || s_copies[0].width != 32) return 1;
+    s_copy_count = 0;
+    {
+        OffRT* rt = &s_d3d.off_rt[0];
+        rt->res = (ID3D12Resource*)rt; /* sentinel, never dereferenced */
+        rt->off = 512; rt->w = 32; rt->h = 4; rt->used = 1;
+        rt->dxgi = DXGI_FORMAT_R8G8B8A8_UNORM;
+        s_d3d.rt_rtv_heap = s_d3d.srv_heap = (ID3D12DescriptorHeap*)rt;
+        CHECK(copy_dst_get(512, 32, 4) == 0, "copy into a target of the same size");
+        CHECK(copy_dst_get(512, 16, 4) < 0 && rt->res, "no copy replaces a target in use");
+        memset(rt, 0, sizeof *rt);
+        s_d3d.rt_rtv_heap = s_d3d.srv_heap = NULL;
+    }
     /* Before the pipeline exists: both entry points drop as not_ready. */
     d3d12_draw_arrays(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
     d3d12_draw_indexed(NULL, RSX_PRIMITIVE_TRIANGLES, 0, 3);
@@ -345,33 +409,36 @@ int main(void)
     /* The report: the driver checks stdout for the line (or its absence). */
     s_d3d12_stats.flips = 1;
     d3d12_print_stats();
-    check_texture_hint();
+    check_frame_texture();
     fflush(stdout);
     fprintf(stderr, "%s (%d/%d)\n", failures ? "FAILED" : "PASS", checks - failures, checks);
     return failures ? 1 : 0;
 }
 
-static void check_texture_hint(void)
+static void check_frame_texture(void)
 {
-    const u32 off = 0x10000, collision = off ^ 0x8000;
-    VPTexHint* hint = vp_tex_hint(off);
+    const u32 off = 0x10000;
+    u32 collision = off + 1;
+    while (frame_texture_bucket(collision) != frame_texture_bucket(off)) ++collision;
+    FrameTextures index = {0};
     VPTexSlot* c = &s_d3d.vp_tex[255];
     c->res = (ID3D12Resource*)c; /* sentinel, never dereferenced */
     c->key = off; c->off = off + 64;
-    c->w = 16; c->h = 8; c->fmt = 0xa1; c->pitch = 32; c->used = 1;
-    hint->slot = 255; hint->mips = 1;
-    CHECK(hint == vp_tex_hint(collision), "offsets collide");
-    CHECK(vp_tex_hint_hit(hint, collision, 16, 8, 0xa1, 0, 1, 32) < 0, "collision misses");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) == 255, "raw bound key hits");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 16) < 0, "pitch differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 2, 32) < 0, "levels differ");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 1, 1, 32) < 0, "cube differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa2, 0, 1, 32) < 0, "format differs");
-    CHECK(vp_tex_hint_hit(hint, off, 8, 8, 0xa1, 0, 1, 32) < 0, "width differs");
-    CHECK(vp_tex_hint_hit(hint, off, 16, 4, 0xa1, 0, 1, 32) < 0, "height differs");
+    c->w = 16; c->h = 8; c->fmt = 0xa1; c->pitch = 32; c->used = 0;
+    c->requested_mips = 1;
+    frame_texture_pin(&index, s_d3d.vp_tex, 255);
+    CHECK(off != collision && frame_texture_bucket(collision) == frame_texture_bucket(off), "offsets collide");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, collision, 16, 8, 0xa1, 0, 1, 32) < 0, "collision misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) == 255, "raw bound key hits");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 16) < 0, "pitch differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 2, 32) < 0, "levels differ");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 1, 1, 32) < 0, "cube differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa2, 0, 1, 32) < 0, "format differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 8, 8, 0xa1, 0, 1, 32) < 0, "width differs");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 4, 0xa1, 0, 1, 32) < 0, "height differs");
     c->used = 0;
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) < 0, "new frame misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) < 0, "new frame misses");
     c->used = 1; c->res = NULL;
-    CHECK(vp_tex_hint_hit(hint, off, 16, 8, 0xa1, 0, 1, 32) < 0, "released slot misses");
+    CHECK(frame_texture_find(&index, s_d3d.vp_tex, off, 16, 8, 0xa1, 0, 1, 32) < 0, "released slot misses");
     memset(c, 0, sizeof *c);
 }
