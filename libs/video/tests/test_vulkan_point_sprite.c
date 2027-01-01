@@ -110,6 +110,29 @@ static int is_square(const Lit* l, u32 side)
     return l->lit == side * side && l->maxx - l->minx + 1 == side && l->maxy - l->miny + 1 == side;
 }
 
+/* Each sampler state gets a sampler of its own. The table once held 64 and gave
+ * every later state the default one (nearest, base level only), and the border
+ * colour was not part of it. */
+static void check_samplers(void)
+{
+    enum { N = 200 };
+    VkSampler got[N + 3];
+    unsigned same = 0, moved = 0;
+    for (u32 pass = 0; pass < 2; pass++)
+        for (u32 i = 0; i < N + 3; i++) {
+            rsx_be_sampler_desc d = { .min_linear = 1, .mag_linear = 1, .mip_present = 1,
+                                      .wrap_s = 4, .wrap_t = 4, .wrap_r = 3, .max_lod = 12.0f };
+            if (i < N) d.min_lod = (float)i / 16.0f;
+            else d.border = (u8)(i - N + 1);
+            const VkSampler v = vk_eng_sampler(&d);
+            if (pass) { moved += v != got[i]; continue; }
+            got[i] = v;
+            same += v == s_vk.sampler;
+            for (u32 j = 0; j < i; j++) same += got[j] == v;
+        }
+    CHECK(!same && !moved, "%u sampler states get a sampler each (%u shared, %u changed)", N + 3u, same, moved);
+}
+
 int main(void)
 {
     setenv("PS3RECOMP_RSX_ENGINE", "dispatch", 1);
@@ -119,6 +142,7 @@ int main(void)
     if (rsx_vulkan_backend_init(TARGET,TARGET,"point sprite regression") != 0) return 1;
     CHECK(s_vk.eng_active && s_g.on && s_vk.large_points_ok, "engine, translator and large points available");
     if (failures) return 1;
+    check_samplers();
     Lit a=draw_point(8,0,3,0,0,0); CHECK(is_square(&a,8), "register size: 8x8 (%u lit)",a.lit);
     Lit b=draw_point(-1,0,3,0,0,0); CHECK(is_square(&b,1), "default size: 1 pixel (%u lit)",b.lit);
     Lit c=draw_point(8,0x20,3,0,0,0); CHECK(is_square(&c,3), "VP size overrides register: 3x3 (%u lit)",c.lit);

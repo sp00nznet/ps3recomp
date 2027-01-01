@@ -3674,8 +3674,8 @@ static struct {
     u32                   dummy_2d;
 } s_e2;
 
-#define VK_ENG_SAMP_CACHE 64
-static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
+#define VK_ENG_SAMP_CACHE 1024   /* a power of two; every driver allows 4000 samplers */
+static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];   /* open addressing by key */
 static u32 s_esamp_count;
 
 static void vk_eng_drop_framebuffers(void)
@@ -4073,7 +4073,8 @@ static void vk_eng2_shutdown(void* user)
     if (s_e2.split_layout)      pvkDestroyDescriptorSetLayout(s_vk.device, s_e2.split_layout, NULL);
     free(s_e2.ucpu);
     memset(&s_e2, 0, sizeof s_e2);
-    for (u32 i = 0; i < s_esamp_count; i++) pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
+    for (u32 i = 0; i < VK_ENG_SAMP_CACHE; i++) if (s_esamp[i].s) pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
+    memset(s_esamp, 0, sizeof s_esamp);
     s_esamp_count = 0;
 }
 
@@ -4251,9 +4252,18 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
     const u64 key = (u64)d->min_linear | ((u64)d->mag_linear << 1) | ((u64)d->mip_linear << 2)
                   | ((u64)d->mip_present << 3) | ((u64)(d->wrap_s & 0xF) << 4)
                   | ((u64)(d->wrap_t & 0xF) << 8) | ((u64)(d->wrap_r & 0xF) << 12)
+                  | ((u64)(d->border & 3) << 48)
                   | ((u64)(lo >> 16) << 16) | ((u64)(hi >> 16) << 32);
-    for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == key) return s_esamp[i].s;
-    if (s_esamp_count >= VK_ENG_SAMP_CACHE) return s_vk.sampler;
+    u32 i = (u32)((key * 0x9E3779B97F4A7C15ull) >> 32) & (VK_ENG_SAMP_CACHE - 1);
+    for (; s_esamp[i].s; i = (i + 1) & (VK_ENG_SAMP_CACHE - 1)) if (s_esamp[i].key == key) return s_esamp[i].s;
+    /* ponytail: a title that fades its LOD limits can ask for thousands. When
+     * the table is full the nearest thing is the same filters, wrap and border
+     * with another LOD range; evict by age if that ever shows. */
+    if (s_esamp_count >= VK_ENG_SAMP_CACHE / 4 * 3) {
+        for (u32 k = 0; k < VK_ENG_SAMP_CACHE; k++)
+            if (s_esamp[k].s && !((s_esamp[k].key ^ key) & 0x000300000000FFFFull)) return s_esamp[k].s;
+        return s_vk.sampler;
+    }
     float min_lod = d->min_lod, max_lod = d->mip_present ? d->max_lod : d->min_lod;
     if (max_lod < min_lod) max_lod = min_lod;
     VkSamplerCreateInfo sci = {
@@ -4264,11 +4274,18 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
         .addressModeU = vk_gcm_wrap(d->wrap_s), .addressModeV = vk_gcm_wrap(d->wrap_t),
         .addressModeW = vk_gcm_wrap(d->wrap_r),
         .minLod = min_lod, .maxLod = max_lod,
-        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+        .borderColor = d->border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+                     : d->border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                                      : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+    if (d->border == 3) {   /* not expressible: edge clamp, as in the Metal backend */
+        VkSamplerAddressMode* m[3] = { &sci.addressModeU, &sci.addressModeV, &sci.addressModeW };
+        for (int a = 0; a < 3; a++) if (*m[a] == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) *m[a] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
     VkSampler smp;
     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
-    s_esamp[s_esamp_count].key = key;
-    s_esamp[s_esamp_count++].s = smp;
+    s_esamp[i].key = key;
+    s_esamp[i].s = smp;
+    s_esamp_count++;
     return smp;
 }
 
