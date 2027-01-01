@@ -213,8 +213,10 @@ python ../tools/build_spu_workloads.py \
     --images spu/images --lifted spu --out spu/spu_workloads.c --constructor
 ```
 
-`build_spu_workloads.py --input FILE` (repeatable) does the discovery itself,
-so the first command is only needed if you want to look at the images.
+`extract_spu_images.py` also writes the raw SPURS jobs it finds, as
+`spujob_<fingerprint>.elf`. `build_spu_workloads.py --input FILE` (repeatable)
+does the discovery itself, but finds only ELFs: if the first command lists
+`[job]` lines, build from `--images`.
 `tools/lift_jobmods.py` does the same for SPURS job modules (raw code and
 data blobs, not ELFs; `SPU_DUMP_MISS=<dir>` collects the ones that only exist
 at run time) once they are saved as `.bin` files (`--jobmods DIR --out spu`, optionally
