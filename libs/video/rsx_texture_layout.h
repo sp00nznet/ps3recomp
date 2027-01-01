@@ -120,8 +120,10 @@ typedef struct {
  * A swizzled texture's levels are each Morton-ordered within themselves, which
  * falls out of classifying every level separately: halving a power of two
  * stays a power of two, so a swizzled level 0 has swizzled levels below it.
- * `pitch` is SET_TEXTURE_CONTROL3's row pitch and applies to level 0 only --
- * the levels below it are packed at their own width. */
+ * `pitch` is SET_TEXTURE_CONTROL3's row pitch. Every level of a linear texture
+ * has it, each narrower row padded to the same pitch, as the SDK's dds2gtf lays
+ * them out (packed, Tornado Outbreak's small levels showed stripes); a swizzled
+ * or unpitched texture's levels are packed. */
 u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
                           rsx_tex_level* out);
 

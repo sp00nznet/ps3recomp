@@ -3089,10 +3089,10 @@ static u64 tex_csum(const u8* base, u32 nbytes)
 }
 
 /* Validate the last row before narrowing. A linear pitch can be much
- * larger than a row of texels. Compressed rows are already block rows. */
+ * larger than a row of texels or of blocks. */
 static int vp_tex_span(const rsx_tex_layout* tl, u32 w, u32 off)
 {
-    const u64 row = tl->compressed ? tl->row_bytes : (u64)w * tl->bytes_per_texel;
+    const u64 row = tl->compressed ? tl->dst_row_bytes : (u64)w * tl->bytes_per_texel;
     if (!tl->rows || !row || row > tl->row_bytes) return 0;
     const u64 span = (u64)(tl->rows - 1) * tl->row_bytes + row;
     return span <= 0xffffffffu && span <= 0x100000000ull - off;
@@ -3100,7 +3100,7 @@ static int vp_tex_span(const rsx_tex_layout* tl, u32 w, u32 off)
 
 static u64 vp_tex_hash(const u8* src, const rsx_tex_layout* tl, u32 w)
 {
-    const u32 row = tl->compressed ? tl->row_bytes : w * tl->bytes_per_texel;
+    const u32 row = tl->compressed ? tl->dst_row_bytes : w * tl->bytes_per_texel;
     if (row == tl->row_bytes)
         return tex_csum(src, row * tl->rows);
     u64 hash = 14695981039346656037ull;
