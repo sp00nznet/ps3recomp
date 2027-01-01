@@ -390,6 +390,10 @@ Ports other people are running on ps3recomp, whose fixes come back upstream:
   playable. [*Asura's Wrath*](https://github.com/erikomis/asuras-wrath-recomp)
   is in early alpha, and [*PES 2013*](https://github.com/erikomis/pes2013-recomp)
   plays full matches at 60 fps. Status is as each port's README reports it.
+- [**Initial D: Extreme Stage**](https://github.com/riverzhou/InitialD)
+  ([@riverzhou](https://github.com/riverzhou)): menus and first-person races
+  render on Windows, with music, sound effects and saves. Its README reports a
+  slow opening movie and some flicker.
 
 Ask in the [Discord](https://discord.gg/CRpzGWZFcu) to get yours listed.
 
