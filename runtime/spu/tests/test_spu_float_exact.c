@@ -187,6 +187,26 @@ static void fpcr_set(uint64_t v) { _mm_setcsr((unsigned)v); g_spu_float_rz = ((u
 #define FPCR_RZ (s_csr0 | SPU_MXCSR_RZFZ)
 #endif
 #if TEST_RZ
+/* SPU_FLOAT_RZ: an op on compile-time constants, which the compiler may compute itself, in its
+ * default rounding. These all round up there. */
+static u128 splat(uint32_t v) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = v; return r; }
+static long constants_under_rz(void)
+{
+    long bad = 0;
+    fpcr_set(FPCR_RZ);
+#define KONST(got, ref) bad += (got)._u32[0] != (ref)
+    KONST(spu_fa(splat(0x3DCCCCCD), splat(0x3E4CCCCD)), 0x3E999999u);                           /* 0.1 + 0.2 */
+    KONST(spu_fs(splat(0x3F8CCCCD), splat(0xBE99999A)), 0x3FB33333u);                           /* 1.1 - -0.3 */
+    KONST(spu_fm(splat(0x3FC00000), splat(0x3F8CCCCD)), 0x3FD33333u);                           /* 1.5 * 1.1 */
+    KONST(spu_fma(splat(0x3FC00000), splat(0x3F8CCCCD), splat(0)), 0x3FD33333u);
+    KONST(spu_fms(splat(0x3FC00000), splat(0x3F8CCCCD), splat(0)), 0x3FD33333u);
+    KONST(spu_fnms(splat(0xBFC00000), splat(0x3F8CCCCD), splat(0)), 0x3FD33333u);
+    KONST(spu_fa(splat(0x00400000), splat(0x3F800000)), 0x3F800000u);                           /* a denormal is 0 */
+    KONST(spu_fm(splat(0x80000000), splat(0x3F800000)), 0u);                                    /* and -0 is +0 */
+    fpcr_set(FPCR_DEFAULT);
+    return bad;
+}
+
 /* SPU_FLOAT_RZ: double precision and frds must give the default-FPCR answer on a thread whose
  * FPCR is round toward zero with flush-to-zero; FPCR must be back afterwards. */
 static long dp_under_rz(long n)
@@ -231,6 +251,9 @@ int main(int argc, char** argv)
     fpcr_set(FPCR_RZ);
     rc |= all_passes(scale, "round toward zero, flush-to-zero (SPU_FLOAT_RZ)");
     fpcr_set(FPCR_DEFAULT);
+    const long kbad = constants_under_rz();
+    printf("test_spu_float_exact: constants under SPU_FLOAT_RZ: %ld mismatches\n", kbad);
+    rc |= kbad != 0;
     const long dbad = dp_under_rz(4L * 1000 * 1000);
     printf("test_spu_float_exact: double precision under SPU_FLOAT_RZ: %ld mismatches\n", dbad);
     rc |= dbad != 0;
