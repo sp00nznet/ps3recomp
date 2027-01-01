@@ -1635,6 +1635,64 @@ static void test_transfer_reads_fp16(void)
     engine_down();
 }
 
+/* A target in main memory is what the SPUs read once the RSX releases a label:
+ * Starhawk's motion vectors, and its half-size depth as 32-bit floats. */
+static void test_main_targets_reach_guest(void)
+{
+    printf("-- a main-memory target is stored when a label is released\n");
+    static const u32 release[] = { 0x1D70u, 0x1D74u, 0x0050u, 0x006Cu, 0xEB00u, 0xEB04u };
+    static const u8 argb[4] = { 0x44, 0x11, 0x22, 0x33 }, be32[4] = { 0x44, 0x33, 0x22, 0x11 };
+    const u32 off = 0x00280000u;
+    u8* at = vm_base + off;
+    engine_up();
+    m(M_CONTEXT_DMA_COLOR_A, DMA_MAIN);
+    m(M_COLOR_A_OFFSET, off);
+    m(M_COLOR_A_PITCH, 1024u);
+    for (u32 i = 0; i < sizeof release / sizeof *release; i++) {
+        memset(at, 0xEE, 1024u * 257u);
+        draw_triangle();
+        CHECK(at[0] == 0xEE, "a draw alone stores nothing");
+        m(release[i], 1u);
+        CHECK(!memcmp(at, argb, 4) && !memcmp(at + 255u * 1024u + 1020u, argb, 4) &&
+              at[256u * 1024u] == 0xEE, "method 0x%04X stores all 256x256 pixels", release[i]);
+    }
+    memset(at, 0xEE, 1024u);
+    m(0x1D74u, 2u);
+    CHECK(at[0] == 0xEE, "nothing drawn since, nothing stored");
+
+    /* Two draws, each in its own scissor: the rectangle round both. */
+    memset(at, 0xEE, 1024u * 16u);
+    m(0x08C0u, 16u | (4u << 16)); m(0x08C4u, 5u | (1u << 16));
+    draw_triangle();
+    m(0x08C0u, 20u | (4u << 16)); m(0x08C4u, 2u | (3u << 16));
+    draw_triangle();
+    m(0x1D70u, 3u);
+    int in = 0, out = 0;
+    for (u32 y = 0; y < 16u; y++)
+        for (u32 x = 0; x < 256u; x++) {
+            const u8* p = at + y * 1024u + x * 4u;
+            if (x >= 16u && x < 24u && y >= 2u && y < 6u) in += !memcmp(p, argb, 4);
+            else out += p[0] != 0xEE;
+        }
+    CHECK(in == 32 && !out, "only the drawn part is stored (%d of 32 inside, %d outside)", in, out);
+    m(0x08C0u, 4096u << 16); m(0x08C4u, 4096u << 16);
+
+    m(M_SURFACE_FORMAT, 0xDu);                 /* F_X32 */
+    draw_triangle();
+    m(0x1D74u, 4u);
+    CHECK(!memcmp(at, be32, 4), "a 32-bit float target is stored big-endian (%02X %02X %02X %02X)",
+          at[0], at[1], at[2], at[3]);
+    engine_down();
+
+    u8* local = vm_base + GUEST_LOCAL_EA + 0x40000u;
+    engine_up();
+    memset(local, 0xEE, 1024u);
+    draw_triangle();
+    m(0x1D74u, 5u);
+    CHECK(local[0] == 0xEE, "a target in local memory is not read back for a label");
+    engine_down();
+}
+
 /* ---- indexed draws: big-endian index runs, restart sentinels ------------ */
 
 #define IDX_OFFSET 0x00030000u
@@ -3156,6 +3214,7 @@ int main(int argc, char** argv)
     test_tiled_fetches();
     test_transfer_rows();
     test_transfer_reads_fp16();
+    test_main_targets_reach_guest();
     test_inline_array();
     test_depth_clear_value();
     test_antialiased_surface();

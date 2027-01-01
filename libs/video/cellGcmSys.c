@@ -2919,6 +2919,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                     }
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
+                        /* First what was drawn into main memory, then the label. */
+                        if (rsx_draw_engine_enabled()) rsx_draw_engine_method(m, v);
                         /* The RSX has fetched past a RELEASE before its
                          * semaphore write lands, so a guest that sees the
                          * label must also see `get` past the command. `get`

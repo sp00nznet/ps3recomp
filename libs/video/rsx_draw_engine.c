@@ -123,6 +123,7 @@ typedef struct {
     u64 feedback_pass;     /* g.pass_serial that copy may still be shared in, or 0 */
     u64 color_serial;       /* g.write_serial of the last colour write, or 0 */
     int guest_dirty;        /* rendered since guest memory last got a copy   */
+    u32 dirty[4];           /* and where: left, top, right, bottom            */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
 
@@ -1006,14 +1007,17 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
 
 /* ---- coherence with guest memory around 2D transfers ------------------- */
 
-/* Bytes per pixel of a surface a 2D transfer can touch: A8R8G8B8, and the
- * FP16 RGBA target an HDR pass renders into (Twisted Metal copies its bloom
- * out of one for the SPU post-FX). 0 for any other format. */
+/* Bytes per pixel of a surface a 2D transfer can touch: A8R8G8B8, the FP16
+ * RGBA target an HDR pass renders into (Twisted Metal copies its bloom out of
+ * one for the SPU post-FX), and the 32-bit float ones (Starhawk's half-size
+ * depth for its SPU occlusion jobs). 0 for any other format. */
 static u32 eng_transfer_bpp(rsx_be_format fmt)
 {
     switch (fmt) {
-    case RSX_BE_FMT_R8G8B8A8:      return 4u;
+    case RSX_BE_FMT_R8G8B8A8:
+    case RSX_BE_FMT_R32F:          return 4u;
     case RSX_BE_FMT_R16G16B16A16F: return 8u;
+    case RSX_BE_FMT_R32G32B32A32F: return 16u;
     default:                       return 0u;
     }
 }
@@ -1100,6 +1104,46 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
     }
 }
 
+/* Store h rows of `bytes` bytes of a surface, from byte xb of row y on, into
+ * the guest memory behind it, in the guest's layout. */
+static void eng_surface_store(u32 slot, u32 xb, u32 y, u32 bytes, u32 h)
+{
+    const eng_surface* s = &g.surfaces[slot];
+    const u32 bpp = eng_transfer_bpp(s->fmt);
+    const u32 x = xb / bpp, skip = xb % bpp, offset = s->offset + y * s->pitch + xb;
+    const u32 n = (skip + bytes + bpp - 1u) / bpp;
+    u8* rows = eng_coherence_buffer(n * bpp * h);
+    if (!rows) return;
+    g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+    g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
+    if (eng_coherence_log())
+        fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %u bytes x%u <- surface 0x%08X (%u bpp) at %u,%u:"
+                        " %u non-zero pixels\n", s->location, offset, bytes, h, s->offset, bpp, x, y,
+                eng_nonzero_pixels(rows, n * h, bpp));
+    const int rgba = rsx_texture_argb_is_rgba();
+    for (u32 r = 0; r < h; r++) {
+        u8* dst = (u8*)eng_guest_ptr(NULL, s->location, offset + r * s->pitch, bytes);
+        if (!dst) return;
+        u8* src = rows + (size_t)r * n * bpp;
+        if (s->fmt == RSX_BE_FMT_R16G16B16A16F) {
+            /* R,G,B,A halves, each stored big-endian: the layout
+             * rsx_texture_decode reads W16_Z16_Y16_X16_FLOAT from. */
+            for (u32 c = 0; c < n * 4u; c++) {
+                const u8 t = src[2 * c]; src[2 * c] = src[2 * c + 1]; src[2 * c + 1] = t;
+            }
+        } else if (s->fmt != RSX_BE_FMT_R8G8B8A8) {
+            for (u32 c = 0; c < n * bpp; c += 4u) {     /* 32-bit floats, big-endian */
+                const u8 a = src[c], b = src[c + 1];
+                src[c] = src[c + 3]; src[c + 1] = src[c + 2]; src[c + 2] = b; src[c + 3] = a;
+            }
+        } else if (!rgba) {
+            eng_row_convert(src, src, n, 0, 1);   /* in place: one pixel per load/store */
+        }
+        if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, s->location, offset + r * s->pitch, src + skip, bytes);
+        else                     memcpy(dst, src + skip, bytes);
+    }
+}
+
 void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
 {
     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
@@ -1119,33 +1163,7 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 
     u32 bytes = w * 4u;
     if (xb + bytes > s->w * bpp) bytes = s->w * bpp - xb;
     if (y + h > s->h) h = s->h - y;
-    const u32 x = xb / bpp, skip = xb % bpp;
-    const u32 n = (skip + bytes + bpp - 1u) / bpp;
-    u8* rows = eng_coherence_buffer(n * bpp * h);
-    if (!rows) return;
-    g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
-    g.be->readback(g.be->user, s->handle, x, y, n, h, rows, n * bpp);
-    if (eng_coherence_log())
-        fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u <- surface 0x%08X (%u bpp) at %u,%u:"
-                        " %u non-zero pixels\n", location, offset, w, h, s->offset, bpp, x, y,
-                eng_nonzero_pixels(rows, n * h, bpp));
-    const int rgba = rsx_texture_argb_is_rgba();
-    for (u32 r = 0; r < h; r++) {
-        u8* dst = (u8*)eng_guest_ptr(NULL, location, offset + r * pitch, bytes);
-        if (!dst) return;
-        u8* src = rows + (size_t)r * n * bpp;
-        if (bpp == 8u) {
-            /* R,G,B,A halves, each stored big-endian: the layout
-             * rsx_texture_decode reads W16_Z16_Y16_X16_FLOAT from. */
-            for (u32 c = 0; c < n * 4u; c++) {
-                const u8 t = src[2 * c]; src[2 * c] = src[2 * c + 1]; src[2 * c + 1] = t;
-            }
-        } else if (!rgba) {
-            eng_row_convert(src, src, n, 0, 1);   /* in place: one pixel per load/store */
-        }
-        if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, location, offset + r * pitch, src + skip, bytes);
-        else                     memcpy(dst, src + skip, bytes);
-    }
+    eng_surface_store(slot, xb, y, bytes, h);
 }
 
 void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
@@ -1828,15 +1846,16 @@ static int eng_format_reinterprets_rgba8(u32 base_fmt)
     }
 }
 
-/* Store a colour surface into guest memory, A,R,G,B per pixel at its own
+/* Store what was drawn into a colour surface into guest memory, at its own
  * pitch. Returns 0 when it cannot, and the caller samples as before. */
 static int eng_surface_to_guest(u32 slot)
 {
     eng_surface* s = &g.surfaces[slot];
     if (!s->guest_dirty) return 1;
-    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
+    const u32 bpp = eng_transfer_bpp(s->fmt), *d = s->dirty;
+    if (!bpp || s->pitch < s->w * bpp || !g.be->readback)
         return 0;
-    rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+    eng_surface_store(slot, d[0] * bpp, d[1], (d[2] - d[0]) * bpp, d[3] - d[1]);
     s->guest_dirty = 0;
     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
     return 1;
@@ -1938,13 +1957,43 @@ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
     z->used_h = sf->clip_h ? sf->clip_h : g.height;
 }
 
+static void eng_scissor_rect(const rsx_dsp_surface* sf, u32 w, u32 h, u32 out[4]);
+
+/* A draw or a clear wrote these surfaces, inside the clip and the scissor. */
 static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
 {
     const u64 serial = ++g.write_serial;
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
     for (u32 i = 0; i < n_targets; i++) {
-        g.surfaces[targets[i]].color_serial = serial;
-        g.surfaces[targets[i]].guest_dirty = 1;
+        eng_surface* s = &g.surfaces[targets[i]];
+        u32 r[4], *d = s->dirty;
+        s->color_serial = serial;
+        eng_scissor_rect(&sf, sf.clip_w && sf.clip_w < s->w ? sf.clip_w : s->w,
+                         sf.clip_h && sf.clip_h < s->h ? sf.clip_h : s->h, r);
+        if (!r[2] || !r[3]) continue;
+        if (!s->guest_dirty) { d[0] = r[0]; d[1] = r[1]; d[2] = d[3] = 0; }
+        if (r[0] < d[0]) d[0] = r[0];
+        if (r[1] < d[1]) d[1] = r[1];
+        if (r[0] + r[2] > d[2]) d[2] = r[0] + r[2];
+        if (r[1] + r[3] > d[3]) d[3] = r[1] + r[3];
+        s->guest_dirty = 1;
     }
+}
+
+/* The RSX draws a main-memory target into the memory the PPU and the SPUs
+ * read, and they look once a label, a reference or a user command says it is
+ * done. Store every one drawn since its last copy before that is published:
+ * Starhawk's SPU motion blur read zeros for its motion vectors, full speed on
+ * both axes, and smeared the whole picture. RSX_ENGINE_MAIN_TARGETS=0: never.
+ * ponytail: colour only; a zeta in main memory would take eng_zdepth_to_guest. */
+static void eng_main_targets_to_guest(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_ENGINE_MAIN_TARGETS"); on = !(e && *e == '0'); }
+    for (u32 i = 0; on && i < g.n_surfaces; i++)
+        if (g.surfaces[i].location == RSX_LOCATION_MAIN && g.surfaces[i].handle)
+            eng_surface_to_guest(i);
 }
 
 /* SET_TEXTURE_FILTER's min field is [18:16] (1 NEAREST, 2 LINEAR, then 3..6,
@@ -4543,6 +4592,10 @@ void rsx_draw_engine_method(u32 method, u32 arg)
      * (0xE9xx, 0xEBxx) encode the subchannel bits as part of the address;
      * preserve them with the wider mask. */
     u32 m = (method >= 0xE000u) ? (method & 0xFFFCu) : (method & 0x1FFCu);
+    if (m == 0x0050u || m == 0x006Cu ||     /* NV406E reference, semaphore release */
+        m == 0x1D70u || m == 0x1D74u ||     /* NV4097 back-end, texture-read release */
+        m == 0xEB00u || m == 0xEB04u)       /* user command */
+        eng_main_targets_to_guest();
     eng_texture_decode_invalidate(m, arg);
     rsx_dispatch_method(&g.rsx, m, arg);
 }
