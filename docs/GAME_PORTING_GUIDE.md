@@ -604,6 +604,24 @@ bytes, which are matched when the module is streamed into the job code buffer.
 run of chunks between call targets as one C function, for speed; every chunk
 stays registered for indirect entry.
 
+**Speed.** A title often spends most of its time in a few dozen SPU loops. Three
+choices make lifted SPU code faster and change no result (clang on x86-64; the
+numbers are for 26 loops that take half of Twisted Metal's CPU time, run on
+states captured from the game):
+
+- `--local-regs` (`spu_lifter.py`, `build_spu_workloads.py`, `lift_jobmods.py`)
+  keeps the registers of a loop in C locals instead of `ctx->gpr[]`. Functions
+  without a loop, and those that call or use a channel, stay as they were.
+- `SPU_FLOAT_RZ=1` at run time makes a single-precision operation one host
+  instruction and a check. If the port always runs with it, also compile the
+  lifted SPU sources with `-DPS3RECOMP_SPU_RZ_FIRST=1`, which inlines only that
+  form. With both, the loops take 0.73 of the time; with `--local-regs` alone 0.84.
+- `-DSPU_LS_PROBES=0` for the lifted SPU sources drops the local-store
+  diagnostics (0.71 with all three).
+
+Compile them for AVX2 and FMA (`-mavx2 -mfma`, `/arch:AVX2`) if the port may ask
+for such a CPU.
+
 **Lifted sources are generated output.** Lift again after updating ps3recomp or
 changing the lifter: sources from an older lifter still compile and link, but
 can disagree with the current runtime.

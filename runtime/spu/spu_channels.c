@@ -277,7 +277,7 @@ static uint64_t spu_float_mode_enter(void)
     if (on < 0) {
         const char* e = getenv("SPU_FLOAT_RZ");   /* 1: SPU single precision as one host instruction, at round toward zero. Same results, much less time */
         on = e && e[0] == '1' && !e[1];
-        if (on) __atomic_store_n(&g_spu_float_rz, 1, __ATOMIC_RELEASE);
+        if (on) spu_float_rz_set(1);
         __atomic_store_n(&s_on, on, __ATOMIC_RELEASE);
     }
     if (!on) return ~0ull;
