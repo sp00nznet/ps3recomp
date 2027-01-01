@@ -465,7 +465,8 @@ the SPU helpers. The changes that are on by default are marked below.*
   constants that libgcm patches this way never changed. Routing by bound object
   is *[@djrobson5](https://github.com/djrobson5)*'s #815, which also keeps the
   other 2D engines out of the 3D state (*Folklore*'s and *Gran Turismo 5*'s black
-  foliage). `GCM_SUBCH1_2D=0` restores the old routing.
+  foliage). *[@xuxinsss](https://github.com/xuxinsss)*'s #950 had protected the
+  state first, as an opt-in. `GCM_SUBCH1_2D=0` restores the old routing.
 - **A guest `longjmp` lands in the frame of its `setjmp`**
   (*[@JonathanDC64](https://github.com/JonathanDC64)*, from their fork). It used
   to return to its own caller, so a script error that a game catches on a PS3
@@ -488,7 +489,7 @@ the SPU helpers. The changes that are on by default are marked below.*
   reaches the guest big-endian (#939).
 - **Files and saves**: `cellFsRename` and `cellFsTruncate` work where
   `cellFsOpen` wrote the file, and a missing AutoLoad2 slot reports no data
-  (*[@xuxinsss](https://github.com/xuxinsss)*, #881).
+  (*@xuxinsss*, #881).
 - **Audio**: `cellAudioSetPortLevel` and a port's initial level are honoured,
   and a level of 0 is silence (*[@Pepe424](https://github.com/Pepe424)*, new,
   #964).
@@ -524,6 +525,9 @@ the SPU helpers. The changes that are on by default are marked below.*
   After 50 ms the walker used to skip to the write head and lose the rest of the
   frame, which froze *Starhawk*; it now waits up to 10 s. A park that was the
   write head keeps its 50 ms. `GCM_PARK_GRACE_MS` sets both.
+- **The SPURS coordinator cannot sleep through a request.** One that arrived
+  just as it fell asleep woke nobody and waited for the next timed pass, for up
+  to 4 ms with every SPU idle.
 - **Vector, byte-reversed and `dcbz` stores respect SPU reservations.** They
   wrote past the lock-line lock, so an SPU could put the old bytes back. Also a
   lifter change: re-lift to get it.
@@ -584,7 +588,8 @@ the SPU helpers. The changes that are on by default are marked below.*
   of #978, which itself stays open).
 
 **Fixes and tools**
-- The PPU lifter ends a mid-function tail where its control flow ends, and the
+- The PPU lifter ends a mid-function tail where its control flow ends, and
+  `--insn-patches` can call a port's function right before an instruction. The
   boot harness can run on Vulkan on Windows.
 - `SPU_LOCKLINE_STATS=1` names the holder of long lock-line waits
   (*@MaChInEgUn3*, #905). `EVT_PUSH_WATCH`, `SPU_PUTLOG` and `SPU_GETWATCH`
@@ -601,7 +606,7 @@ the SPU helpers. The changes that are on by default are marked below.*
   throw comes from *[@tekulvw](https://github.com/tekulvw)*'s #735.
 
 **Held for the next round**
-- A rebase or a small fix first: #750, #751, #769, #773, #853, #859, #862, #898.
+- A rebase or a small fix first: #750, #751, #769, #773, #853, #859, #898.
 - Waiting for a PR they build on: #955, #957 and #961 (on #929, two of whose
   options undo #922 and #928); #884 and #951 (on #883, which needs an off
   switch); #977, #981 and the rest of #978 (on #938, which needs splitting).
