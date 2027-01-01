@@ -966,6 +966,48 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     return slot;
 }
 
+/* The current surface, with a clip origin turned into an address. The RSX
+ * renders a target with a non-zero SET_SURFACE_CLIP origin into that part of
+ * the surface, and a game can build a blur pyramid that way: each level in
+ * one wide surface, the window offset equal to the clip origin and the
+ * viewport at 0,0, read back as a texture at base + y * pitch + x * bpp. The
+ * target therefore starts at that address and has the clip's size; otherwise
+ * every level lands on the surface's origin. Only when the window offset says
+ * the same, and not for antialiased surfaces. PS3RECOMP_ENG_CLIP_ORIGIN=0: off. */
+static u32 eng_color_format_bpp(u32 f)
+{
+    switch (f) {
+    case 1: case 2: case 3: case 10: return 2u;   /* X1R5G5B5 x2, R5G6B5, G8B8 */
+    case 9: return 1u;                            /* B8 */
+    case 0xB: return 8u;                          /* FP16 RGBA */
+    case 0xC: return 16u;                         /* FP32 RGBA */
+    default: return 4u;                           /* 32-bit formats, X32 */
+    }
+}
+static void eng_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* sf)
+{
+    rsx_dsp_get_surface(rsx, sf);
+    if (!(sf->clip_x | sf->clip_y) || sf->aa_sx != 1 || sf->aa_sy != 1) return;
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_CLIP_ORIGIN"); on = !e || strcmp(e, "0"); }
+    if (!on) return;
+    const u32 woff = rsx_dsp_reg(rsx, 0x02B8);   /* SET_WINDOW_OFFSET */
+    if ((woff & 0xFFFFu) != sf->clip_x || (woff >> 16) != sf->clip_y) {
+        static u32 logs;
+        if (PS3_LOG_FIRST(logs, 8))
+            fprintf(stderr, "[rsx engine] clip origin %u,%u with window offset %u,%u: drawn at the surface's origin\n",
+                    sf->clip_x, sf->clip_y, woff & 0xFFFFu, woff >> 16);
+        return;
+    }
+    const u32 bpp = eng_color_format_bpp(sf->color_format);
+    for (u32 i = 0; i < 4; i++)
+        if (sf->color_pitch[i] >= 64u)
+            sf->color_offset[i] += sf->clip_y * sf->color_pitch[i] + sf->clip_x * bpp;
+    if (sf->zeta_pitch >= 64u)
+        sf->zeta_offset += sf->clip_y * sf->zeta_pitch + sf->clip_x * (sf->depth_format == 1 ? 2u : 4u);
+    sf->clip_x = sf->clip_y = 0;
+}
+
 /* The colour targets SET_SURFACE_COLOR_TARGET names, as slots into
  * g.surfaces, with A first. One for an ordinary draw; an MRT set adds B, C
  * and D, each created at target A's size and format, which is the rule the
@@ -975,7 +1017,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
 static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
 {
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
      * A, and the MRT selectors add B, C and D on top of it. */
     const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
@@ -2021,7 +2063,7 @@ static void eng_surfaces_wrote(const u32* targets, u32 n_targets)
 {
     const u64 serial = ++g.write_serial;
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     for (u32 i = 0; i < n_targets; i++) {
         eng_surface* s = &g.surfaces[targets[i]];
         u32 r[4], *d = s->dirty;
@@ -2691,7 +2733,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     /* An antialiased target is held at its sample grid; WPOS must still count
      * pixels (rsx_fp_apply_wpos_grid). */
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     const u32 wpos_grid[2] = { sf.aa_sx ? sf.aa_sx : 1u, sf.aa_sy ? sf.aa_sy : 1u };
     const int wpos_scaled = !fixed && (wpos_grid[0] > 1u || wpos_grid[1] > 1u);
 
@@ -3166,7 +3208,7 @@ static u32 eng_color_feedback_failure(u32 unit, const eng_surface* s,
 {
     static u32 logs;
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     if (PS3_LOG_FIRST(logs, 8))
         fprintf(stderr, "[rsx engine] rejected colour feedback unit %u: "
                 "target %ux%u fmt%u pitch%u, texture %ux%u fmt%02X pitch%u "
@@ -3194,7 +3236,7 @@ static int eng_feedback_per_pass(void)
 static void eng_pass_note(const u32* targets, u32 n_targets)
 {
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     int same = g.pass_serial && g.pass_n == n_targets &&
                g.pass_zloc == sf.zeta_location && g.pass_zoff == sf.zeta_offset;
     for (u32 k = 0; same && k < n_targets; k++) same = g.pass_targets[k] == targets[k];
@@ -3307,7 +3349,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         if (own && zsrc < 0 && g.be->color_snapshot) {
             eng_surface* s = &g.surfaces[surface_at];
             rsx_dsp_surface sf;
-            rsx_dsp_get_surface(&g.rsx, &sf);
+            eng_get_surface(&g.rsx, &sf);
             if (!eng_color_feedback_compatible(s, &t, &sf))
                 return eng_color_feedback_failure(u, s, &t);
             u32 k = 0;
@@ -3704,7 +3746,7 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
 
     rsx_dsp_surface sf;
     rsx_dsp_viewport vp;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     rsx_dsp_get_viewport(&g.rsx, &vp);
     size_t at = strlen(s_pd.first);
     at += (size_t)snprintf(s_pd.first + at, sizeof s_pd.first - at,
@@ -4067,7 +4109,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
     if (!n_targets) return;
     const u32 target = targets[0];
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
 
     /* An empty scissor (eng_scissor_rect: a written zero width or height, or
      * one wholly outside the target) draws nothing. The backend reads a zero
@@ -4395,14 +4437,14 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
     eng_pass_note(targets, n_targets);
     if (pd_capturing()) {
         rsx_dsp_surface zs;
-        rsx_dsp_get_surface(&g.rsx, &zs);
+        eng_get_surface(&g.rsx, &zs);
         pd_note(targets, n_targets,
                 eng_zdepth_get(zs.zeta_location, zs.zeta_offset, zs.clip_w, zs.clip_h),
                 NULL, 0, 0);
     }
 
     rsx_dsp_surface sf;
-    rsx_dsp_get_surface(&g.rsx, &sf);
+    eng_get_surface(&g.rsx, &sf);
     if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G |
                 RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) {
         const u32 c = rsx_dsp_clear_color(&g.rsx);
