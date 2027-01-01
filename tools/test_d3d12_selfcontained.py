@@ -13,6 +13,7 @@ from msvc_env import environ
 # Test -> extra sources. A missing file must fail, not skip, so list only
 # tests that are in the tree.
 TESTS = {
+    "test_d3d12_pipeline_cache": [],
     "test_dxbc_producer": [],
 }
 
