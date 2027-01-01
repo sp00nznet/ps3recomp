@@ -3159,6 +3159,7 @@ static struct {
     int halted;              /* ... and it is still at pc                     */
     volatile long kicked;    /* a Run/Kick that no walk has taken up yet      */
     volatile long from_entry;/* Join/Shutdown: the next walk starts at entry  */
+    int appended;            /* has carried on from a replaced END (see jc_thread) */
     u8  spu_mask;     /* SPUs the priority table lets run the chain (0 = no table) */
     volatile long stand_in;  /* a job of this chain could not report for itself */
 } s_jobchains[MAX_JOBCHAINS];
@@ -3235,6 +3236,7 @@ static s32 jc_register(u32 spurs_ea, u32 jc_ea, u32 entry_ea, u16 size_desc,
             /* A new chain starts at its entry. The Simpsons Arcade Game creates
              * its chain again every frame, and each one must run from the top. */
             s_jobchains[i].pc         = entry_ea;
+            s_jobchains[i].appended   = 0;
             s_jobchains[i].ret_pc     = 0;
             s_jobchains[i].halt_cmd   = 0;
             s_jobchains[i].halted     = 0;
@@ -3910,15 +3912,24 @@ static void jc_execute(int slot)
      * a malformed chain is spinning through commands WITHOUT running a job, so
      * count that instead and reset it whenever real work happens. */
     int idle = 0;
+    u32 ahead_pc = 0;    /* the command behind a job, fetched before the job ran */
+    u64 ahead = 0;
     for (;; idle++) {
         if (idle > 4096) break;
-        u64 cmd = vm_read64(pc);
+        u64 cmd = pc == ahead_pc ? ahead : vm_read64(pc);
+        ahead_pc = 0;
         u32 op  = (u32)(cmd & 7);
         u32 ext = (u32)(cmd & 127);
 
         if (cmd != 0 && op == 0) {                    /* JOB */
             int idx = jobs++;
             idle = 0;                    /* real work: the chain is healthy */
+            /* A job streamer works on a fetched piece of the list, so it holds the
+             * next command before this job runs. Titles count on it: once a
+             * round's last job has sent its event, Wwise refills that round's
+             * list, and a walker that lost the CPU in between read a half
+             * written job of the next round where its NEXT had been. */
+            ahead_pc = pc + 8; ahead = vm_read64(ahead_pc);
             /* Under SPURS_JC_PARALLEL a job thread runs it and signals it. */
             if (par > 1 && jc_submit(slot, (u32)(cmd & ~7ull), idx, par)) {
                 pc += 8; continue;
@@ -4018,13 +4029,17 @@ static DWORD WINAPI jc_thread(LPVOID p)
             jc_stop(slot, s_jobchains[slot].entry_ea, 0, 0, 0);
         } else if (s_jobchains[slot].halted) {
             const int same = vm_read64(s_jobchains[slot].pc) == s_jobchains[slot].halt_cmd;
-            if (same && pass == 0) {
+            if (same && pass == 0 && !s_jobchains[slot].appended) {
                 /* Run again with nothing new where the chain stopped: run it
                  * from its entry, as every Run used to. A title that runs the
                  * same fixed list over and over gets what it always got here;
-                 * a title that appends has replaced that END first. */
+                 * a title that appends has replaced that END first. If it has
+                 * done so before, the last walk took the new list by itself and
+                 * only the Run is late: from the entry, every old job would run
+                 * again, on descriptors the title has reused since. */
                 jc_stop(slot, s_jobchains[slot].entry_ea, 0, 0, 0);
             } else if (!same) {
+                s_jobchains[slot].appended = 1;
                 static int n_res = 0;
                 if (PS3_LOG_FIRST(n_res, 4))
                     printf("[cellSpurs] chain 0x%08X: carries on at 0x%08X\n",

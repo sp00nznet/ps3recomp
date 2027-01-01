@@ -41,11 +41,15 @@ enum { SPURS = 0x0800, PORT = 0x0900, CHAIN = 0x1000, ROOT = 0x2000,
  * to the PPU themselves (then the walker must not). */
 static atomic_uint runs[32];
 static atomic_int jobs_report;
+/* The list a title reuses as soon as the last job of a round has sent its event:
+ * while job REUSER runs, the command after it becomes a job of the next round. */
+enum { REUSER = 12, NOT_READY = 14 };
 int fixture_dispatch_job(const uint8_t* image, uint32_t size, uint32_t job_ea, uint32_t desc)
 {
     (void)image; (void)size; (void)desc;
     assert(job_ea >= JOBS && (job_ea - JOBS) / 0x80u < 32);
     atomic_fetch_add(&runs[(job_ea - JOBS) / 0x80u], 1);
+    if (job_ea == JOBEA(REUSER)) vm_write64(LIST(10) + 8, JOBEA(NOT_READY));
     return atomic_load(&jobs_report);
 }
 
@@ -181,6 +185,25 @@ int main(void)
     expect(6, 1, "list run during a walk"); expect(7, 1, "list appended during a walk");
     for (int k = 0; k <= 5; k++) expect(k, 1, "earlier jobs after more appends");
 
+    /* The walk takes an appended list by itself before the title gets to its Run
+     * (the host gave the title's thread no time in between). That Run finds the
+     * new END where the walk left it: nothing is left to do. */
+    LIST_OF(12, 15, 17);
+    vm_write64(LIST(6) + 1 * 8, NEXT(LIST(12)));
+    hold_next();                              /* job 15 done, 17 still to come */
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    wait_held();
+    LIST_OF(13, 16);
+    vm_write64(LIST(12) + 2 * 8, NEXT(LIST(13)));
+    unhold();
+    quiet();
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    quiet();
+    for (int k = 0; k <= 7; k++) expect(k, 1, "Run after the walk had taken the list");
+    expect(15, 1, "Run after the walk had taken the list");
+    expect(17, 1, "Run after the walk had taken the list");
+    expect(16, 1, "list the walk took before its Run");
+
     /* Created again (The Simpsons Arcade Game creates its chain every frame):
      * the walk starts at the new entry. */
     LIST_OF(7, 8);
@@ -217,10 +240,24 @@ int main(void)
         failed = 1;
     }
 
+    /* Two command lists in turn (Wwise): the title refills the one that just ran
+     * once its last job has sent the event. The walker must already hold the
+     * NEXT behind that job, as a job streamer does, or it runs the next round's
+     * jobs while the title is still writing them. */
+    LIST_OF(10, REUSER); LIST_OF(11, 13); job(NOT_READY);
+    vm_write64(LIST(10) + 8, NEXT(LIST(11)));
+    assert(cellSpursCreateJobChain(SPURS, CHAIN, LIST(10), 256, 16, 0, 1, 0) == CELL_OK);
+    assert(cellSpursRunJobChain(CHAIN) == CELL_OK);
+    quiet();
+    expect(REUSER, 1, "list reused during its last job");
+    expect(NOT_READY, 0, "job written over the NEXT (the next round, not released yet)");
+    expect(13, 1, "list behind the NEXT that was overwritten");
+
     if (failed) return 1;
     free(vm_base);
     puts("PASS: job chain resumes at the END it stopped on; no Run lost while a walk finishes; "
          "re-create, re-run of a fixed list and Join start at the entry; "
-         "jobs that report themselves get no event from the walker");
+         "jobs that report themselves get no event from the walker; "
+         "the command after a job is fetched before the job runs");
     return 0;
 }

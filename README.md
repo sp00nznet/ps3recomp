@@ -533,6 +533,12 @@ the SPU helpers. The changes that are on by default are marked below.*
   have sent theirs for a while now, so a title heard about each job twice and
   reused memory that a job was still working on. Wwise audio froze *Tornado
   Outbreak* this way. The stand-in now only covers a job that could not report.
+- **A job chain holds the command behind a job before that job runs**, like the
+  PS3's job streamer. A title may refill the list as soon as the last job of a
+  round has sent its event (Wwise does). On a busy PC our walker came back too
+  late and ran the next round while the game was still writing it: a freeze after
+  minutes. Likewise, a Run that arrives after the walker has already taken an
+  appended list no longer runs every earlier job again.
 - **Vector, byte-reversed and `dcbz` stores respect SPU reservations.** They
   wrote past the lock-line lock, so an SPU could put the old bytes back. Also a
   lifter change: re-lift to get it.
