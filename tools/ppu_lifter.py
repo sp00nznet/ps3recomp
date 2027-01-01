@@ -5469,7 +5469,8 @@ def main() -> None:
                         help="Highest valid executable address (exclusive). "
                              "Branch/call/jump-table targets at or above this are "
                              "treated as data, not promoted to functions. Use the "
-                             "end of the last .text section to stop .rodata in the "
+                             "end of the last executable section (not of the import "
+                             "stubs: code may follow them) to stop .rodata in the "
                              "R-X segment from exploding into bogus functions.")
     parser.add_argument("--toc", type=lambda x: int(x, 0), default=None,
                         help="TOC (r2) value for --raw input. Jump-table "
@@ -5945,12 +5946,28 @@ def main() -> None:
         print(f"  fall-through repair: +{_tails} tail function(s) for truncated bounds")
 
     if args.code_end is not None:
-        before = len(func_bounds)
+        cut = {s: e for s, e in func_bounds if s >= args.code_end}
         func_bounds = [(s, min(e, args.code_end)) for s, e in func_bounds
                        if s < args.code_end]
-        if before != len(func_bounds):
+        if cut:
             print(f"  code-end 0x{args.code_end:08X}: dropped "
-                  f"{before - len(func_bounds)} out-of-text functions")
+                  f"{len(cut)} out-of-text functions")
+        # Real code that calls one of them means the value is too low (sections
+        # may follow the import stubs). Each such `bl` lifts to a comment, so the
+        # build stays clean and the call is gone.
+        calls = [int(i.operands.strip(), 16) for i in all_insns
+                 if i.mnemonic == "bl" and i.addr < args.code_end]
+        calls = [t for t in calls if t in cut and t not in hle_stubs]
+        if calls:
+            lost = sorted(set(calls))
+            sys.stderr.write(
+                f"[ppu_lifter] WARNING: --code-end 0x{args.code_end:08X} drops "
+                f"{len(calls)} call(s) to {len(lost)} function(s) past it: "
+                f"{' '.join(f'0x{t:08X}' for t in lost[:16])}"
+                f"{' ...' if len(lost) > 16 else ''}\n"
+                f"[ppu_lifter]   Code goes on to at least "
+                f"0x{max(cut[t] for t in lost):08X}; raise --code-end to the end "
+                f"of the last executable section.\n")
 
     # Firmware-import stub split: the .lib.stub trampolines are usually lumped
     # into one big function by boundary detection. Carve each 0x20-byte stub out
