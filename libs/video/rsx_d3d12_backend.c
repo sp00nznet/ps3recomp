@@ -65,11 +65,14 @@
 static u32 s_vertex_budget = 393216u;
 #define MAX_VERTICES (s_vertex_budget)
 #define VP_MAX_INDICES  (1u << 21)  /* per-frame index buffer of indexed VP draws, x2 parity */
-#define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
-                                 * measured worst case (~1841, FRAME_BUDGET);
-                                 * the per-draw constant buffer is
-                                 * VP_CB_STRIDE * MAX_DRAWS * 2 bytes, so 16384
-                                 * asked for a 264 MB upload allocation. */
+/* Ordered clears share the draw array. Keep the smaller allocation by
+ * default. The larger budget takes the two parity-buffered constant uploads
+ * from 38 to 152 MiB and the SRV heap from 33024 to 131328 descriptors. */
+#if defined(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER) && PS3RECOMP_D3D12_LARGE_DRAW_BUFFER
+#define MAX_DRAWS         8192
+#else
+#define MAX_DRAWS         2048
+#endif
 /* Per-draw VP constant-buffer slot: vp_c[512] + posscale + posoffset
  * (514 vec4 = 8224 B) rounded up to D3D12's 256-byte CBV alignment.
  * Constants are snapshotted at RECORD time -- wave's passes each set their

@@ -183,6 +183,12 @@ target_include_directories(ps3recomp_runtime PRIVATE
 
 # Platform-specific link libraries
 if(WIN32)
+    option(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER
+        "Reserve 8192 legacy D3D12 draw records instead of 2048 (152 MiB constant uploads)" OFF)
+    if(PS3RECOMP_D3D12_LARGE_DRAW_BUFFER)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_D3D12_LARGE_DRAW_BUFFER=1)
+    endif()
+
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
         ole32       # COM for WASAPI audio
