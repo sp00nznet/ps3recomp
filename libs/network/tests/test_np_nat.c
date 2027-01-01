@@ -130,9 +130,25 @@ int main(void)
     assert(len == 3 && !memcmp(buf, "hey", 3) && !memcmp(got, sym, 4) && gport == 50000);
 
     /* A relayed datagram from someone we don't know is dropped. */
+    memcpy(got, srv, 4);
+    gport = 36100;
     len = 12;
     memcpy(buf, "PSNR\x03\x00\x00\x00\x63" "who", 12);
     assert(np_psnr_p2p_filter(buf, &len, got, &gport) == 1);
+
+    /* Only the server relays. A room member sending the relay header straight
+     * to our P2P port, claiming to be another member, is dropped untouched:
+     * from the cone peer's address, and from the server's IP on another port. */
+    uint8_t forger[4] = { 198, 51, 100, 9 };
+    uint16_t fp = 40001;
+    len = 12;
+    memcpy(buf, "PSNR\x03\x00\x00\x00\x0b" "own", 12);
+    assert(np_psnr_p2p_filter(buf, &len, forger, &fp) == 1);
+    assert(len == 12 && !memcmp(buf + 9, "own", 3) && !memcmp(forger, cone, 4) && fp == 40001);
+    uint8_t srv_ip[4] = { 10, 99, 0, 10 };
+    uint16_t other = 36101;
+    assert(np_psnr_p2p_filter(buf, &len, srv_ip, &other) == 1 && other == 36101);
+    assert(s_relay_forged == 2);
 
     /* ROUTE: streams to user 11 go through the relay; to 9 they don't. */
     uint8_t route[13] = { 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 11, 1 };

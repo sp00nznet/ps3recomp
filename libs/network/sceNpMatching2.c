@@ -400,9 +400,11 @@ static int parse_joined(m2_room* r, const psnr_msg* m)
     r->max = p[12];
     r->flags = psnr_get32(p + 13);
     p += 17;
+    if (p + 2 > end) return -1;
     u16 l = psnr_get16(p); p += 2;
     if (p + l > end) return -1;
     attrs_unpack(&r->ext, p, l); p += l;
+    if (p + 2 > end) return -1;
     l = psnr_get16(p); p += 2;
     if (p + l > end) return -1;
     attrs_unpack(&r->in_attrs, p, l); p += l;
