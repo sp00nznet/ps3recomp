@@ -44,21 +44,13 @@ static void callback(u32 opd, u64 cb, u64 get, u64 set,
         vm_write32(set + 44, loading ? 0x500 : 0x400);
     }
 }
-static void compat(const char* value)
-{
-#ifdef _WIN32
-    assert(_putenv_s("PS3_SAVEDATA_AUTOLOAD_NODATA_OK", value) == 0);
-#else
-    assert(setenv("PS3_SAVEDATA_AUTOLOAD_NODATA_OK", value, 1) == 0);
-#endif
-}
 static s32 load(const char* name)
 {
     loading = 1; step = 0;
     return cellSaveDataAutoLoad2(0, name, 0, (void*)0x200,
                                 (void*)0x800, (void*)0x900, 0, (void*)7);
 }
-/* flOw's public bridge imports this legacy entry, not AutoLoad2. */
+/* flOw imports this entry, not AutoLoad2. */
 static s32 legacy_load(const char* name)
 {
     loading = 1; step = 0;
@@ -90,22 +82,16 @@ int main(int argc, char** argv)
     strcpy((char*)vm_base + 0x300, "DATA.BIN");
     memcpy(vm_base + 0x400, payload, sizeof(payload));
     g_ps3_guest_caller = callback;
-    /* Exact opt-in applies only to AutoLoad2. The legacy first-boot
-     * callback and success result remain unchanged for every setting. */
-    const char* settings[] = { "", "0", "1", "true", "01" };
-    for (unsigned i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
-        compat(settings[i]);
-        int before_stat = stat_calls, before_file = file_calls;
-        assert(load("MISSING") == (!strcmp(settings[i], "1") ?
-               CELL_OK : CELL_SAVEDATA_ERROR_NODATA));
-        assert(legacy_load("MISSING") == CELL_OK);
-        assert(stat_calls == before_stat + 2 && file_calls == before_file);
-        force_error = 1;
-        assert(load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
-        assert(legacy_load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
-        force_error = 0;
-    }
-    compat(""); loading = 0; step = 0;
+    /* The callback says "no data": an error, and the one the SDK gives for
+     * every callback error. Titles test for it (flOw, Tokyo Jungle). */
+    assert(load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
+    assert(legacy_load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
+    assert(user_load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
+    assert(stat_calls == 3 && file_calls == 0);
+    force_error = 1;
+    assert(load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
+    force_error = 0;
+    loading = 0; step = 0;
     assert(cellSaveDataAutoSave2(0, "PRESENT", 0, (void*)0x200,
                 (void*)0x800, (void*)0x900, 0, (void*)7) == CELL_OK);
     assert(load("PRESENT") == CELL_OK);
@@ -114,26 +100,16 @@ int main(int argc, char** argv)
     assert(legacy_load("PRESENT") == CELL_OK);
     assert(!memcmp(vm_base + 0x500, payload, sizeof(payload)));
     int before = file_calls;
-    assert(load("MISSING") == CELL_SAVEDATA_ERROR_NODATA);
+    assert(load("MISSING") == CELL_SAVEDATA_ERROR_CBRESULT);
     assert(file_calls == before && !memcmp(vm_base + 0x500, payload, sizeof(payload)));
-    assert(legacy_load("MISSING") == CELL_OK);
-    assert(file_calls == before && !memcmp(vm_base + 0x500, payload, sizeof(payload)));
-    /* Calling the legacy entry must not re-enable the override for AutoLoad2. */
-    assert(load("MISSING") == CELL_SAVEDATA_ERROR_NODATA);
-    for (int enabled = 0; enabled < 2; ++enabled) {
-        compat(enabled ? "1" : "0");
-        assert(user_load("MISSING") == (enabled ? CELL_OK : CELL_SAVEDATA_ERROR_NODATA));
-        assert(user_load("PRESENT") == CELL_OK);
-        file_error = CELL_SAVEDATA_CBRESULT_ERR_NODATA;
-        assert(load("PRESENT") == CELL_SAVEDATA_ERROR_NODATA);
-        assert(user_load("PRESENT") == CELL_SAVEDATA_ERROR_NODATA);
-        file_error = CELL_SAVEDATA_CBRESULT_ERR_BROKEN;
-        assert(load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
-        assert(user_load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
-        file_error = 0;
-        assert(!ps3_savedata_busy());
-    }
+    assert(user_load("PRESENT") == CELL_OK);
+    file_error = CELL_SAVEDATA_CBRESULT_ERR_NODATA;
+    assert(load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
+    file_error = CELL_SAVEDATA_CBRESULT_ERR_BROKEN;
+    assert(user_load("PRESENT") == CELL_SAVEDATA_ERROR_CBRESULT);
+    file_error = 0;
+    assert(!ps3_savedata_busy());
     free(vm_base);
-    puts("PASS AutoLoad2 missing slots, unchanged legacy AutoLoad, exact opt-in, callbacks and real save/load round trip");
+    puts("PASS a missing slot is a callback error, through all three entries, and a real save/load round trip");
     return 0;
 }

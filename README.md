@@ -492,8 +492,10 @@ the SPU helpers. The changes that are on by default are marked below.*
   (*[@arithon-f](https://github.com/arithon-f)*, new, #940), and trophy info
   reaches the guest big-endian (#939).
 - **Files and saves**: `cellFsRename` and `cellFsTruncate` work where
-  `cellFsOpen` wrote the file, and a missing AutoLoad2 slot reports no data
-  (*@xuxinsss*, #881).
+  `cellFsOpen` wrote the file. A missing autoload slot is an error, no longer a
+  success (*@xuxinsss*, #881), and the code is now the one the SDK documents for
+  a callback's "no data": `CELL_SAVEDATA_ERROR_CBRESULT`. *Tokyo Jungle* repeated
+  its autoload check forever on any other.
 - **Audio**: `cellAudioSetPortLevel` and a port's initial level are honoured,
   and a level of 0 is silence (*[@Pepe424](https://github.com/Pepe424)*, new,
   #964).
