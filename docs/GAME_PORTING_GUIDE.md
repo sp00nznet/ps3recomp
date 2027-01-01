@@ -635,10 +635,16 @@ then prints, once per that many seconds, its step rate and the six busiest
 ### Performance Tuning
 
 1. **Compile with optimizations** — `-O2` or `/O2` makes a huge difference
-2. **Profile** — use perf/VTune/Instruments to find hotspots
-3. **Batch DMA** — if SPU DMA is a bottleneck, consider batching transfers
-4. **Reduce logging** — disable `log_hle_calls` for release builds
-5. **Memory access patterns** — the endian conversion can be a bottleneck; consider caching
+2. **Run with `SPU_FLOAT_RZ=1`** — in a SPURS title the lifted single precision is often most
+   of the host's work, because the SPU truncates where the host rounds to nearest and every op
+   has to emulate that. With this switch the runtime sets the host to round toward zero around
+   SPU code and an op is one host instruction, with the same result bit for bit (a
+   Twisted Metal level: 6.7 → 9.7 fps). Building the lifted SPU sources for AVX2 with FMA helps
+   further, if the players' CPUs have it
+3. **Profile** — use perf/VTune/Instruments to find hotspots
+4. **Batch DMA** — if SPU DMA is a bottleneck, consider batching transfers
+5. **Reduce logging** — disable `log_hle_calls` for release builds
+6. **Memory access patterns** — the endian conversion can be a bottleneck; consider caching
 
 ---
 

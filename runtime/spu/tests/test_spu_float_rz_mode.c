@@ -2,7 +2,7 @@
  * flush-to-zero and puts the caller's FPCR back on the way out -- after a normal return, after a
  * halt (longjmp), and around a nested run. A run can happen synchronously on a PPU thread, whose
  * floating point must keep round to nearest with denormals. Without SPU_FLOAT_RZ=1 FPCR is never
- * touched. arm64 only. */
+ * touched. On x86 the same for MXCSR. */
 #include "../spu_helpers.h"
 #include "../spu_interp.h"
 #include <assert.h>
@@ -16,9 +16,19 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 extern void spu_halt(spu_context*);
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+#define HOST_RZFZ SPU_FPCR_RZFZ
+#define HOST_UP   0x00400000ull   /* round toward +inf */
 static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" :: "r"(v)); }
+#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
+#include <xmmintrin.h>
+#define HOST_RZFZ SPU_MXCSR_RZFZ
+#define HOST_UP   0x4000u
+static uint64_t fpcr_get(void) { return _mm_getcsr() & SPU_MXCSR_RZFZ; }
+static void fpcr_set(uint64_t v) { _mm_setcsr((_mm_getcsr() & ~SPU_MXCSR_RZFZ) | (unsigned)v); }
+#endif
 
+#if defined(HOST_RZFZ)
 static spu_context ctx, inner_ctx;
 static uint64_t seen_inner, seen_outer_after;
 static int rz;
@@ -41,7 +51,7 @@ static void run(void (*entry)(spu_context*), uint64_t caller, const char* what)
     spu_run_with_halt(entry, &ctx);
     const uint64_t after = fpcr_get();
     fpcr_set(0);
-    const uint64_t want_inner = rz ? SPU_FPCR_RZFZ : caller;
+    const uint64_t want_inner = rz ? HOST_RZFZ : caller;
     if (seen_inner != want_inner || after != caller ||
         (entry == outer_nested && seen_outer_after != want_inner)) {
         fprintf(stderr, "FAIL %s (SPU_FLOAT_RZ=%d, caller FPCR %llX): inside %llX (want %llX), "
@@ -56,7 +66,7 @@ int main(void)
 {
     const char* e = getenv("SPU_FLOAT_RZ");
     rz = e && !strcmp(e, "1");
-    const uint64_t callers[] = { 0, 0x00400000ull /* round toward +inf */, SPU_FPCR_RZFZ };
+    const uint64_t callers[] = { 0, HOST_UP, HOST_RZFZ };
     for (unsigned i = 0; i < sizeof callers / sizeof callers[0]; i++) {
         run(leaf_return, callers[i], "return");
         run(leaf_halt, callers[i], "halt");
@@ -66,7 +76,7 @@ int main(void)
     return 0;
 }
 #else
-int main(void) { puts("SKIP: SPU_FLOAT_RZ is arm64 only"); return 0; }
+int main(void) { puts("SKIP: SPU_FLOAT_RZ needs arm64 or x86-64"); return 0; }
 #endif
 
 /* Link-only boundaries outside this CPU-only fixture. Fail if any is reached. */
