@@ -1233,6 +1233,8 @@ class PPULifter:
         # the instruction-list identity so the FULL list (mid-function / serial
         # lift) is sorted+indexed once, not rescanned per call.
         self._range_cache: tuple | None = None
+        # Mid-function entry -> end of the span it was cut from (_tail_end).
+        self._tail_span: dict[int, int] = {}
 
     def _range_insns(self, instructions: list["Instruction"],
                      start: int, end: int) -> list["Instruction"]:
@@ -4028,6 +4030,33 @@ class PPULifter:
     # Mid-function entry point resolution
     # ------------------------------------------------------------------ #
 
+    def _tail_end(self, insns: list[Instruction], end: int) -> int:
+        """Where a tail entered at insns[0] can stop: just past the first `b` or
+        `blr` that no branch before it jumps over.
+
+        Nothing later is reachable from the entry. A branch back out of the
+        tail gets an entry of its own. Without this a multi-TOC title's table
+        of linker stubs (`std r2; addis; addi; b target`, 5,336 of them in
+        Starhawk, taken for one function) was lifted once per stub, each copy
+        running on to _MAX_MID_TAIL: 1.8 GB of C++ for 85 KB of code.
+
+        A `bctr` can land on any label of this body, so it keeps the full span,
+        and a patched instruction is not a terminator: its replacement runs on
+        into the next one."""
+        furthest = 0
+        for insn in insns:
+            mn = insn.mnemonic
+            if mn == "bctr":
+                return end
+            if mn.startswith("b") and mn not in ("blr", "bctrl", "bl", "blrl"):
+                for op in _parse_operands(insn.operands):
+                    if op.startswith("0x") and int(op, 16) < end:
+                        furthest = max(furthest, int(op, 16))
+            if (mn in ("b", "blr") and furthest <= insn.addr
+                    and insn.addr not in self.insn_patches):
+                return insn.addr + 4
+        return end
+
     def generate_mid_function_entries(self, all_insns: list[Instruction]) -> int:
         """Generate tail-entry functions for branch targets that land inside
         existing function bodies.
@@ -4070,7 +4099,9 @@ class PPULifter:
             return _base[lo:hi]
 
         # Build an interval map: sorted list of (start, end) for existing funcs
-        func_intervals = sorted((f.start_addr, f.end_addr) for f in self.functions)
+        # (a trimmed tail still covers its whole span here, see _tail_end).
+        func_intervals = sorted((f.start_addr, self._tail_span.get(f.start_addr, f.end_addr))
+                                for f in self.functions)
 
         count = 0
         gap_targets: list[int] = []
@@ -4110,7 +4141,9 @@ class PPULifter:
             # short tail from any interior entry; bounding it keeps the common case
             # exact and turns the pathological case into a harmless truncated stub.
             fend = min(fend, target + _MAX_MID_TAIL)
-            tail_func = self.lift_function(_insn_slice(target, fend), target, fend)
+            tail = _insn_slice(target, fend)
+            self._tail_span[target] = fend
+            tail_func = self.lift_function(tail, target, self._tail_end(tail, fend))
             # lift_function already appends to self.functions, so it's included
             # in output. Update defined set so we don't re-generate.
             defined.add(target)
