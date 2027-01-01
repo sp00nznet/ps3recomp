@@ -1004,30 +1004,36 @@ _CRSET_RE = re.compile(
     r"ctx->cr = \(ctx->cr & ~\(0xFu << (?P<shift>\d+)\)\) \| \(cr_val << (?P<shift2>\d+)\); \}$")
 _CRBR_RE = re.compile(
     r"^(?P<ind>\s*)if \((?P<neg>!)?\(+ctx->cr >> (?P<shift>\d+)\) & (?P<mask>0x[0-9A-Fa-f]+|\d+)\)+\) (?P<rest>.*)$")
-# A line PPULifter._patched_translate wrote; group 1 is its guard symbol.
-_INSN_PATCH_RE = re.compile(r"^if \(([A-Za-z_]\w*)\) \{ .* /\* insn patch 0x[0-9A-F]{8}: ")
+# A line PPULifter._patched_translate wrote; group 1 is its guard, group 2 the
+# port function it calls.
+_INSN_PATCH_RE = re.compile(r"^(?:if \(([A-Za-z_]\w*)\) \{|([A-Za-z_]\w*)\(ctx\);) .* /\* insn patch 0x[0-9A-F]{8}: ")
 
 
-def load_insn_patches(path: str) -> dict[int, tuple[int, int, str]]:
+def load_insn_patches(path: str) -> dict[int, tuple[int, int | None, str]]:
     """Read an --insn-patches file:
 
         {"patches": [{"addr": "0x001E6F68", "orig": "0x419DFFDC",
                       "new": "0x60000000", "guard": "g_port_unlock_fps",
-                      "note": "..."}, ...]}
+                      "note": "..."},
+                     {"addr": "0x001E7000", "orig": "0x98030002",
+                      "call": "port_before_reuse"}, ...]}
 
-    -> {addr: (orig, new, guard)}."""
+    -> {addr: (orig, new, guard)}, or (orig, None, function) for a call."""
     with open(path) as f:
         spec = json.load(f)
-    out: dict[int, tuple[int, int, str]] = {}
+    out: dict[int, tuple[int, int | None, str]] = {}
     for e in spec.get("patches", []):
         addr = int(str(e["addr"]), 0)
-        guard = str(e["guard"])
+        call = "call" in e
+        if call and ("new" in e or "guard" in e):
+            sys.exit(f"[ppu_lifter] {path}: 0x{addr:08X} has a call and a replacement")
+        guard = str(e["call" if call else "guard"])
         if not re.fullmatch(r"[A-Za-z_]\w*", guard):
-            sys.exit(f"[ppu_lifter] {path}: guard {guard!r} is not a C identifier")
+            sys.exit(f"[ppu_lifter] {path}: {guard!r} is not a C identifier")
         if addr & 3 or addr in out:
             sys.exit(f"[ppu_lifter] {path}: bad or duplicate address 0x{addr:08X}")
         out[addr] = (int(str(e["orig"]), 0) & 0xFFFFFFFF,
-                     int(str(e["new"]), 0) & 0xFFFFFFFF, guard)
+                     None if call else int(str(e["new"]), 0) & 0xFFFFFFFF, guard)
     return out
 
 
@@ -1363,7 +1369,7 @@ class PPULifter:
         # Runtime-switchable instruction patches (--insn-patches):
         # {addr -> (original word, replacement word, guard symbol)}. See
         # _patched_translate.
-        self.insn_patches: dict[int, tuple[int, int, str]] = {}
+        self.insn_patches: dict[int, tuple[int, int | None, str]] = {}
         # --resv-open-count: lwarx/ldarx report themselves to the runtime's
         # opt-in open-reservation counts (PS3RECOMP_PPU_RESV_OPEN_COUNT) before
         # reading. Off by default; the output is then unchanged.
@@ -1862,7 +1868,10 @@ class PPULifter:
         expects: a patch for one build of a title must never land on another.
         The replacement may not branch -- it would need labels and call targets
         this function was not lifted with; a nop, an immediate or a compare is
-        the shape these patches have."""
+        the shape these patches have.
+
+        A patch with `call` keeps the instruction and calls a function of the
+        port first: <function>(ctx); <original>"""
         # Raised, not sys.exit: this runs in pool workers, where a SystemExit
         # kills the worker and leaves the parent waiting for its result.
         orig, new, guard = patch
@@ -1870,6 +1879,9 @@ class PPULifter:
             raise ValueError(f"insn patch at 0x{insn.addr:08X}: the input has "
                              f"0x{(insn.raw or 0):08X}, the patch expects 0x{orig:08X} "
                              f"(wrong binary for this patch set?)")
+        if new is None:
+            orig_c = self._translate(insn, func) or ";"
+            return f"{guard}(ctx); {orig_c}  /* insn patch 0x{insn.addr:08X}: call */"
         if (new >> 26) in (16, 17, 18, 19):
             raise ValueError(f"insn patch at 0x{insn.addr:08X}: the replacement "
                              f"0x{new:08X} is a branch/sc/CR op; not supported")
@@ -4570,12 +4582,14 @@ class PPULifter:
         if label:
             lines.append(f"/* {label} */")
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
-        # The guard of each --insn-patches line in this body: the port defines it.
-        guards = sorted({m.group(1) for bl in func.body_lines
-                         for m in [_INSN_PATCH_RE.match(bl.strip())] if m})
-        for g in guards:
-            lines += ["#ifdef __cplusplus", f'extern "C" int {g};', "#else",
-                      f"extern int {g};", "#endif"]
+        # What each --insn-patches line in this body uses: the port defines it.
+        used = sorted({f"int {m.group(1)};" if m.group(1) else
+                       f"void {m.group(2)}(ppu_context* ctx);"
+                       for bl in func.body_lines
+                       for m in [_INSN_PATCH_RE.match(bl.strip())] if m})
+        for g in used:
+            lines += ["#ifdef __cplusplus", f'extern "C" {g}', "#else",
+                      f"extern {g}", "#endif"]
         lines.append(f"void {weak}{func.name}(ppu_context* ctx) {{")
         lines.append("    PPU_MM_SNAP")
         for bline in _fuse_cr(func.body_lines):
@@ -5488,8 +5502,9 @@ def main() -> None:
                         help="JSON list of instruction patches to lift as "
                              "run-time switches: each {addr, orig, new, guard} "
                              "is emitted as `if (guard) {new} else {orig}`, guard "
-                             "being an int the port defines. The input must hold "
-                             "`orig` at `addr` or the lift stops.")
+                             "being an int the port defines; {addr, orig, call} "
+                             "calls a function of the port before the instruction. "
+                             "The input must hold `orig` at `addr` or the lift stops.")
     args = parser.parse_args()
 
     # Load firmware-import stubs (addr -> NID) up front; applied to func_bounds
