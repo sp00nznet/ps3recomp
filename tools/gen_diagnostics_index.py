@@ -67,7 +67,7 @@ for pre in sorted(groups):
     out.append('')
 
 os.makedirs('docs', exist_ok=True)
-open('docs/DIAGNOSTICS.md', 'w', encoding='utf-8').write(NL.join(out) + NL)
+open('docs/DIAGNOSTICS.md', 'w', encoding='utf-8', newline='\n').write(NL.join(out) + NL)
 print('wrote docs/DIAGNOSTICS.md:', len(hits), 'knobs,', len(groups), 'groups')
 described = sum(1 for n in hits if hits[n][0][2])
 print('with a description from source:', described, '(%d%%)' % (100*described//len(hits)))
