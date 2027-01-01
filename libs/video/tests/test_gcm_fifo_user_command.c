@@ -18,6 +18,7 @@
 #include <stdlib.h>
 uint8_t* vm_base;
 uint64_t ps3_system_time_us(void) { return 0; }   /* sys_timer.c */
+void ps3_clock_frame_mark(void) {}   /* sys_timer.c: flip = frame boundary */
 uint32_t ppu_vm_size;
 int g_resv_store_active;
 uint32_t g_ww_lo, g_ww_hi;
