@@ -1113,6 +1113,14 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
     }
 }
 
+/* The identical-transfer watchdog's state (see mfc_submit). One thread-local
+ * object: every Darwin TLV access is a call, and this runs on every MFC command. */
+static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+/* The SPU sleeps until something wakes it. That is not a stuck job, even if it
+ * then makes the same transfer as last time: Starhawk's decompression tasks read
+ * one header per signal, and the watchdog halted them after 30 s of no work. */
+static inline void spu_dma_repeat_reset(void) { t_rep.rep = 0; t_rep.since = 0; }
+
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
     /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
@@ -1433,9 +1441,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * count-only rule halted a healthy job and wedged the frame. Halt only once
      * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
      * time. Below that, back off 1 ms per repeat rather than spinning. */
-    /* One thread-local object: every Darwin TLV access is a call, and this
-     * runs on every MFC command. */
-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+    {
 #define s_last_ea  t_rep.last_ea
 #define s_last_lsa t_rep.last_lsa
 #define s_rep      t_rep.rep
