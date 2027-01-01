@@ -19,16 +19,17 @@ extern "C" {
 /* ---------------------------------------------------------------------------
  * Error codes (shared base with cellSync)
  * -----------------------------------------------------------------------*/
-#define CELL_SYNC2_ERROR_AGAIN                  (CELL_ERROR_BASE_SYNC | 0x41)
-#define CELL_SYNC2_ERROR_INVAL                  (CELL_ERROR_BASE_SYNC | 0x42)
-#define CELL_SYNC2_ERROR_NOMEM                  (CELL_ERROR_BASE_SYNC | 0x44)
-#define CELL_SYNC2_ERROR_BUSY                   (CELL_ERROR_BASE_SYNC | 0x4A)
-#define CELL_SYNC2_ERROR_STAT                   (CELL_ERROR_BASE_SYNC | 0x4F)
-#define CELL_SYNC2_ERROR_NULL_POINTER           (CELL_ERROR_BASE_SYNC | 0x51)
-#define CELL_SYNC2_ERROR_TIMEDOUT               (CELL_ERROR_BASE_SYNC | 0x52)
-#define CELL_SYNC2_ERROR_NOT_INITIALIZED        (CELL_ERROR_BASE_SYNC | 0x53)
-#define CELL_SYNC2_ERROR_OVERFLOW               (CELL_ERROR_BASE_SYNC | 0x54)
-#define CELL_SYNC2_ERROR_EMPTY                  (CELL_ERROR_BASE_SYNC | 0x55)
+#define CELL_SYNC2_ERROR_AGAIN                  (CELL_ERROR_BASE_SYNC2 | 0x01) /* 0x80410C01 */
+#define CELL_SYNC2_ERROR_INVAL                  (CELL_ERROR_BASE_SYNC2 | 0x02) /* 0x80410C02 */
+#define CELL_SYNC2_ERROR_NOMEM                  (CELL_ERROR_BASE_SYNC2 | 0x04) /* 0x80410C04 */
+#define CELL_SYNC2_ERROR_BUSY                   (CELL_ERROR_BASE_SYNC2 | 0x0A) /* 0x80410C0A */
+#define CELL_SYNC2_ERROR_TIMEDOUT               (CELL_ERROR_BASE_SYNC2 | 0x0B) /* 0x80410C0B */
+#define CELL_SYNC2_ERROR_STAT                   (CELL_ERROR_BASE_SYNC2 | 0x0F) /* 0x80410C0F */
+#define CELL_SYNC2_ERROR_NOT_INITIALIZED        CELL_SYNC2_ERROR_STAT
+#define CELL_SYNC2_ERROR_ALIGN                  (CELL_ERROR_BASE_SYNC2 | 0x10) /* 0x80410C10 */
+#define CELL_SYNC2_ERROR_NULL_POINTER           (CELL_ERROR_BASE_SYNC2 | 0x11) /* 0x80410C11 */
+#define CELL_SYNC2_ERROR_OVERFLOW               (CELL_ERROR_BASE_SYNC2 | 0x12) /* 0x80410C12 */
+#define CELL_SYNC2_ERROR_EMPTY                  (CELL_ERROR_BASE_SYNC2 | 0x13) /* 0x80410C13 */
 
 /* ---------------------------------------------------------------------------
  * CellSync2Mutex
@@ -41,10 +42,15 @@ typedef struct CellSync2Mutex {
     u8 _opaque[CELL_SYNC2_MUTEX_SIZE];
 } CellSync2Mutex;
 
+/* Real 128-byte PS3 libsync2.sprx layouts (verified live against stock RPCS3). */
 typedef struct CellSync2MutexAttribute {
-    u32 maxWaiters;
-    u8  recursive;
-    u8  padding[3];
+    u32  sdkVersion;    /* +0x00 */
+    u16  threadTypes;   /* +0x04 */
+    u16  maxWaiters;    /* +0x06 */
+    u8   recursive;     /* +0x08 */
+    u8   padding;       /* +0x09 */
+    char name[32];      /* +0x0A */
+    u8   reserved[86];  /* +0x2A..+0x7F */
 } CellSync2MutexAttribute;
 
 s32 cellSync2MutexAttributeInitialize(CellSync2MutexAttribute* attr);
@@ -64,7 +70,10 @@ typedef struct CellSync2Cond {
 } CellSync2Cond;
 
 typedef struct CellSync2CondAttribute {
-    u32 maxWaiters;
+    u32  sdkVersion;    /* +0x00 */
+    u16  maxWaiters;    /* +0x04 */
+    char name[32];      /* +0x06 */
+    u8   reserved[90];  /* +0x26..+0x7F */
 } CellSync2CondAttribute;
 
 s32 cellSync2CondAttributeInitialize(CellSync2CondAttribute* attr);
@@ -85,8 +94,11 @@ typedef struct CellSync2Semaphore {
 } CellSync2Semaphore;
 
 typedef struct CellSync2SemaphoreAttribute {
-    u32 maxWaiters;
-    s32 maxValue;
+    u32  sdkVersion;    /* +0x00 */
+    u16  threadTypes;   /* +0x04 */
+    u16  maxWaiters;    /* +0x06 */
+    char name[32];      /* +0x08 */
+    u8   reserved[88];  /* +0x28..+0x7F */
 } CellSync2SemaphoreAttribute;
 
 s32 cellSync2SemaphoreAttributeInitialize(CellSync2SemaphoreAttribute* attr);

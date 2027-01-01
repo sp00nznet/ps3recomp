@@ -542,6 +542,20 @@ extern spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
 
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
+    /* Fast return path: normal SPU_RET (or indirect return matching return_pc)
+     * with no pending trampoline work and normal host recursion depth. Skips
+     * spu_irq_frame setup, TLS history resolution, and depth-guard polling. */
+    const uint32_t mask_ret = return_pc & SPU_LS_MASK;
+    const uint32_t dlim = g_spu_depth_guard_limit;
+    if (__builtin_expect(g_spu_direct >= 0 && dlim && ctx->host_depth < (dlim >> 1) &&
+                         (ctx->pc & SPU_LS_MASK) == mask_ret, 1)) {
+        void (*const pending)(spu_context*) = g_spu_trampoline_fn;
+        if (__builtin_expect(!pending, 1)) return;
+        if (pending == spu_indirect_branch) {
+            g_spu_trampoline_fn = 0;
+            return;
+        }
+    }
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
     spu_depth_guard_check(ctx);
     /* On the way out, the enclosing drain's return pc is the innermost one

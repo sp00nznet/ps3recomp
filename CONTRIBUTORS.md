@@ -533,11 +533,17 @@ came from this work.
   the D3D12 GPU waits give up only on a removed device (#764); and
   `cellGcmGetLastFlipTime` returns the system time of the last completed flip
   (#783).
+- **v0.21.0, 1 PR.** `ps3_fma.h`: MinGW builds without hardware FMA get a
+  correctly rounded fused multiply-add for PPU `fmadd` and the SPU double
+  fused ops; every other toolchain keeps the platform `fma()` (#687).
 
 ### robbe1912 — [@robbe1912](https://github.com/robbe1912)
 - **D3D12 fragment-program source capacity** (#230): a 256-instruction program
   produced 57 KB of HLSL against a 32 KB buffer and was dropped as a decompile
   failure. Comes with a synthetic regression fixture.
+- **v0.21.0, 2 PRs.** The window-title FPS counts presented frames, not
+  renderer batches (#900). `SPURS_LANES=1..6` overrides the worker count of
+  multi-lane SPURS instances (#901).
 
 ### tekulvw — [@tekulvw](https://github.com/tekulvw)
 - **SPU interpreter `ILH`** (#234): it had shared `IL`'s case and repeated a
@@ -652,6 +658,10 @@ came from this work.
     lift one verified function at a time (#730); `tools/lift_hooks.py`,
     pinned and round-trip-verified hooks in lifted sources (#743); and build
     extensions and lifecycle callbacks in the project template (#742).
+- **v0.21.0, 2 PRs.** An opt-in macOS AppKit host for the native OSK, a sheet
+  on the Metal game window (`PS3RECOMP_NATIVE_OSK_MACOS=ON`, #749). The Metal
+  presenter no longer lets an occluded or minimised window pace the title;
+  `PS3RECOMP_METAL_DRAWABLE_BOUND_MS` tunes or disables the guard (#808).
 
 ### Noah Peterson — [@NoahBPeterson](https://github.com/NoahBPeterson)
 Runs the *inFAMOUS* port.
@@ -724,6 +734,10 @@ well:
   takes `getenv` off the SPURS job, workload dispatch and cellFs paths (#515).
 - **v0.20.0, 1 PR.** `PS3_UPSCALE=metalfx`, MetalFX spatial upscaling in the
   Metal present pass, off by default (#785).
+- **v0.21.0, 1 PR.** The PPU lifter reads the time base for `mfspr 268/269`,
+  which had lifted to a no-op and stopped *Heavenly Sword*'s frame clock
+  (#854). Their issue #664, four bugs found running a real libspurs_jq, led to
+  #845 and #846.
 
 ### deucebucket — [@deucebucket](https://github.com/deucebucket)
 - Reported that `fw_spu/` was tracking decrypted firmware PRXs and lifted C,
@@ -785,6 +799,11 @@ Fixes from a *SoulCalibur II HD* port
   `CELL_GEM_NOT_CONNECTED` for a missing controller (#792). On macOS,
   `test_sys_fs` and `test_ppu_thread_join` link, and a POSIX detach waits for
   a finished thread's epilogue (#717).
+- **v0.21.0, 2 PRs.** A converted-vertex cache in the draw engine: a repeated
+  draw is not fetched, converted and staged again. Metal implements it;
+  `PS3RECOMP_ENG_VCACHE=0` turns it off and `PS3RECOMP_ENG_VCACHE_STATS=1`
+  prints the hit rate (#718). `rsx_present_thread_now` is defined on Windows,
+  so the Vulkan build links there (#850).
 
 ### kalpakprod — [@kalpakprod](https://github.com/kalpakprod)
 - `CELL_FS_O_*` flag values corrected so `O_CREAT` creates (#349).
@@ -859,6 +878,12 @@ First release here, 5 PRs in **v0.18.0**.
   (`0x8001`..`0x8004`) and `SET_BLEND_COLOR` (#782), and
   `PS3_USLEEP_WAIT_US=<n>` waits sub-millisecond sleeps on a high-resolution
   timer (#628).
+- **v0.21.0, 3 PRs.** `spu_shufb` on SSE4.1 in nine vector operations with no
+  byte swaps, proven against the reference by a brute-force test over every
+  selector pair (#716). `SPU_LS_PROBES=0` compiles the local-store diagnostics
+  out of lifted code (#841). `PS3_SAMPLE` keeps its thread handles between
+  rounds, says when `SAMP_MAXT` is hit, and `PS3_SAMPLE_RANKS` sets the report
+  length (#842).
 
 ### xuxinsss — [@xuxinsss](https://github.com/xuxinsss)
 First release here, 2 PRs in **v0.18.0**.
@@ -873,6 +898,12 @@ First release here, 2 PRs in **v0.18.0**.
 - **v0.20.0, 1 PR.** The default SPU workload registry holds 4096 entries,
   up from 256, so the SPU Test benchmark's 1024 task-image fingerprints all
   register (#787).
+- **v0.21.0, 5 PRs.** D3D12 decodes fragment programs past 4 KiB, to their
+  END, for hashing, translation and constants (#879). The project template
+  honours the Vulkan option on Windows (#880). The SPURS PM-hop benchmark
+  records the hop before waking the next worker (#882). Guest point size and
+  point-sprite coordinates on Vulkan (#885), and on D3D12, which had dropped
+  non-indexed point draws, as quads (#886).
 
 ### feanor-noldorin — [@feanor-noldorin](https://github.com/feanor-noldorin)
 First release here, 1 PR in **v0.18.0**.
@@ -916,6 +947,11 @@ First release here, 5 PRs in **v0.19.0**.
   cleared when a handler returns (#776). Files: the transient retry loop
   skips directories and `EINVAL` (#768), and guest `/dev/null` is the host
   `NUL` device on Windows (#770). SPURS: `cellSpursGetJobChainId` (#777).
+- **v0.21.0, 3 PRs.** Opt-in `PS3RECOMP_SPU_JOB_KERNEL_OVERLAY=1` writes the
+  SPURS kernel context for job binaries without a Ver13 JOBCRT (#779).
+  `build_spu_workloads.py --code-end-at-word` ends a lift at trailing data in
+  single-segment SPU ELFs (#781). The `_cellSpursSendSignal` and idle
+  job-chain logs are capped (#899).
 
 ### MaxLeiter — [@MaxLeiter](https://github.com/MaxLeiter)
 First release here, 7 PRs in **v0.19.0**: a conformance pass over lv2.
@@ -966,6 +1002,21 @@ First release here, 9 PRs in **v0.19.0**.
     `PS3RECOMP_SPU_RETURN_ENTRIES` exposes `--return-entries` in CMake (#831),
     the SPU `run_tests.sh` passes 11/11 (#709), and `test_ps3_tprof`'s
     capture window is wide enough for macOS CI (#837).
+- **v0.21.0, 9 PRs.** `PS3RECOMP_TRACE=<file.json>` writes a per-thread frame
+  timeline in Chrome trace JSON: SPU runs and channel waits, RSX waits,
+  contended PPU sync waits and flips (#650). `PS3_LWCOND_REAL=1` gives a real
+  `sys_lwcond` with timeouts and real EBUSY-checking
+  `sys_lwcond_destroy`/`sys_lwmutex_destroy` (#706).
+  PPU float results match the console for three
+  of #823's four groups: the default QNaN for negative sqrt, one rounding for
+  `fmadds` and its family, and `stfs` storing the ISA's bit selection (#844).
+  From #664: a PRX export sees its stack arguments past the eighth (#845), and
+  a policy module sees its own EA in `wklCurrentAddr` (#846). `spu_drain_call`
+  returns early on a plain return (#888). Vulkan: a 1024-entry framebuffer
+  cache with O(1) lookup (#892), and a readback present copies only the centre
+  pixel unless a frame dump is due (#893). Metal keeps a persistent
+  `MTLBinaryArchive` pipeline cache under `PS3RECOMP_MSL_CACHE`, and
+  `PS3RECOMP_METAL_VSYNC=0` turns display sync off (#895).
 
 ### StepanovGV2021 — [@StepanovGV2021](https://github.com/StepanovGV2021)
 First release here, 1 PR in **v0.19.0**.
@@ -1022,6 +1073,10 @@ First release here, 3 PRs in **v0.20.0**.
   `cellFsReadWithOffset` and `cellFsWriteWithOffset` in `ppu_fs` (#715).
 - A SPURS job chain's jobs see an SPU number its priority table allows
   (#803).
+- **v0.21.0, 1 PR.** `SPURS_JC_PARALLEL=1` runs a job chain's jobs on a pool
+  of host threads up to its `maxContention`, draining at every sync point and
+  keeping chain order; job-guard notifies no longer lose credits in either
+  mode (#712).
 
 ### zeropaulsy — [@zeropaulsy](https://github.com/zeropaulsy)
 First release here, 1 PR in **v0.20.0**.
@@ -1041,6 +1096,46 @@ First release here, 1 PR in **v0.20.0**.
   unresolved NID is reported once, `PS3_HLE_UNRESOLVED=ok|fail` works, and the
   first hit dumps the call's registers and stack arguments (#697). The default
   is unchanged.
+
+### Dysasm — [@dysasm](https://github.com/dysasm)
+First release here, 9 PRs in **v0.21.0**: a sweep of the HLE modules against
+the console's own layouts and codes, each with a test.
+- **Module error codes on the firmware's bases** across about 40 module
+  headers: sysutil, NP, codecs, SPURS, input and network (#855).
+- **A differential firmware-call trace**: `PS3_CALLTRACE=<file>` writes every
+  HLE call and syscall as JSONL, with capture tools and `tools/hle_diff.py` to
+  diff two runs (#863).
+- Guest layouts and byte order: cellSync2, cellDaisy and cellUserInfo
+  (#860); cellGifDec and cellJpgDec (#856); the cellL10n converters (#861); cellKb and cellMouse, with the SDK device maximum and
+  6-byte mouse data (#865).
+- `cellRtcTickAddYears`/`AddMonths`, the export and import callbacks, and
+  `cellSheapAllocate` on guest addresses (#864). `cellMsgDialogProgressBar*`
+  check the open dialog's bars (#866). cellSaveData: `ListSave2`/`ListLoad2`
+  callbacks, `AutoSave2` and `cellSaveDataEnableOverlay` (#867).
+
+### petralithic — [@petralithic](https://github.com/petralithic)
+First release here, 5 PRs in **v0.21.0**.
+- **An SPU group join answers EFAULT for NULL outputs**, as lv2 does and
+  libsre's SPURS handler expects, and reaps the host threads of SPU threads
+  that had already finished (#871).
+- `cellSaveDataListAutoSave`, on the ListAutoLoad path (#873). The lv2 sync
+  diagnostic switches are looked up once, not on every wait (#872), and the
+  SPU image tools start under `python -I` (#874).
+- On Apple silicon: the monotonic clock without a hardware divide, the
+  timebase ratio in one atomic word, and a NEON reservation-lost poll (#877).
+
+### Simon3Sarkis — [@Simon3Sarkis](https://github.com/Simon3Sarkis)
+First release here, 1 PR in **v0.21.0**.
+- **`fres` and `frsqrte` return the Cell PPU's table estimates** (#852),
+  measured on a real PS3 over every single-precision mantissa, instead of
+  exact `1/x` and `1/sqrt(x)`; 385 of 408 captured console results differed
+  before.
+
+### dean-k-pearce — [@dean-k-pearce](https://github.com/dean-k-pearce)
+- **Issue #823**: four groups of PPU float results that differ from a real PS3
+  (sqrt NaN sign, `fmadds` rounding, `fres`/`frsqrte`, `stfs`), checked
+  against 100,100 expected results. With #844 and #852 in **v0.21.0** none
+  differ, and they re-ran the check on the combined tree to show it.
 
 ---
 

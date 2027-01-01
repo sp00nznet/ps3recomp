@@ -360,6 +360,7 @@ SOURCE_PREAMBLE = """\
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include "ps3_fma.h"   /* correctly rounded fma without hardware FMA (runtime/ppu/ps3_fma.h) */
 
 /* Float->int conversion per Book I 4.6.7: SATURATE out-of-range (positive
  * overflow => max, negative => min, NaN => min) and honor the rounding mode
@@ -388,7 +389,9 @@ static inline uint64_t ppu_f2i64(double v, int rn)
  * operation with no NaN inputs produces the DEFAULT QNaN
  * 0x7FF8000000000000 (positive). x86's default "real indefinite" is
  * NEGATIVE (0xFFF8...), so plain C expressions diverge on every inf-inf,
- * 0*inf and 0/0. The fmadd family also needs a REAL fused fma(): the
+ * 0*inf and 0/0. The fmadd family also needs a REAL fused fma() (ps3_fma: the
+ * instruction with -mfma, else an exact integer version; a C-runtime fma() can be
+ * inexact, as mingw-w64's is): the
  * unfused a*b+c double-rounds away cancellation residuals (newlib atan2's
  * argument reduction depends on the fused residual; wave's colour wheel
  * painted garbage without it). */
@@ -433,10 +436,10 @@ static inline double ppu_fmadd_core(double a, double c, double b, int neg_b, int
     if (a != a) return ppu_fp_quiet(a);
     if (b != b) return ppu_fp_quiet(b);
     if (c != c) return ppu_fp_quiet(c);
-    double r = fma(a, c, neg_b ? -b : b);
+    double r = ps3_fma(a, c, neg_b ? -b : b);
     if (r != r) return ppu_fp_default_qnan();
 #else
-    double r = fma(a, c, neg_b ? -b : b);
+    double r = ps3_fma(a, c, neg_b ? -b : b);
 #endif
     return neg_res ? -r : r;
 }
@@ -458,6 +461,159 @@ static inline double ppu_frsp(double b)
         return q;
     }
     return (double)(float)b;
+}
+/* Exact a + b = s + *e (Knuth's TwoSum; needs -ffp-contract=off, set for lifted code). */
+static inline double ppu_two_sum(double a, double b, double* e)
+{
+    double s = a + b, bb = s - a;
+    *e = (a - (s - bb)) + (b - bb);
+    return s;
+}
+/* Sign (-1, 0, 1) of the exact a*c + b - r. a*c = p + pe exactly (fma), and
+ * the four terms are summed into an exact expansion (Shewchuk's
+ * grow-expansion): its largest component carries the sign. */
+static inline int ppu_fma_residual_sign(double a, double c, double b, double r)
+{
+    double p = a * c;
+    if (fabs(p) < 0x1p-900) {
+        /* pe would underflow. The product is then far below an ulp of r, so it
+         * only decides the sign when b == r exactly. */
+        if (b != r) return b > r ? 1 : -1;
+        if (a == 0 || c == 0) return 0;
+        return (signbit(a) != signbit(c)) ? -1 : 1;
+    }
+    if (!isfinite(p)) return 0;   /* shortcut: |a*c| > DBL_MAX yet a finite result; not seen in practice */
+    double t[4] = { p, fma(a, c, -p), b, -r }, e[4];
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        double q = t[i], lo;
+        int m = 0;
+        for (int j = 0; j < n; j++) {
+            q = ppu_two_sum(q, e[j], &lo);
+            if (lo != 0) e[m++] = lo;
+        }
+        if (q != 0) e[m++] = q;
+        n = m;
+    }
+    return n ? (e[n - 1] > 0 ? 1 : -1) : 0;
+}
+/* fmadds and friends: ONE rounding of the exact result to single. Rounding the
+ * double fma result again is wrong only when that result is exactly halfway
+ * between two singles (#823: 1.5 * 20000.6f + FLT_MIN gave 46EA61CC, the
+ * console 46EA61CD); then the sign of the residual picks the side. */
+static inline double ppu_fmadds(double a, double c, double b, int neg_b, int neg_res)
+{
+    const double r = ppu_fmadd_core(a, c, b, neg_b, neg_res);
+    uint64_t u; memcpy(&u, &r, 8);
+    /* A midpoint has <= 25 significant bits: almost every result leaves here. */
+    if ((u & 0x0FFFFFFFull) || (u & 0x7FF0000000000000ull) == 0x7FF0000000000000ull)
+        return ppu_fp_single(r);
+    const float f = (float)r;
+    /* An infinite single stands for 2^128 here, so FLT_MAX..inf has a midpoint. */
+    const double fd = isinf(f) ? copysign(0x1p128, r) : (double)f;
+    if (fd == r) return (double)f;
+    const int up = r > fd;
+    const float g = nextafterf(f, up ? INFINITY : -INFINITY);
+    const double gd = isinf(g) ? copysign(0x1p128, r) : (double)g;
+    if (r != (fd + gd) * 0.5) return (double)f;                       /* not a tie: one rounding already */
+    int s = ppu_fma_residual_sign(a, c, neg_b ? -b : b, neg_res ? -r : r);
+    if (neg_res) s = -s;
+    if (s == 0) return (double)f;                                     /* a true tie: (float) rounded it to even */
+    const float hi = up ? g : f, lo = up ? f : g;
+    return (double)(s > 0 ? hi : lo);
+}
+/* stfs (Book I 4.6.3): the console stores bits, it does not round. Normal
+ * singles take FRS[0:1] || FRS[5:34]; values in the single denormal range are
+ * shifted right with the implicit 1. (#823: stfs of 3F80123456789ABC stores
+ * 3C0091A2, host conversion 3C0091A3.) */
+static inline uint32_t ppu_stfs_bits(double d)
+{
+    uint64_t u; memcpy(&u, &d, 8);
+    const uint32_t exp = (uint32_t)(u >> 52) & 0x7FF;
+    if (exp > 896 || (u << 1) == 0)
+        return (uint32_t)((u >> 32) & 0xC0000000u) | (uint32_t)((u >> 29) & 0x3FFFFFFFu);
+    /* exp below 874 is undefined in the ISA; shifting further gives a signed zero. */
+    const uint64_t frac = (u & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull;   /* 1.f, 53 bits */
+    const int shift = 29 + (897 - (int)exp);                                     /* to frac[1:23] */
+    return (uint32_t)((u >> 32) & 0x80000000u) | (shift < 64 ? (uint32_t)(frac >> shift) & 0x7FFFFFu : 0);
+}
+/* fres and frsqrte as the Cell PPU computes them (#823): table estimates,
+ * not exact maths. Measured on a PS3 (FW 4.93) over every single-precision
+ * mantissa of [1,2) and, for frsqrte, [2,4); 15 more exponents near both
+ * ends and the single denormals, sampled. fres indexes a 128-entry table
+ * with the top 7 fraction bits of FRB; frsqrte one of two 8-entry tables,
+ * chosen by the parity of the exponent, with the top 3. Both rescale by the
+ * exponent and copy the sign. An entry is the high word of the result for
+ * an input in [1,2) (fres, frsqrte even) or [2,4) (frsqrte odd); the low
+ * word is always zero.
+ * Measured: fres(+-0) = +-inf, fres(+-inf) = +-0, and a fres result above
+ * FLT_MAX is +-inf; frsqrte(+-0) = +-inf, frsqrte(+inf) = +0, and a negative
+ * input gives the default QNaN; a NaN input comes back quieted. Double
+ * inputs outside the single range follow the same rule but are unmeasured. */
+static const uint32_t ppu_fres_tab[128] = {
+    0x3FEFE000u, 0x3FEFA100u, 0x3FEF6300u, 0x3FEF2600u, 0x3FEEEA00u, 0x3FEEAE00u, 0x3FEE7400u, 0x3FEE3C00u,
+    0x3FEE0000u, 0x3FEDC800u, 0x3FED9400u, 0x3FED5C00u, 0x3FED2800u, 0x3FECF000u, 0x3FECC000u, 0x3FEC8C00u,
+    0x3FEC5800u, 0x3FEC2800u, 0x3FEBF800u, 0x3FEBC800u, 0x3FEB9800u, 0x3FEB6800u, 0x3FEB3800u, 0x3FEB0800u,
+    0x3FEAE000u, 0x3FEAB000u, 0x3FEA8000u, 0x3FEA5800u, 0x3FEA3000u, 0x3FEA0000u, 0x3FE9D800u, 0x3FE9B000u,
+    0x3FE98000u, 0x3FE96000u, 0x3FE93000u, 0x3FE91000u, 0x3FE8E800u, 0x3FE8C000u, 0x3FE89800u, 0x3FE87000u,
+    0x3FE85000u, 0x3FE83000u, 0x3FE80000u, 0x3FE7E000u, 0x3FE7C000u, 0x3FE7A000u, 0x3FE77800u, 0x3FE75800u,
+    0x3FE73000u, 0x3FE71000u, 0x3FE6F000u, 0x3FE6D000u, 0x3FE6B000u, 0x3FE69000u, 0x3FE67000u, 0x3FE65000u,
+    0x3FE63000u, 0x3FE61000u, 0x3FE5F000u, 0x3FE5D800u, 0x3FE5C000u, 0x3FE5A000u, 0x3FE58000u, 0x3FE56000u,
+    0x3FE54000u, 0x3FE53000u, 0x3FE51000u, 0x3FE4F000u, 0x3FE4D800u, 0x3FE4C000u, 0x3FE4A000u, 0x3FE48800u,
+    0x3FE47000u, 0x3FE45000u, 0x3FE44000u, 0x3FE42000u, 0x3FE40000u, 0x3FE3F000u, 0x3FE3D000u, 0x3FE3C000u,
+    0x3FE3A000u, 0x3FE39000u, 0x3FE37000u, 0x3FE36000u, 0x3FE34000u, 0x3FE33000u, 0x3FE32000u, 0x3FE30000u,
+    0x3FE2F000u, 0x3FE2D000u, 0x3FE2C000u, 0x3FE2B000u, 0x3FE29000u, 0x3FE28000u, 0x3FE27000u, 0x3FE25000u,
+    0x3FE24000u, 0x3FE23000u, 0x3FE21000u, 0x3FE20000u, 0x3FE1F000u, 0x3FE1E000u, 0x3FE1C000u, 0x3FE1B000u,
+    0x3FE1A000u, 0x3FE19000u, 0x3FE17000u, 0x3FE16000u, 0x3FE15000u, 0x3FE14000u, 0x3FE13000u, 0x3FE12000u,
+    0x3FE10000u, 0x3FE0F000u, 0x3FE0E000u, 0x3FE0D000u, 0x3FE0C000u, 0x3FE0B000u, 0x3FE0A000u, 0x3FE09000u,
+    0x3FE08000u, 0x3FE07000u, 0x3FE06000u, 0x3FE05000u, 0x3FE04000u, 0x3FE03000u, 0x3FE02000u, 0x3FE00000u,
+};
+static const uint32_t ppu_frsqrte_tab[2][8] = {
+    { 0x3FEF1000u, 0x3FED8000u, 0x3FEC0000u, 0x3FEA8000u, 0x3FE98000u, 0x3FE88000u, 0x3FE80000u, 0x3FE70000u },
+    { 0x3FE60000u, 0x3FE4C000u, 0x3FE3C000u, 0x3FE30000u, 0x3FE20000u, 0x3FE18000u, 0x3FE10000u, 0x3FE08000u },
+};
+/* Unbiased exponent and 52-bit fraction of a finite non-zero double; a
+ * double denormal is normalised first. */
+static inline int ppu_fp_est_split(double b, uint64_t* frac)
+{
+    uint64_t u; memcpy(&u, &b, 8);
+    int e = (int)((u >> 52) & 0x7FF) - 1023;
+    uint64_t f = u & 0x000FFFFFFFFFFFFFull;
+    if (e == -1023) {
+        e = -1022;
+        while (!(f & 0x0010000000000000ull)) { f <<= 1; e--; }
+        f &= 0x000FFFFFFFFFFFFFull;
+    }
+    *frac = f;
+    return e;
+}
+static inline double ppu_fp_est_entry(uint32_t hi)
+{
+    uint64_t u = (uint64_t)hi << 32; double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+static inline double ppu_fres(double b)
+{
+    if (b != b) return ppu_fp_quiet(b);
+    if (b == 0.0) return copysign(INFINITY, b);
+    if (isinf(b)) return copysign(0.0, b);
+    uint64_t frac;
+    const int e = ppu_fp_est_split(b, &frac);
+    double r = ldexp(ppu_fp_est_entry(ppu_fres_tab[frac >> 45]), -e);
+    if (r > 3.4028234663852886e38) r = INFINITY;
+    return copysign((double)(float)r, b);
+}
+static inline double ppu_frsqrte(double b)
+{
+    if (b != b) return ppu_fp_quiet(b);
+    if (b == 0.0) return copysign(INFINITY, b);
+    if (b < 0.0) return ppu_fp_default_qnan();
+    if (isinf(b)) return 0.0;
+    uint64_t frac;
+    const int e = ppu_fp_est_split(b, &frac);
+    const int odd = e & 1;
+    return ldexp(ppu_fp_est_entry(ppu_frsqrte_tab[odd][frac >> 49]), -((e - odd) / 2));
 }
 /* FPSCR (Book I 4.2.2), big-endian bit n = 1u << (31 - n). FEX (1) and VX (2)
  * are summaries and never written directly: VX = OR of the VX* bits (7-12,
@@ -2001,14 +2157,14 @@ class PPULifter:
             # stfdx also contains 's' -- match single explicitly [fork eb5451b3]
             single = mn in ("stfsx", "stfsux")
             if mn.endswith("ux") and ra_i != "0":
-                body = (f"float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32(ea, tmp);"
+                body = (f"vm_write32(ea, ppu_stfs_bits(ctx->fpr[{frs}]));"
                         if single else
                         f"uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64(ea, tmp);")
                 return (f"{{ uint64_t ea = ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}]; "
                         f"{body} ctx->gpr[{ra_i}] = ea; }}")
             ea = f"(ctx->gpr[{ra_i}] + ctx->gpr[{rb_i}])" if ra_i != "0" else f"ctx->gpr[{rb_i}]"
             if single:
-                return f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; memcpy(&tmp, &ftmp, 4); vm_write32({ea}, tmp); }}"
+                return f"{{ vm_write32({ea}, ppu_stfs_bits(ctx->fpr[{frs}])); }}"
             else:
                 return f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); vm_write64({ea}, tmp); }}"
 
@@ -2313,6 +2469,17 @@ class PPULifter:
                 if mn == "mfspr":
                     return f"ctx->gpr[{g}] = ctx->vrsave;"
                 return f"ctx->vrsave = (uint32_t)ctx->gpr[{g}];"
+            # The time base read through mfspr: TBL is SPR 268 and TBU 269, the
+            # same registers mftb/mftbu read (Book II lists mfspr 268/269 as
+            # their preferred form). Left as a no-op, the destination GPR kept
+            # whatever it held, so a title that times its frame this way saw
+            # the clock stand still: Heavenly Sword reads TBL with
+            # `mfspr r10,268` in its game clock, its frame delta came out 0
+            # every frame, and its boot logos never faded in.
+            if mn == "mfspr" and s in ("TBL", "268"):
+                return f"ctx->gpr[{g}] = ppu_timebase_now();"
+            if mn == "mfspr" and s in ("TBU", "269"):
+                return f"ctx->gpr[{g}] = (ppu_timebase_now() >> 32);"
             if spr_field is None:
                 return f"/* {mn} {insn.operands}: unsupported SPR -- no-op */;"
             if mn == "mfspr":
@@ -2386,8 +2553,7 @@ class PPULifter:
                 # store, corrupting the double (breaks fctidz+stfd+ld float->GPR
                 # idioms and any stored double). [ps3recomp fork JonathanDC64 eb5451b3]
                 if mn in ("stfs", "stfsu"):
-                    line = (f"{{ float ftmp = (float)ctx->fpr[{frs}]; uint32_t tmp; "
-                            f"memcpy(&tmp, &ftmp, 4); vm_write32(ctx->gpr[{base}] + {disp}, tmp); }}")
+                    line = f"{{ vm_write32(ctx->gpr[{base}] + {disp}, ppu_stfs_bits(ctx->fpr[{frs}])); }}"
                 else:
                     line = (f"{{ uint64_t tmp; memcpy(&tmp, &ctx->fpr[{frs}], 8); "
                             f"vm_write64(ctx->gpr[{base}] + {disp}, tmp); }}")
@@ -2452,7 +2618,8 @@ class PPULifter:
             expr = (f"ppu_fmadd_core(ctx->fpr[{fra}], ctx->fpr[{frc}], "
                     f"ctx->fpr[{frb}], {neg_b}, {neg_res})")
             if mn_base.endswith("s"):
-                expr = f"ppu_fp_single({expr})"
+                expr = (f"ppu_fmadds(ctx->fpr[{fra}], ctx->fpr[{frc}], "
+                        f"ctx->fpr[{frb}], {neg_b}, {neg_res})")
             return f"ctx->fpr[{frd}] = {expr};"
 
         if mn_base in ("frsp",):
@@ -2494,21 +2661,24 @@ class PPULifter:
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base.endswith("s"):
-                return f"ctx->fpr[{frd}] = (double)(float)sqrt(ctx->fpr[{frb}]);"
-            return f"ctx->fpr[{frd}] = sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = ppu_fp_single(ppu_fp_bin(ctx->fpr[{frb}], ctx->fpr[{frb}], sqrt(ctx->fpr[{frb}])));"
+            return f"ctx->fpr[{frd}] = ppu_fp_bin(ctx->fpr[{frb}], ctx->fpr[{frb}], sqrt(ctx->fpr[{frb}]));"
 
         if mn_base in ("frsqrte", "frsqrtes"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
+            # The console's table estimate (ppu_frsqrte in the preamble, #823).
+            # frsqrtes is not a Cell instruction; it keeps the same estimate.
             if mn_base == "frsqrtes":
-                return f"ctx->fpr[{frd}] = (double)(float)(1.0 / sqrt(ctx->fpr[{frb}]));"
-            return f"ctx->fpr[{frd}] = 1.0 / sqrt(ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = ppu_fp_single(ppu_frsqrte(ctx->fpr[{frb}]));"
+            return f"ctx->fpr[{frd}] = ppu_frsqrte(ctx->fpr[{frb}]);"
 
         if mn_base in ("fre", "fres"):
             frd = _reg_idx(ops[0])
             frb = _reg_idx(ops[1])
             if mn_base == "fres":
-                return f"ctx->fpr[{frd}] = (double)(float)(1.0 / ctx->fpr[{frb}]);"
+                return f"ctx->fpr[{frd}] = ppu_fres(ctx->fpr[{frb}]);"
+            # fre (double) is not a Cell instruction and was not measured.
             return f"ctx->fpr[{frd}] = 1.0 / ctx->fpr[{frb}];"
 
         if mn_base == "fsel":

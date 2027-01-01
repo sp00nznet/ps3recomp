@@ -237,6 +237,8 @@ typedef struct vk_state {
     int              eng_active;      /* the register-file engine drives us */
     int              bc_ok;           /* textureCompressionBC enabled       */
     int              depth_bounds_ok; /* depthBounds enabled                */
+    int              large_points_ok;
+    float            point_size_max;
     int              depth_clamp_ok;  /* depthClamp enabled                 */
     int              indep_blend_ok;  /* independentBlend: per-target MRT state */
     u32              max_dim;         /* maxImageDimension2D of the device  */
@@ -1208,7 +1210,7 @@ static int vk_ensure_vertex_buffer(VkDeviceSize bytes)
 #define VK_FP_MAX_BYTES  4096u              /* bound on a fragment program, as Metal/D3D12 */
 #define VK_HLSL_BYTES    (256u * 1024u)
 #define VK_SPV_WORDS     (256u * 1024u)
-#define VK_VPCONST_BYTES ((RSX_MAX_VERTEX_CONSTANTS + 2u) * 16u)
+#define VK_VPCONST_BYTES ((RSX_MAX_VERTEX_CONSTANTS + 3u) * 16u)
 #define VK_GUEST_ATTRS   16u
 #define VK_GUEST_FLOATS  (VK_GUEST_ATTRS * 4u)   /* per vertex */
 
@@ -1473,6 +1475,8 @@ static int vk_guest_init(void)
     VkPhysicalDeviceProperties p;
     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_g.max_ubo_range = p.limits.maxUniformBufferRange;
+    s_vk.point_size_max = s_vk.large_points_ok ? p.limits.pointSizeRange[1] : 1.0f;
+    VK_LOG("point sprites: largePoints=%d range_max=%g\n", s_vk.large_points_ok, s_vk.point_size_max);
     VkDeviceSize align = p.limits.minUniformBufferOffsetAlignment;
     if (align == 0) align = 256;
     s_g.ps_off = (VK_VPCONST_BYTES + align - 1u) / align * align;
@@ -1605,6 +1609,9 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
     vpx[4] = vpx[5] = vpx[7] = 0.0f;
     if (st->viewport_scale[2] != 0.0f) { vpx[2] = st->viewport_scale[2]; vpx[6] = st->viewport_offset[2]; }
     else                                { vpx[2] = 1.0f;                  vpx[6] = 0.0f; }
+    float* point = (float*)(vpc + (RSX_MAX_VERTEX_CONSTANTS + 2u) * 16u);
+    point[0] = 1.0f; point[1] = (st->vertex_attrib_output_mask & RSX_VP_OUTPUT_MASK_POINT_SIZE) ? 1.0f : 0.0f;
+    point[2] = s_vk.point_size_max < RSX_VP_POINT_SIZE_MAX ? s_vk.point_size_max : RSX_VP_POINT_SIZE_MAX; point[3] = 1.0f;
     /* PSConstants: inline constants as host-order bit patterns, then fp_alpha. */
     u8* fpc = (u8*)s_g.ubo.ptr + s_g.ps_off;
     memset(fpc, 0, fp_len);
@@ -2299,6 +2306,18 @@ static void vk_present_wait_gpu(void)
 
 /* present_mu held: finish a read-back present -- wait for its copy, keep the
  * centre pixel and the dump, then show it in the window. */
+/* Nonzero when the pending present copied the full image into s_vk.readback
+ * (only on dump frames); normal frames copy only a 1x1 centre pixel (4 bytes
+ * instead of 3.7-8.3 MB/frame). */
+static int s_present_rb_full;
+
+static int vk_present_need_full_rb(void)
+{
+    if (s_vk.dump_path && s_vk.dump_every && ((s_vk.presented + 1u) % s_vk.dump_every) == 0)
+        return 1;
+    return 0;
+}
+
 static void vk_present_complete_locked(void)
 {
     if (!s_vk.present_inflight) return;
@@ -2308,11 +2327,16 @@ static void vk_present_complete_locked(void)
 
     vk_invalidate(&s_vk.readback);
     const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
-    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
-    s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    if (s_present_rb_full) {
+        size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+        s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    } else {
+        s_vk.last_center = ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
+    }
     s_vk.presented++;
     s_vk.present_readback_count++;
-    if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
+    if (s_present_rb_full && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0)
+        vk_dump_ppm(px);
     if (s_vk.fps_on) metal_frame_rate_guest(&s_vk.fps);
     vk_present_window();
     if (s_vk.fps_on) vk_fps_report(0);
@@ -2412,17 +2436,25 @@ static void vk_present_record_end(VkCommandBuffer cb)
     if (vk_present_direct_wanted()) { vk_present_direct_end(cb); return; }
     const u32 slot = s_vk.present_slot;
     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { s_vk.width, s_vk.height, 1 },
-    };
+    const int full = vk_present_need_full_rb();
+    s_present_rb_full = full;
+    VkBufferImageCopy region = full
+        ? (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { s_vk.width, s_vk.height, 1 },
+          }
+        : (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { (int32_t)(s_vk.width / 2), (int32_t)(s_vk.height / 2), 0 },
+            .imageExtent = { 1, 1, 1 },
+          };
     pvkCmdCopyImageToBuffer(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
                             s_vk.readback.buf, 1, &region);
     VkBufferMemoryBarrier host = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
+        .buffer = s_vk.readback.buf, .offset = 0, .size = full ? VK_WHOLE_SIZE : 256u,
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           0, 0, NULL, 1, &host, 0, NULL);
@@ -3582,7 +3614,8 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
  * level drew nothing but its clears. */
 #define VK_ENG_MAX_PIPE   8192
 #define VK_ENG_TOPOLOGIES 5
-#define VK_ENG_FB_CACHE   64
+#define VK_ENG_FB_CACHE   1024
+#define VK_ENG_FB_HASH    2048u
 
 typedef struct vk_eng_pipe {
     int                 used;
@@ -3599,6 +3632,7 @@ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
 static struct {
     VkRenderPass rp[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1]; /* by format, colour count */
     struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
+    u16          fb_hash[VK_ENG_FB_HASH]; /* 0 = empty, slot + 1 otherwise */
     u32          fb_count;
     vk_image     scratch_depth;                          /* when no zeta is bound */
     u32          scratch_w, scratch_h;
@@ -3638,6 +3672,7 @@ static void vk_eng_drop_framebuffers(void)
     for (u32 i = 0; i < s_e2.fb_count; i++)
         if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
     s_e2.fb_count = 0;
+    memset(s_e2.fb_hash, 0, sizeof s_e2.fb_hash);
 }
 
 /* The render pass for `n` colour attachments of format `cf` plus depth,
@@ -4045,20 +4080,20 @@ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
     if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; return; }
-    /* The engine's block ends in the Metal translator's vp_pointsize row (one
-     * float4), which this backend's shaders do not declare
-     * (RSX_POINT_SIZE_BUILTIN is not defined for them): never read, so it is
-     * dropped here. A block longer than that is still reported below. */
     if (bytes > VK_VPCONST_BYTES) {
-        if (bytes > VK_VPCONST_BYTES + 16u && !(s_e2.warned & 2u)) {
-            VK_LOG("engine: VS constants truncated\n");
-            s_e2.warned |= 2u;
-        }
         bytes = VK_VPCONST_BYTES;
+        if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; }
     }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
     memcpy(s_e2.ucpu, data, bytes);
+    if (bytes >= VK_VPCONST_BYTES) {
+        float* point = (float*)(s_e2.ucpu + (RSX_MAX_VERTEX_CONSTANTS + 2u) * 16u);
+        const float scale = point[3] > 1.0f ? point[3] : 1.0f;
+        const float ceiling = s_vk.point_size_max / scale;
+        if (point[2] > ceiling) point[2] = ceiling;
+        if (!s_vk.large_points_ok) { point[2] = 1.0f; point[3] = 1.0f; }
+    }
     s_e2.vs_bytes = bytes;
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
@@ -4131,15 +4166,33 @@ static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 dept
     s_e2.depth_bias[1] = slope;
 }
 
+static inline u32 vk_eng_fb_hash(const u32 key[RSX_BE_MAX_COLOR_TARGETS + 1])
+{
+    u32 h = key[0] * 0x9E3779B1u ^ key[1] * 0x85EBCA77u ^
+            key[2] * 0xC2B2AE3Du ^ key[3] * 0x27D4EB2Fu ^
+            key[RSX_BE_MAX_COLOR_TARGETS] * 0x165667B1u;
+    h ^= h >> 16;
+    return h & (VK_ENG_FB_HASH - 1u);
+}
+
 static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
                                         u32 dkey, u32 w, u32 h)
 {
     u32 key[RSX_BE_MAX_COLOR_TARGETS + 1] = { 0 };
     for (u32 i = 0; i < n; i++) key[i] = rt[i];
     key[RSX_BE_MAX_COLOR_TARGETS] = dkey;
-    for (u32 i = 0; i < s_e2.fb_count; i++)
+    u32 p = vk_eng_fb_hash(key);
+    for (u32 step = 0; step < VK_ENG_FB_HASH; step++) {
+        const u16 v = s_e2.fb_hash[p];
+        if (!v) break;
+        const u32 i = (u32)v - 1u;
         if (!memcmp(s_e2.fb[i].key, key, sizeof key)) return s_e2.fb[i].fb;
-    if (s_e2.fb_count >= VK_ENG_FB_CACHE) vk_eng_drop_framebuffers();
+        p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    }
+    if (s_e2.fb_count >= VK_ENG_FB_CACHE) {
+        vk_eng_drop_framebuffers();
+        p = vk_eng_fb_hash(key);
+    }
     VkImageView views[RSX_BE_MAX_COLOR_TARGETS + 1];
     for (u32 i = 0; i < n; i++) views[i] = s_eobj[rt[i]].im.view;
     views[n] = dview;
@@ -4148,8 +4201,11 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
                                     .width = w, .height = h, .layers = 1 };
     VkFramebuffer fb = VK_NULL_HANDLE;
     if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
-    memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
-    s_e2.fb[s_e2.fb_count++].fb = fb;
+    const u32 slot = s_e2.fb_count++;
+    memcpy(s_e2.fb[slot].key, key, sizeof key);
+    s_e2.fb[slot].fb = fb;
+    while (s_e2.fb_hash[p]) p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    s_e2.fb_hash[p] = (u16)(slot + 1u);
     return fb;
 }
 
@@ -4713,6 +4769,8 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     memset(&want, 0, sizeof want);
     pvkGetPhysicalDeviceFeatures(s_vk.phys, &have);
     want.textureCompressionBC = have.textureCompressionBC;
+    want.largePoints = have.largePoints;
+    s_vk.large_points_ok = have.largePoints ? 1 : 0;
     /* User clip planes (rsx_vp_apply_user_clip) write ClipDistance. */
     want.shaderClipDistance = have.shaderClipDistance;
     s_vk.bc_ok = have.textureCompressionBC ? 1 : 0;

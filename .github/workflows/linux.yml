@@ -129,6 +129,15 @@ jobs:
             -o /tmp/test_spu_helpers runtime/spu/tests/test_spu_helpers.c -lm
           /tmp/test_spu_helpers
 
+      # ps3_fma / ps3_fmaf (runtime/ppu/ps3_fma.h): the integer path (built with -mno-fma) against the FMA instruction,
+      # bit for bit. The test skips itself on a CPU without FMA.
+      - name: Run the correctly rounded fma test
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+            -std=gnu17 -O2 -mno-fma -ffp-contract=off -I runtime/ppu \
+            -o /tmp/test_ps3_fma tests/test_ps3_fma.c -lm
+          /tmp/test_ps3_fma
+
       # The AVX2 single-precision fast path must match the exact scalar path bit for bit.
       - name: Run the SPU float fast-path test (AVX2)
         run: |
@@ -152,6 +161,12 @@ jobs:
           done
           /tmp/test_spu_float_vector_scalar_sse41 4
           /tmp/test_spu_float_exact_sse41
+
+      # #716's SSE4.1 spu_shufb against the byte-loop reference: every selector pair per lane.
+      - name: Run the SPU shufb test (SSE4.1)
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }}             -std=gnu17 -O2 -msse4.1 -UNDEBUG -I include -I runtime/spu             -o /tmp/test_spu_shufb runtime/spu/tests/test_spu_shufb.c -lm
+          /tmp/test_spu_shufb
 
       # runtime/spu/tests/test_spu_int_x86.c checks #512's SSE4.1 and AVX2 integer
       # and quadword-shift forms against their scalar spu_X_ref references. #512
@@ -440,6 +455,10 @@ jobs:
           /tmp/test_color_feedback_engine
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -o /tmp/test_gcm_report_clock libs/video/tests/test_gcm_report_clock.c -lm
           /tmp/test_gcm_report_clock
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_engine_vertex_cache libs/video/tests/test_engine_vertex_cache.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c libs/video/rsx_texture_layout.c libs/video/rsx_vp_decompiler.c libs/video/rsx_fp_decompiler.c
+          /tmp/test_engine_vertex_cache
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video -I libs/video/tests -o /tmp/test_vertex_cache libs/video/tests/test_vertex_cache.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c
+          /tmp/test_vertex_cache
           # The NV4097 method decoder on its own: the vertex-constant window is
           # 32 dwords and the registers after it are not constants.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_transform_constants libs/video/tests/test_rsx_transform_constants.c libs/video/rsx_commands.c

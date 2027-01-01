@@ -17,4 +17,20 @@ with tempfile.TemporaryDirectory(prefix='spurs-limits-') as tmp:
         str(r/'tests/test_spurs_api_limits.c'),
         *[str(r/'runtime/spu'/f'{u}.c') for u in units],
         str(r/'runtime/platform/win32_compat.c'),'-pthread','-lm','-o',str(out)],check=True)
-    subprocess.run([str(out)],check=True,timeout=15)
+    env = os.environ.copy()
+    env.pop('SPURS_LANES', None)
+    subprocess.run([str(out)],check=True,timeout=15,env=env)
+    cases = [
+        (None, 5, 5), ('', 5, 5), ('6', 5, 6), ('1', 5, 1),
+        ('06', 2, 6), ('4', 6, 4), ('0', 5, 5), ('7', 5, 5),
+        ('x', 5, 5), ('-1', 5, 5), ('+6', 5, 5), ('6 ', 5, 5),
+        ('4294967297', 5, 5), ('99999999999999999999', 5, 5),
+        ('6', 1, 1), ('4', 1, 1), ('1', 1, 1), ('', 1, 1),
+    ]
+    for setting, requested, expected in cases:
+        if setting is None:
+            env.pop('SPURS_LANES', None)
+        else:
+            env['SPURS_LANES'] = setting
+        subprocess.run([str(out), str(requested), str(expected)],
+                       check=True, timeout=15, env=env)

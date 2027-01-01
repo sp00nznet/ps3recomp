@@ -143,6 +143,9 @@ def main():
                     help="With --input: {sha256: image_id} pinning every registered program's "
                          "image id. A registered program missing from the map is an error, so "
                          "ids are reviewed and stable instead of content-derived")
+    ap.add_argument("--code-end-at-word", action="store_true",
+                    help="Opt-in: trim lifting at the first .word past entry and re-lift "
+                         "discovered targets (for single-segment ELFs with trailing data)")
     args = ap.parse_args()
     if args.input:
         from spu_program_pipeline import build_programs

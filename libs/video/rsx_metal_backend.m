@@ -90,6 +90,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/log_first.h"
+#if defined(PS3RECOMP_NATIVE_OSK_MACOS) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
+#include "../misc/osk_native.h"   /* the OSK sheet attaches to the game window */
+#endif
+#include "rsx_present_guard.h"
 
 /* ------------------------------------------------------------------------- */
 
@@ -103,7 +107,69 @@ static int                 s_headless;
 static atomic_int          s_closed;
 #if !TARGET_OS_IPHONE
 static id                  s_window_close_observer;
+static id                  s_window_occlusion_observer;
 #endif
+/* The window's present guard (rsx_present_guard.h): an occluded or minimized
+ * window, or a compositor that stopped handing out drawables, never paces the
+ * presenting thread. nextDrawable cannot be polled, so a stall is seen by how
+ * long it took. */
+static rsx_present_guard   s_pg;
+static atomic_int          s_pg_ready;
+static uint64_t pg_now_ns(void)
+{
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static void pg_init(void)
+{
+    if (atomic_load(&s_pg_ready)) return;
+    rsx_present_guard_init(&s_pg, getenv("PS3RECOMP_METAL_DRAWABLE_BOUND_MS"));
+    atomic_store(&s_pg_ready, 1);
+}
+/* Whether this present asks for a drawable at all. */
+static int pg_show_window(void)
+{
+    pg_init();
+    uint64_t unused;
+    return rsx_present_guard_before(&s_pg, pg_now_ns(), &unused);
+}
+/* A frame left out of the window waits for its 60 Hz slot, as the display
+ * would have paced it: a title whose flips wait for nothing else spins. */
+static void pg_pace(void)
+{
+    const uint64_t wait = rsx_present_guard_pace_ns(&s_pg, pg_now_ns());
+    if (!wait) return;
+    const struct timespec ts = { (time_t)(wait / 1000000000ull), (long)(wait % 1000000000ull) };
+    nanosleep(&ts, NULL);
+}
+/* nextDrawable, timed and reported to the guard. */
+static id<CAMetalDrawable> pg_next_drawable(CAMetalLayer* layer)
+{
+    const uint64_t t0 = pg_now_ns();
+    id<CAMetalDrawable> d = [layer nextDrawable];
+    const uint64_t now = pg_now_ns();
+    const int was = __atomic_load_n(&s_pg.present_stalled, __ATOMIC_RELAXED);
+    rsx_present_guard_drawable(&s_pg, now, now - t0, d != nil);
+    const int is = __atomic_load_n(&s_pg.present_stalled, __ATOMIC_RELAXED);
+    static int logged;
+    if (is && !was && logged++ < 8)
+        fprintf(stderr, "[RSX metal] nextDrawable took %.0f ms%s; the window is shown only on a probe every 2 s until it recovers\n",
+                (double)(now - t0) / 1e6, d ? "" : " and gave none");
+    return d;
+}
+/* The frames-in-flight slot: the GPU's pace, not the window's. Bounded only
+ * to say so; it still waits, so no more frames are ever in flight. */
+static void pg_inflight_wait(dispatch_semaphore_t sem)
+{
+    pg_init();
+    if (!s_pg.bound_ns) { dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); return; }
+    const uint64_t t0 = pg_now_ns();
+    if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)s_pg.bound_ns))) return;
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    static int logged;
+    if (rsx_present_guard_slot_wait(&s_pg, pg_now_ns() - t0) && logged++ < 8)
+        fprintf(stderr, "[RSX metal] a frame slot took %.0f ms to free (GPU behind)\n", (double)(pg_now_ns() - t0) / 1e6);
+}
 /* The window's content size in device pixels, kept current by the message pump (main thread) and read
  * by the present path, which sizes the drawable to it. 0 until the first pump. */
 static volatile u32        s_win_px_w, s_win_px_h;
@@ -829,6 +895,11 @@ static void window_close_observer_stop(void)
         [[NSNotificationCenter defaultCenter] removeObserver:s_window_close_observer];
         s_window_close_observer = nil;
     }
+    if (s_window_occlusion_observer) {
+        [[NSNotificationCenter defaultCenter] removeObserver:s_window_occlusion_observer];
+        s_window_occlusion_observer = nil;
+    }
+    rsx_present_guard_set_hidden(&s_pg, 0);
 }
 
 static void window_close_observer_start(NSWindow* window)
@@ -840,6 +911,20 @@ static void window_close_observer_start(NSWindow* window)
         usingBlock:^(NSNotification* note) {
             (void)note;
             atomic_store(&s_closed, 1);
+        }];
+    /* Occluded, minimized or on a hidden space: nobody sees the window, and
+     * nextDrawable may then block for up to a second per frame. Posted on
+     * the main thread, which owns the window; presenters read only the flag. */
+    pg_init();
+    s_window_occlusion_observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSWindowDidChangeOcclusionStateNotification object:window queue:nil
+        usingBlock:^(NSNotification* note) {
+            NSWindow* w = (NSWindow*)note.object;
+            const int hidden = !([w occlusionState] & NSWindowOcclusionStateVisible);
+            rsx_present_guard_set_hidden(&s_pg, hidden);
+            static int logged;
+            if (logged++ < 16)
+                fprintf(stderr, "[RSX metal] window %s\n", hidden ? "occluded: presents skip it until it is visible" : "visible");
         }];
 }
 
@@ -914,6 +999,12 @@ static int create_window_impl(const char* title)
     s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
     s_layer.framebufferOnly = YES;
     s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+    {
+        const char* vs = getenv("PS3RECOMP_METAL_VSYNC");
+        if (vs && strcmp(vs, "0") == 0) {
+            s_layer.displaySyncEnabled = NO;
+        }
+    }
 
     NSView* view = [s_window contentView];
     [view setWantsLayer:YES];
@@ -921,6 +1012,9 @@ static int create_window_impl(const char* title)
 
     [s_window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
     [s_window makeKeyAndOrderFront:nil];
+#if defined(PS3RECOMP_NATIVE_OSK_MACOS) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
+    osk_native_macos_set_window((__bridge void*)s_window);
+#endif
     [NSApp activateIgnoringOtherApps:YES];
     if (was_fullscreen) [s_window toggleFullScreen:nil];
     fps_start();
@@ -2626,6 +2720,9 @@ typedef struct {
     MTLPrimitiveType topology;
     u32 vb_off, stride, vertex_count;
     u32 ib_off, index_count;
+    /* 0: vertices and indices are in the staging arena; else the
+     * converted-vertex cache chunk (s_eng_vc_buf index + 1) holding both. */
+    u32 vb_chunk;
     u32 vs_cb_off, vs_cb_bytes;
     u32 ps_cb_off, ps_cb_bytes;
     u32 tex[RSX_BE_MAX_TEXTURES];
@@ -2648,6 +2745,15 @@ typedef struct {
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
 static u32 s_eng_rec_count;
 static u32 s_eng_dropped;
+
+/* The converted-vertex cache's chunks (rsx_vertex_compact.h): shared buffers
+ * the engine fills once and the GPU reads in every frame after. */
+enum { ENG_VC_MAX_CHUNKS = 64 };
+static id<MTLBuffer> s_eng_vc_buf[ENG_VC_MAX_CHUNKS];
+/* Serial of the last committed engine command buffer (walker thread), and of
+ * the newest one the GPU has completed (completion handlers). */
+static u64 s_eng_commit_serial;
+static _Atomic u64 s_eng_completed_serial;
 
 static u8* s_eng_stage;
 static u32 s_eng_stage_used, s_eng_stage_cap;
@@ -3160,6 +3266,11 @@ static int eng_record_room(void)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* Persistent Apple GPU pipeline binary archive (PS3RECOMP_MSL_CACHE/pipelines.metallib). */
+static id<MTLBinaryArchive> s_eng_bin_archive API_AVAILABLE(macos(11.0), ios(14.0));
+static NSString*            s_eng_bin_archive_path;
+static u32                  s_eng_bin_archive_dirty;
+
 static int eng_init(void* user, u32 width, u32 height)
 {
     (void)user; (void)width; (void)height;
@@ -3181,6 +3292,32 @@ static int eng_init(void* user, u32 width, u32 height)
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     s_eng_linear_sampler = [s_dev newSamplerStateWithDescriptor:sd];
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        const char* cdir = getenv("PS3RECOMP_MSL_CACHE");
+        if (cdir && *cdir) {
+            NSString* path = [[NSString stringWithUTF8String:cdir]
+                stringByAppendingPathComponent:@"pipelines.metallib"];
+            s_eng_bin_archive_path = path;
+            MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                bad.url = [NSURL fileURLWithPath:path];
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+                if (s_eng_bin_archive) {
+                    fprintf(stderr, "[rsx engine/metal] loaded pipeline binary archive %s\n",
+                            [path UTF8String]);
+                } else {
+                    bad.url = nil;
+                    berr = nil;
+                    s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+                }
+            } else {
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+            }
+            s_eng_bin_archive_dirty = 0;
+        }
+    }
     return s_eng_point_sampler && s_eng_linear_sampler ? 0 : -1;
 }
 
@@ -3207,6 +3344,7 @@ static void eng_shutdown(void* user)
     s_eng_rec_count = 0;
     s_eng_stage_buf = nil; s_eng_stage = NULL;
     s_eng_stage_used = s_eng_stage_cap = 0;
+    for (u32 i = 0; i < ENG_VC_MAX_CHUNKS; i++) s_eng_vc_buf[i] = nil;
     pthread_mutex_lock(&s_eng_stage_pool_lock);
     [s_eng_stage_pool removeAllObjects];
     pthread_mutex_unlock(&s_eng_stage_pool_lock);
@@ -3223,6 +3361,16 @@ static void eng_shutdown(void* user)
     s_eng_linear_sampler = nil;
     s_eng_fxaa_pso = nil;
     s_eng_fxaa_tex = nil;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive && s_eng_bin_archive_path && s_eng_bin_archive_dirty) {
+            NSError* serr = nil;
+            [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
+                                        error:&serr];
+        }
+        s_eng_bin_archive = nil;
+        s_eng_bin_archive_path = nil;
+        s_eng_bin_archive_dirty = 0;
+    }
     s_eng_smaa_lib = nil;
     s_eng_smaa_edge_pso = s_eng_smaa_weight_pso = s_eng_smaa_blend_pso = nil;
     s_eng_smaa_area = s_eng_smaa_search = nil;
@@ -3632,12 +3780,38 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
 
     NSError* err = nil;
-    id<MTLRenderPipelineState> pso =
-        [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    id<MTLRenderPipelineState> pso = nil;
+    int bin_hit = 0;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive) {
+            pd.binaryArchives = @[s_eng_bin_archive];
+            NSError* merr = nil;
+            pso = [s_dev newRenderPipelineStateWithDescriptor:pd
+                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                   reflection:nil
+                                                        error:&merr];
+            if (pso) bin_hit = 1;
+        }
+    }
+    if (!pso) {
+        pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
     if (!pso) {
         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
                 [[err localizedDescription] UTF8String]);
         return 0;
+    }
+    if (!bin_hit) {
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            if (s_eng_bin_archive && s_eng_bin_archive_path) {
+                @autoreleasepool {
+                    NSError* aerr = nil;
+                    if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr]) {
+                        s_eng_bin_archive_dirty++;
+                    }
+                }
+            }
+        }
     }
 
     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
@@ -3849,6 +4023,23 @@ static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_b
     s_eng_pending.depth_bias  = depth_bits == 16u ? units * 256.0f : units;
 }
 
+/* A draw record over the pending state; the caller has checked the cap.
+ * vb_chunk 0: the offsets are in the staging arena. */
+static void eng_record_draw(rsx_topology topology, u32 vb_chunk, u32 vb_off,
+                            u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
+{
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    *r = s_eng_pending;
+    r->kind         = ENG_REC_DRAW;
+    r->topology     = topo_to_metal(topology);
+    r->vb_off       = vb_off;
+    r->stride       = stride;
+    r->vertex_count = vertex_count;
+    r->ib_off       = ib_off;
+    r->index_count  = index_count;
+    r->vb_chunk     = vb_chunk;
+}
+
 static void eng_draw(void* user, rsx_topology topology, const void* vertices,
                      u32 vertex_count, u32 stride, const u32* indices,
                      u32 index_count)
@@ -3867,16 +4058,62 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     memcpy(s_eng_stage + vb_off, vertices, (size_t)vb_bytes);
     if (ib_bytes) memcpy(s_eng_stage + vb_off + vb_span, indices, (size_t)ib_bytes);
     const u32 ib_off = ib_bytes ? vb_off + (u32)vb_span : 0;
+    eng_record_draw(topology, 0, vb_off, vertex_count, stride, ib_off,
+                    indices ? index_count : 0);
+}
 
-    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
-    *r = s_eng_pending;
-    r->kind         = ENG_REC_DRAW;
-    r->topology     = topo_to_metal(topology);
-    r->vb_off       = vb_off;
-    r->stride       = stride;
-    r->vertex_count = vertex_count;
-    r->ib_off       = ib_off;
-    r->index_count  = indices ? index_count : 0;
+static u32 eng_vcache_chunk_create(void* user, u32 bytes, u8** cpu)
+{
+    (void)user;
+    for (u32 i = 0; i < ENG_VC_MAX_CHUNKS; i++) {
+        if (s_eng_vc_buf[i]) continue;
+        @autoreleasepool {
+            id<MTLBuffer> b = [s_dev newBufferWithLength:bytes
+                                                 options:MTLResourceStorageModeShared];
+            if (!b || ![b contents]) return 0;
+            s_eng_vc_buf[i] = b;
+            *cpu = (u8*)[b contents];
+        }
+        return i + 1u;
+    }
+    return 0;
+}
+
+static void eng_vcache_chunk_release(void* user, u32 chunk)
+{
+    (void)user;
+    if (chunk && chunk <= ENG_VC_MAX_CHUNKS) s_eng_vc_buf[chunk - 1u] = nil;
+}
+
+static void eng_draw_cached(void* user, rsx_topology topology, u32 chunk,
+                            u32 vb_off, u32 vertex_count, u32 stride,
+                            u32 ib_off, u32 index_count)
+{
+    (void)user;
+    if (!vertex_count || !stride || !chunk || chunk > ENG_VC_MAX_CHUNKS ||
+        !s_eng_vc_buf[chunk - 1u]) return;
+    if (!eng_record_room()) return;
+    eng_record_draw(topology, chunk, vb_off, vertex_count, stride, ib_off, index_count);
+}
+
+static u64 eng_commit_serial(void* user, u64* completed)
+{
+    (void)user;
+    if (completed) *completed = atomic_load(&s_eng_completed_serial);
+    return s_eng_commit_serial + 1u;
+}
+
+/* Tag a command buffer about to be committed with the next serial; its
+ * completion makes every cache block it read reusable. */
+static void eng_tag_commit(id<MTLCommandBuffer> cb)
+{
+    const u64 serial = ++s_eng_commit_serial;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
+        (void)_unused;
+        u64 cur = atomic_load(&s_eng_completed_serial);
+        while (cur < serial &&
+               !atomic_compare_exchange_weak(&s_eng_completed_serial, &cur, serial)) {}
+    }];
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -3960,7 +4197,8 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
     [enc setViewport:vp];
     if (r->sc[2] && r->sc[3])
         [enc setScissorRect:(MTLScissorRect){ r->sc[0], r->sc[1], r->sc[2], r->sc[3] }];
-    [enc setVertexBuffer:stage offset:r->vb_off atIndex:MTL_VB_INDEX];
+    id<MTLBuffer> geometry = r->vb_chunk ? s_eng_vc_buf[r->vb_chunk - 1u] : stage;
+    [enc setVertexBuffer:geometry offset:r->vb_off atIndex:MTL_VB_INDEX];
     if (r->vs_cb_bytes) [enc setVertexBuffer:stage offset:r->vs_cb_off atIndex:0];
     if (r->ps_cb_bytes) [enc setFragmentBuffer:stage offset:r->ps_cb_off atIndex:1];
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
@@ -3985,7 +4223,7 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
         [enc drawIndexedPrimitives:r->topology
                         indexCount:r->index_count
                          indexType:MTLIndexTypeUInt32
-                       indexBuffer:stage
+                       indexBuffer:geometry
                  indexBufferOffset:r->ib_off];
     else
         [enc drawPrimitives:r->topology
@@ -4701,7 +4939,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         const u32 host_gen = s_host_gen;
         const int windowed_present = (present_dst && !s_headless);
         { const uint64_t w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
-          if (windowed_present) dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
+          if (windowed_present) pg_inflight_wait(s_inflight);
           if (w0 && windowed_present) { const uint64_t w1 = ps3_ft_now();
               if (w1 - w0 >= ps3_ft_min_ns()) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 2, 0, w0, w1); } }
         if (present_dst) {
@@ -4723,12 +4961,19 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
                     s_layer.drawableSize = CGSizeMake((CGFloat)ww, (CGFloat)wh);
                     fprintf(stderr, "[RSX metal] drawable %ux%u (window)\n", ww, wh);
                 }
-                drawable = [s_layer nextDrawable];
-                if (!drawable) {           /* compositor is busy; skip */
-                    dispatch_semaphore_signal(s_inflight);
-                    return;
+                /* The guard may leave the window out: the frame is still
+                 * encoded and committed, into no drawable, so recorded work
+                 * never piles up, at no more than 60 frames a second. */
+                if (!pg_show_window()) {
+                    pg_pace();
+                } else {
+                    drawable = pg_next_drawable(s_layer);
+                    if (!drawable) {       /* compositor is busy; skip */
+                        dispatch_semaphore_signal(s_inflight);
+                        return;
+                    }
+                    dst = [drawable texture];
                 }
-                dst = [drawable texture];
             }
         }
 
@@ -4755,10 +5000,12 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
                 dispatch_semaphore_signal(sem);
             }];
             eng_stage_hand_off(cb, stage);
+            eng_tag_commit(cb);
             [cb commit];
         } else {
             const uint64_t ft_w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
             eng_stage_hand_off(cb, stage);
+            eng_tag_commit(cb);
             [cb commit];
             [cb waitUntilCompleted];
             if (ft_w0) {
@@ -4884,6 +5131,7 @@ static int eng_encode_and_stage(id<MTLTexture> src, id<MTLTexture> staging)
         eng_blit_to_display(cb, src, staging);
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, 1u, ft_nrec, ft_e0, ps3_ft_now());
         eng_stage_hand_off(cb, stage);
+        eng_tag_commit(cb);
         [cb commit];
         if (s_eng_dropped) {
             fprintf(stderr, "[rsx engine/metal] dropped %u record(s) (cap %d)\n",
@@ -5168,6 +5416,10 @@ static const rsx_draw_backend s_engine_backend = {
     .set_stencil_ref      = eng_set_stencil_ref,
     .set_depth_bias       = eng_set_depth_bias,
     .draw                 = eng_draw,
+    .vcache_chunk_create  = eng_vcache_chunk_create,
+    .vcache_chunk_release = eng_vcache_chunk_release,
+    .draw_cached          = eng_draw_cached,
+    .commit_serial        = eng_commit_serial,
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
     .clear_color_rect     = eng_clear_color_rect,
@@ -5361,8 +5613,11 @@ static int pump_messages_impl(void)
                 continue;
             }
             /* The pad reads the keyboard by polling (cellPad), so the other key events have no consumer here: the
-             * window would answer each with the system alert sound. */
+             * window would answer each with the system alert sound. An open native OSK sheet does consume them. */
             if ([ev type] == NSEventTypeKeyDown || [ev type] == NSEventTypeKeyUp) {
+#if defined(PS3RECOMP_NATIVE_OSK_MACOS) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
+                if (osk_native_macos_input_active()) [NSApp sendEvent:ev];
+#endif
                 continue;
             }
             [NSApp sendEvent:ev];
@@ -5410,7 +5665,7 @@ void rsx_metal_backend_present(void)
      * be the display's size; a resize waits for the frames in flight first. */
     if (s_host && host_match_size(s_width, s_height) != 0) return;
     /* Block only when MTL_MAX_INFLIGHT frames are already queued. */
-    if (!s_headless) dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
+    if (!s_headless) pg_inflight_wait(s_inflight);
     @autoreleasepool {
         id<MTLTexture> target = nil;
         id<CAMetalDrawable> drawable = nil;
@@ -5427,8 +5682,10 @@ void rsx_metal_backend_present(void)
             }
             target = s_host_tex[host_slot];
         } else {
-            drawable = [s_layer nextDrawable];
-            if (!drawable) {            /* compositor is busy; skip this frame */
+            const int show = pg_show_window();
+            if (show) drawable = pg_next_drawable(s_layer);
+            else pg_pace();
+            if (!drawable) {            /* left out by the guard, or the compositor is busy; skip this frame */
                 dispatch_semaphore_signal(s_inflight);
                 return;
             }
