@@ -125,7 +125,6 @@ typedef struct {
         int set;
         u32 addr, filter, ctrl0, border;   /* TEXTURE_ADDRESS/FILTER/CONTROL0/BORDER_COLOR */
     } tex[16];
-    u32 descriptor_draw;
     int tex_rt[16];     /* pre-pass: OffRT index sampled by unit, -1 = none */
     int tex_ds[16];     /* pre-pass: OffDS read through unit u (its colour copy is tex_rt), -1 = none */
     int tex_slot;       /* legacy single-slot path (atlas); -1 = none */
@@ -167,6 +166,7 @@ typedef struct {
     u32   ib_first, index_count;
     u32   fp_sampled_units; /* actual FP reads; stale bound units are not dependencies */
     u32   rt_pitch;     /* guest pitch of the colour target, for the CPU readback */
+    u32   descriptor_draw; /* the draw whose SRV window this one binds */
 } D3D12DrawRecord;
 /* An indexed run (upload_tris_vp_ix) may take the next batch; cleared with the records. */
 static int s_ix_run_valid;
