@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A function that only a short vtable points at is a function start; a word that points
-into the middle of one is not. And --return-entries reaches the lifter under --images."""
+into the middle of one is not. A jump table is read to its end. And --return-entries
+reaches the lifter under --images."""
 import os, struct, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +18,12 @@ elf = wrap(struct.pack(">12I",
 
 starts = {s for s, e in detect_functions(elf, verbose=False)[0]}
 assert {0x00, 0x10, 0x18} <= starts and 0x1C not in starts, [hex(s) for s in sorted(starts)]
+
+# ila $r4, 0x10; a switch of 60 cases, as offsets from the table; the cases, 8 bytes each
+table = [0x10 + 60 * 4 + 8 * n for n in range(60)]
+switch = struct.pack(">4I", 0x42000804, LNOP, BI_LR, LNOP) + struct.pack(">60I", *(c - 0x10 for c in table))
+starts = {s for s, e in detect_functions(wrap(switch + struct.pack(">2I", IL_R3, BI_LR) * 60), verbose=False)[0]}
+assert set(table) <= starts, [hex(c) for c in table if c not in starts]
 
 with tempfile.TemporaryDirectory() as d:
     os.mkdir(f"{d}/spu")
