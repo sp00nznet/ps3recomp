@@ -94,6 +94,30 @@ typedef struct {
 static rsx_dxbc_initial_entry rsx_dxbc_initial[RSX_DXBC_INITIAL_SLOTS];
 static unsigned rsx_dxbc_initial_count;
 static int rsx_dxbc_static_complete;
+/* Optional: publisher-verified immutable DXBC pack. Match exactly the
+ * declared producer, never broaden comparison for locally writable files.
+ * Authenticate the pack in the launcher before setting this option. */
+static unsigned rsx_pack_stamp, rsx_pack_image;
+static void rsx_dxbc_pack_config(const char *s)
+{
+    rsx_pack_stamp = rsx_pack_image = 0;
+    if (!s || strlen(s) != 17 || s[8] != ':' ||
+        strspn(s, "0123456789abcdefABCDEF") != 8 ||
+        strspn(s+9, "0123456789abcdefABCDEF") != 8) return;
+    rsx_pack_stamp = (unsigned)strtoul(s, NULL, 16);
+    rsx_pack_image = (unsigned)strtoul(s+9, NULL, 16);
+}
+static int rsx_dxbc_pack_match(const rsx_dxbc_header *h, const rsx_dxbc_header *want,
+                               rsx_dxbc_header *disk, int local)
+{
+    *disk = *want;
+    if (rsx_dxbc_same(h, want)) return 1;
+    if (local || !rsx_pack_image || !rsx_pack_stamp ||
+        (strcmp(want->target, "vs_5_0") && strcmp(want->target, "ps_5_0"))) return 0;
+    disk->compiler_stamp = rsx_pack_stamp;
+    disk->compiler_size = rsx_pack_image;
+    return rsx_dxbc_same(h, disk);
+}
 
 static rsx_dxbc_initial_entry *rsx_dxbc_initial_slot(uint64_t key)
 {
@@ -121,22 +145,32 @@ static size_t rsx_dxbc_preload_file(const char *path, uint64_t key, size_t remai
     FILE *file = fopen(path, "rb");
     if (!file)
         return 0;
-    rsx_dxbc_header h, expected;
+    rsx_dxbc_header h, expected, disk;
     size_t used = 0;
     if (fread(&h, 1, sizeof h, file) == sizeof h && h.bytecode_size >= 4 &&
         h.bytecode_size <= RSX_DXBC_LIMIT && memchr(h.entry, 0, sizeof h.entry) &&
         memchr(h.target, 0, sizeof h.target) &&
         rsx_dxbc_identity(&expected, h.source_size, h.entry, h.target, h.flags1, h.flags2) &&
-        rsx_dxbc_same(&h, &expected)) {
+        rsx_dxbc_pack_match(&h, &expected, &disk, local)) {
         const size_t len = (size_t)h.source_size + h.bytecode_size;
         unsigned char *data = len <= remaining ? malloc(len) : NULL;
         if (data && fread(data, 1, len, file) == len && fgetc(file) == EOF && !ferror(file) &&
             !memcmp(data + h.source_size, "DXBC", 4) &&
             rsx_dxbc_hash(data, len - h.bytecode_size,
-                          rsx_dxbc_hash(&expected, sizeof expected, UINT64_C(14695981039346656037))) ==
+                          rsx_dxbc_hash(&disk, sizeof disk, UINT64_C(14695981039346656037))) ==
                 key &&
             rsx_dxbc_hash(data + h.source_size, h.bytecode_size, UINT64_C(14695981039346656037)) ==
                 h.bytecode_hash) {
+            /* Validate the original disk key above. Only the in-memory
+             * lookup identity changes. Never rewrite publisher files. */
+            if (!rsx_dxbc_same(&h, &expected)) {
+                key = rsx_dxbc_hash(data, h.source_size,
+                    rsx_dxbc_hash(&expected, sizeof expected, UINT64_C(14695981039346656037)));
+                entry = rsx_dxbc_initial_slot(key);
+                if (entry->data) { free(data); fclose(file); return 0; }
+                h.compiler_stamp = expected.compiler_stamp;
+                h.compiler_size = expected.compiler_size;
+            }
             *entry = (rsx_dxbc_initial_entry){h, key, data, local};
             used = len;
         } else {
@@ -198,6 +232,7 @@ static void rsx_dxbc_preload_initial(void)
     if (!flag || strcmp(flag, "1") || (disabled && atoi(disabled)))
         return;
     size_t bytes = 0;
+    rsx_dxbc_pack_config(getenv("PS3RECOMP_D3D12_TRUSTED_DXBC_PRODUCER"));
     rsx_dxbc_static_complete =
         rsx_dxbc_preload_dir(getenv("PS3RECOMP_D3D12_INITIAL_CACHE"), "/dxbc-v2", 0, &bytes);
     rsx_dxbc_preload_dir(getenv("PS3RECOMP_D3D12_SHADER_CACHE"), "", 1, &bytes);
