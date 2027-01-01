@@ -703,6 +703,27 @@ int main(void)
         check("txd_gamma_wrap", hlsl, "_rsx_gamma_input(");
     }
 
+    /* Literal and legacy shaders must not share the b1 contract. */
+    {
+        u8 prog[32] = {0};
+        put_word(prog, OPC(1) | OUTMASK_ALL | INSRC(1) | END);
+        put_word(prog + 4, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        rsx_fp_decompile(prog, 16, CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_absent("literal_alpha", hlsl, "alpha_state");
+        int n = rsx_fp_decompile_legacy_d3d12(prog, 16, CTRL_32BIT, hlsl, sizeof(hlsl));
+        check_true("legacy_count", n == 1);
+        check("legacy_slot", hlsl, "register(b1) { float4 alpha_state : packoffset(c4)");
+        check("legacy_r0", hlsl, "alpha_state.x != 0 && !rsx_alpha_pass(r[0].a)) discard;");
+        check_absent("legacy_literal", hlsl, "fp_constants");
+        put_word(prog, OPC(1) | OUTHALF | OUTMASK_ALL | INSRC(1));
+        put_word(prog + 16, OPC(1) | OUTHALF | OUTREG(4) | OUTMASK_ALL | INSRC(1) | END);
+        put_word(prog + 20, T_INPUT | SWZ_IDENT | EXEC_ALWAYS);
+        rsx_fp_decompile_legacy_d3d12(prog, 32, CTRL_16BIT, hlsl, sizeof(hlsl));
+        check("legacy_mrt", hlsl, "SV_TARGET1");
+        check("legacy_h0", hlsl, "!rsx_alpha_pass(h[0].a)) discard;");
+        check_absent("legacy_not_h4", hlsl, "!rsx_alpha_pass(h[4].a)");
+    }
+
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
