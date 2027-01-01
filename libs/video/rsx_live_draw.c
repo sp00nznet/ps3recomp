@@ -3671,6 +3671,43 @@ static ID3D12Resource* ld_guest_buffer(D3D12_HEAP_TYPE type, UINT64 bytes)
 static ID3D12Resource* s_guest_rb;
 static UINT64          s_guest_rb_bytes;
 
+/* Upload buffers of rsx_live_draw_guest_wrote, mapped for as long as they live
+ * and used again once the list that copies from them is fenced. A new 3.5 MB
+ * buffer per strip cost Twisted Metal 6 % of the walker's time. */
+#define LD_GUEST_UPS 8
+static struct { ID3D12Resource* buf; u8* px; UINT64 bytes; u64 fence; } s_guest_up[LD_GUEST_UPS];
+
+/* Index of a mapped buffer of at least `bytes` that the GPU is done with, or -1. */
+static int ld_guest_upload(UINT64 bytes)
+{
+    const u64 done = g.fence->lpVtbl->GetCompletedValue(g.fence);
+    int use = -1;
+    for (int k = 0; k < LD_GUEST_UPS; k++) {
+        if (s_guest_up[k].buf && s_guest_up[k].fence > done) continue;   /* still copied from */
+        if (s_guest_up[k].buf && s_guest_up[k].bytes >= bytes) { use = k; break; }
+        if (use < 0 || !s_guest_up[k].buf) use = k;
+    }
+    if (use < 0) {                          /* all in the open list */
+        ld_flush(LD_FLUSH_RETIRE_QUEUE);
+        if (!g.ready) return -1;
+        use = 0;
+    }
+    if (s_guest_up[use].bytes < bytes) {
+        D3D12_RANGE none = {0, 0};
+        if (s_guest_up[use].buf) s_guest_up[use].buf->lpVtbl->Release(s_guest_up[use].buf);
+        memset(&s_guest_up[use], 0, sizeof s_guest_up[use]);
+        ID3D12Resource* buf = ld_guest_buffer(D3D12_HEAP_TYPE_UPLOAD, bytes);
+        if (!buf) return -1;
+        if (FAILED(buf->lpVtbl->Map(buf, 0, &none, (void**)&s_guest_up[use].px))) {
+            buf->lpVtbl->Release(buf);
+            return -1;
+        }
+        s_guest_up[use].buf = buf; s_guest_up[use].bytes = bytes;
+    }
+    s_guest_up[use].fence = g.fence_value + 1u;      /* the next ld_flush signals it */
+    return use;
+}
+
 /* What guest memory already holds of each resource NV3089 reads out.
  *
  * A read-back costs a GPU wait, and the first version paid one per call:
@@ -4131,17 +4168,16 @@ void rsx_live_draw_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h
     const u32 up_pitch = (wt * texel + 255u) & ~255u;
     /* One buffer per upload: the copy is only recorded here, and the strips
      * of one blit (1024 + 256 columns) arrive before the list is flushed. */
-    ID3D12Resource* up = ld_guest_buffer(D3D12_HEAP_TYPE_UPLOAD, (UINT64)up_pitch * h);
-    if (!up) return;
-    u8* px = NULL; D3D12_RANGE none = {0, 0};
-    if (FAILED(up->lpVtbl->Map(up, 0, &none, (void**)&px))) { up->lpVtbl->Release(up); return; }
+    const int slot = ld_guest_upload((UINT64)up_pitch * h);
+    if (slot < 0) return;
+    ID3D12Resource* up = s_guest_up[slot].buf;
+    u8* px = s_guest_up[slot].px;
     u32 rows = 0;
     for (; rows < h; rows++) {
         const u8* in = guest_ptr(location, offset + rows * pitch, w * 4u);
         if (!in) break;
         ld_guest_row_in(px + (SIZE_T)rows * up_pitch, in, wt, kind);
     }
-    up->lpVtbl->Unmap(up, 0, NULL);
     if (rows) {
         D3D12_RESOURCE_BARRIER b = {0};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -4176,7 +4212,6 @@ void rsx_live_draw_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h
         }
         s_guest_stats.uploads++;
     }
-    retire_texture(up);              /* released once the list that copies from it is fenced */
     s_guest_stats.wrote_qpc += ld_guest_qpc() - wrote_t0;
     { static u32 n;
       n++;
@@ -12375,6 +12410,9 @@ void rsx_live_draw_shutdown(void)
     }
 #endif
     if (s_guest_rb) { s_guest_rb->lpVtbl->Release(s_guest_rb); s_guest_rb = NULL; s_guest_rb_bytes = 0; }
+    for (int k = 0; k < LD_GUEST_UPS; k++)
+        if (s_guest_up[k].buf) s_guest_up[k].buf->lpVtbl->Release(s_guest_up[k].buf);
+    memset(s_guest_up, 0, sizeof s_guest_up);
     for (u32 k = 0; k < LD_SUBMIT_ALLOCATORS; k++) {
         /* g.alloc is one of them (or none, if no early submit ever ran) */
         if (s_submit_alloc[k] && s_submit_alloc[k] != g.alloc)
