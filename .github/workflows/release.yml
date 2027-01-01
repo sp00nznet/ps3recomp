@@ -112,6 +112,18 @@ jobs:
         with:
           python-version: '3.12'
 
+      # tools/test_point_sprite_spirv.py requires glslang off Windows. Installed
+      # after the build on purpose: a library configured with glslang present
+      # links against it, and every port using the bundle would then need it too.
+      - name: Install glslang for the shader tests
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install glslang
+          else
+            sudo apt-get install -y --no-install-recommends glslang-dev glslang-tools spirv-tools
+          fi
+
       # A tag can be pushed at any commit, including one that never went through
       # the push workflows. Re-running the suites here is what makes "downloaded
       # from a release" mean the same thing as "green on master".
