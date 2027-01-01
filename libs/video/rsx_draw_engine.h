@@ -379,6 +379,12 @@ void rsx_draw_engine_method(u32 method, u32 arg);
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
                                         u32 pitch, u32 width, u32 height);
 
+/* The video mode the title configured (cellVideoOutConfigure), and the lines of
+ * a w x h surface the console shows in it. A display buffer may be taller than
+ * the mode: Starhawk registers 1280x768 in 720p, and scan-out stops at 720. */
+void rsx_draw_engine_set_video_mode(u32 w, u32 h);
+u32  rsx_draw_engine_shown_lines(u32 w, u32 h);
+
 /* The guest's SET_REFERENCE sync point: submit and wait, so a title spinning
  * on its fence sees the GPU catch up. */
 void rsx_draw_engine_flush(void);

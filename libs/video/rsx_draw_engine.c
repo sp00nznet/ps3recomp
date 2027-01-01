@@ -4674,6 +4674,19 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
     d->valid = width && height;
 }
 
+static u32 s_mode_w, s_mode_h;   /* 0x0 until a title configures one */
+void rsx_draw_engine_set_video_mode(u32 w, u32 h)
+{
+    s_mode_w = w;
+    s_mode_h = h;
+}
+
+u32 rsx_draw_engine_shown_lines(u32 w, u32 h)
+{
+    /* Same width only: a multisampled surface is wider and must be scaled. */
+    return (w == s_mode_w && h > s_mode_h) ? s_mode_h : h;
+}
+
 void rsx_draw_engine_flush(void)
 {
     if (g.ready && g.be->submit_and_wait)

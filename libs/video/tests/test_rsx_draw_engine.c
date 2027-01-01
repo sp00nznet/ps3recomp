@@ -3333,6 +3333,18 @@ static void test_signed_8bit_textures(void)
     engine_down();
 }
 
+/* A display buffer may have more lines than the video mode shows. */
+static void test_shown_lines(void)
+{
+    CHECK(rsx_draw_engine_shown_lines(1280, 768) == 768, "no video mode set: the whole surface is shown");
+    rsx_draw_engine_set_video_mode(1280, 720);
+    CHECK(rsx_draw_engine_shown_lines(1280, 768) == 720, "1280x768 in 720p: 720 lines are shown");
+    CHECK(rsx_draw_engine_shown_lines(1280, 720) == 720 && rsx_draw_engine_shown_lines(1280, 640) == 640,
+          "a surface within the mode is shown whole");
+    CHECK(rsx_draw_engine_shown_lines(2560, 1440) == 1440, "a multisampled surface is shown whole");
+    rsx_draw_engine_set_video_mode(0, 0);
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3394,6 +3406,7 @@ int main(int argc, char** argv)
     test_target_churn();
     test_convolution_sampler_filters();
     test_fixed_function_alpha_test();
+    test_shown_lines();
     test_signed_8bit_textures();
 
     free(vm_base);

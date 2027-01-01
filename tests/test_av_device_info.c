@@ -30,6 +30,7 @@ int spu_coh_is_reserved(uint32_t addr) { (void)addr; return 0; }
 void spu_coh_notify_write(uint32_t addr) { (void)addr; abort(); }
 void spu_lockline_lock(void) { abort(); }
 void spu_lockline_unlock(void) { abort(); }
+void rsx_draw_engine_set_video_mode(u32 w, u32 h) { (void)w; (void)h; }
 /* cellAvconfExt registers its HLE entry points at load; nothing dispatches them here. */
 void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(void*)) { (void)nid; (void)name; (void)fn; }
 

@@ -7,6 +7,7 @@
 
 #include "cellVideoOut.h"
 #include "ps3emu/endian.h"
+#include "rsx_draw_engine.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base (guest mem) */
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +41,7 @@ void cellVideoOut_set_resolution(u8 resolutionId)
     u16 w, h;
     get_resolution_wh(resolutionId, &w, &h);
     s_pitch = (u32)w * 4;
+    rsx_draw_engine_set_video_mode(w, h);
 }
 
 /* ---------------------------------------------------------------------------
@@ -143,14 +145,13 @@ s32 cellVideoOutConfigure(u32 videoOut, CellVideoOutConfiguration* config,
     s_color_format  = config->format;
     s_aspect        = config->aspect;
 
+    u16 w, h;
+    get_resolution_wh(s_resolution_id, &w, &h);
+    rsx_draw_engine_set_video_mode(w, h);
+
     /* config is a guest BE struct: byte-swap multi-byte reads */
-    if (ps3_bswap32(config->pitch) > 0) {
-        s_pitch = ps3_bswap32(config->pitch);
-    } else {
-        u16 w, h;
-        get_resolution_wh(s_resolution_id, &w, &h);
-        s_pitch = (u32)w * 4;
-    }
+    s_pitch = ps3_bswap32(config->pitch);
+    if (!s_pitch) s_pitch = (u32)w * 4;
 
     printf("[cellVideoOut] Configure: resId=%u, format=%u, aspect=%u, pitch=%u\n",
            s_resolution_id, s_color_format, s_aspect, s_pitch);
