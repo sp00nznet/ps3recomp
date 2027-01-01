@@ -87,6 +87,7 @@
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) \
     X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) \
+    X(vkGetPhysicalDeviceImageFormatProperties) \
     X(vkGetPhysicalDeviceFeatures) \
     X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
 #define VK_DEVICE_FNS(X) \
@@ -2761,6 +2762,8 @@ static void vk_cb_present(void* ud, u32 buffer_id)
 #define VK_ENG_MAX_OBJ 2048          /* the engine's texture cache is 1024 */
 
 enum { VK_ENG_FREE = 0, VK_ENG_COLOR, VK_ENG_DEPTH, VK_ENG_TEXTURE, VK_ENG_VIEW };
+/* What kind of view samples an object; a pixel program's unit takes its own kind only. */
+enum { VK_SHAPE_2D = 0, VK_SHAPE_CUBE, VK_SHAPE_3D };
 
 typedef struct vk_eng_obj {
     u8       kind;
@@ -2770,9 +2773,10 @@ typedef struct vk_eng_obj {
     vk_image im;                     /* a VIEW owns only im.view            */
     u32      block;                  /* bytes per 4x4 block, 0 = not BC     */
     u32      surface, remap, rsx_fmt;/* VIEW: what it is a view of          */
-    u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
+    u8       shape;                  /* TEXTURE: VK_SHAPE_ of its view; a CUBE has six layers */
     u8       snapshot;               /* COLOR: a feedback copy, never a target */
     u32      mips;                   /* TEXTURE: levels the image was created with */
+    u32      depth;                  /* TEXTURE: slices of level 0, 1 unless VK_SHAPE_3D */
 } vk_eng_obj;
 
 static vk_eng_obj s_eobj[VK_ENG_MAX_OBJ];
@@ -2880,7 +2884,7 @@ static vk_buffer* vk_stage_get(vk_buffer* b, VkDeviceSize size, VkBufferUsageFla
 
 /* Copy `rows` rows of `w` texels from host memory into a w x h rectangle at
  * (x, y) of one level / layer of an image that is in GENERAL. */
-static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y, u32 z,
                                 u32 w, u32 h, size_t tight, u32 rows,
                                 const void* src, u32 row_bytes)
 {
@@ -2888,7 +2892,7 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
     {   /* VK_DRAW_BATCH: staged in a ring and recorded into the open batch. */
         VkBufferImageCopy region = {
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
-            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
+            .imageOffset = { (int32_t)x, (int32_t)y, (int32_t)z },
             .imageExtent = { w, h, 1 },
         };
         const int b = vk_eb_upload(img, &region, src, tight, rows, row_bytes);
@@ -2905,7 +2909,7 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
         vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
         VkBufferImageCopy region = {
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
-            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
+            .imageOffset = { (int32_t)x, (int32_t)y, (int32_t)z },
             .imageExtent = { w, h, 1 },
         };
         pvkCmdCopyBufferToImage(s_vk.cmd, st->buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
@@ -2918,7 +2922,7 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
 static int vk_eng_upload_rows(VkImage img, u32 layer, u32 mip, u32 w, u32 h,
                               size_t tight, u32 rows, const void* src, u32 row_bytes)
 {
-    return vk_eng_upload_region(img, layer, mip, 0, 0, w, h, tight, rows, src, row_bytes);
+    return vk_eng_upload_region(img, layer, mip, 0, 0, 0, w, h, tight, rows, src, row_bytes);
 }
 
 static int vk_eng_upload(VkImage img, u32 layer, u32 mip, u32 w, u32 h, u32 bpp,
@@ -2951,13 +2955,15 @@ static VkComponentMapping vk_remap(u32 remap, u32 rsx_fmt)
     return m;
 }
 static int vk_eng_make_view(VkImage img, VkFormat fmt, u32 levels, VkComponentMapping map,
-                            int cube, VkImageView* out)
+                            int shape, VkImageView* out)
 {
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
-        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = shape == VK_SHAPE_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE :
+                    shape == VK_SHAPE_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
         .format = fmt, .components = map,
-        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0, cube ? 6u : 1u },
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels ? levels : 1, 0,
+                              shape == VK_SHAPE_CUBE ? 6u : 1u },
     };
     return pvkCreateImageView(s_vk.device, &vci, NULL, out) == VK_SUCCESS ? 0 : -1;
 }
@@ -3529,7 +3535,7 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
     if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;   /* rows are R,G,B,A */
     if (!rows || !w || !h || x + w > o->w || y + h > o->h) return;
-    vk_eng_upload_region(o->im.img, 0, 0, x, y, w, h, (size_t)w * o->bpp, h, rows, row_bytes);
+    vk_eng_upload_region(o->im.img, 0, 0, x, y, 0, w, h, (size_t)w * o->bpp, h, rows, row_bytes);
 }
 
 static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
@@ -3569,33 +3575,40 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
  * them over one upload each; the crossbar is a property of the view, so it
  * becomes the image view's component mapping. A cube map (faces == 6) is a
  * six-layer cube-compatible image, each face uploaded into its layer, sampled
- * through a CUBE view; the pipelines that sample one use the split set layout
- * (vk_eng_split_layout). */
-static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
-                                 u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
+ * through a CUBE view, and a volume a 3D image uploaded a slice at a time; the
+ * pipelines that sample either use the split set layout (vk_eng_split_layout). */
+static u32 vk_eng_make_texture(rsx_be_format fmt, u32 w, u32 h, u32 depth, u32 mips,
+                               int shape, u32 remap, u32 rsx_fmt)
 {
-    (void)user;
     u32 bpp;
     const VkFormat vf = vk_eng_format(fmt, &bpp);
     const int bc = (fmt == RSX_BE_FMT_BC1 || fmt == RSX_BE_FMT_BC2 || fmt == RSX_BE_FMT_BC3);
     if (vf == VK_FORMAT_UNDEFINED || !w || !h || w > vk_max_dim() || h > vk_max_dim() ||
         (bc && !s_vk.bc_ok))
         return 0;
-    const int cube = (faces == 6);
-    if ((faces != 1 && !cube) || (cube && w != h)) return 0;   /* cube faces are square */
+    if (shape == VK_SHAPE_CUBE && w != h) return 0;            /* cube faces are square */
     if (!mips) mips = 1;
     const u32 hd = vk_eng_alloc();
     if (!hd) return 0;
     vk_eng_obj* o = &s_eobj[hd];
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, .imageType = VK_IMAGE_TYPE_2D,
-        .format = vf, .extent = { w, h, 1 }, .mipLevels = mips, .arrayLayers = cube ? 6u : 1u,
+        .flags = shape == VK_SHAPE_CUBE ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+        .imageType = shape == VK_SHAPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+        .format = vf, .extent = { w, h, depth }, .mipLevels = mips,
+        .arrayLayers = shape == VK_SHAPE_CUBE ? 6u : 1u,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
     VkMemoryRequirements req;
     u32 type;
+    if (shape == VK_SHAPE_3D) {          /* a compressed volume is optional, and so is its size */
+        VkImageFormatProperties ip;
+        if (pvkGetPhysicalDeviceImageFormatProperties(s_vk.phys, vf, ici.imageType, ici.tiling,
+                                                      ici.usage, 0, &ip) != VK_SUCCESS ||
+            w > ip.maxExtent.width || h > ip.maxExtent.height || depth > ip.maxExtent.depth)
+            goto fail;
+    }
     if (pvkCreateImage(s_vk.device, &ici, NULL, &o->im.img) != VK_SUCCESS) goto fail;
     pvkGetImageMemoryRequirements(s_vk.device, o->im.img, &req);
     if (vk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) &&
@@ -3604,9 +3617,10 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
                                  .allocationSize = req.size, .memoryTypeIndex = type };
     if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS ||
         pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
-        vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), cube, &o->im.view))
+        vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), shape, &o->im.view))
         goto fail;
-    o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
+    o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->mips = mips;
+    o->shape = (u8)shape; o->depth = depth;
     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
     const int batch = vk_eb_active() && vk_defer_on();
@@ -3622,12 +3636,40 @@ fail:
     return 0;
 }
 
+static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                 u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
+{
+    (void)user;
+    if (faces != 1 && faces != 6) return 0;
+    return vk_eng_make_texture(fmt, w, h, 1, mips, faces == 6 ? VK_SHAPE_CUBE : VK_SHAPE_2D, remap, rsx_fmt);
+}
+
+static u32 vk_eng_texture_create_3d(void* user, rsx_be_format fmt, u32 w, u32 h,
+                                    u32 depth, u32 mips, u32 remap, u32 rsx_fmt)
+{
+    (void)user;
+    return depth ? vk_eng_make_texture(fmt, w, h, depth, mips, VK_SHAPE_3D, remap, rsx_fmt) : 0;
+}
+
+static void vk_eng_texture_upload_3d(void* user, u32 texture, u32 z, u32 mip, u32 w, u32 h,
+                                     const void* src, u32 row_bytes)
+{
+    (void)user;
+    vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
+    if (!o || o->shape != VK_SHAPE_3D || !src || !row_bytes || mip >= o->mips) return;
+    const u32 d = o->depth >> mip;
+    if (z >= (d ? d : 1u)) return;
+    const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
+    vk_eng_upload_region(o->im.img, 0, mip, 0, 0, z, w, h, tight, o->block ? (h + 3u) / 4u : h, src, row_bytes);
+}
+
 static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u32 w, u32 h,
                                   const void* src, u32 row_bytes, u32 rows)
 {
     (void)user;
     vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
-    if (!o || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) || mip >= o->mips) return;
+    if (!o || !src || !row_bytes || !rows || mip >= o->mips ||
+        face >= (o->shape == VK_SHAPE_CUBE ? 6u : 1u)) return;
     /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
     const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
     vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
@@ -4090,7 +4132,8 @@ typedef struct vk_eng_pipe {
     rsx_be_render_state rs;
     u32                 nslots, stride, rt_count;
     VkFormat            rt_fmt;          /* picks the render pass it is built against */
-    u32                 cube_mask;       /* TextureCube units: the split set layout */
+    u32                 cube_mask, vol_mask;   /* TextureCube and Texture3D units */
+    int                 split;           /* any of them: the split set layout */
     VkPipeline          variant[VK_ENG_TOPOLOGIES];
 } vk_eng_pipe;
 
@@ -4127,8 +4170,7 @@ static struct {
     VkDescriptorPool      split_pool;
     VkDescriptorSet       split_set;
     VkPipelineLayout      split_pipe_layout;
-    u32                   dummy_cube;
-    u32                   dummy_2d;
+    u32                   dummy[3];        /* by VK_SHAPE_ */
 } s_e2;
 
 #define VK_ENG_SAMP_CACHE 1024   /* a power of two; every driver allows 4000 samplers */
@@ -4256,12 +4298,12 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out)
     return pvkCreateShaderModule(s_vk.device, &ci, NULL, out) == VK_SUCCESS ? 0 : -1;
 }
 
-/* A pixel program with a cube unit declares all sixteen units one by one
- * (TextureCube or Texture2D rsx_texN : register(tN)) instead of the
+/* A pixel program with a cube or a volume unit declares all sixteen units one
+ * by one (TextureCube, Texture3D or Texture2D rsx_texN : register(tN)) instead of the
  * Texture2D array, and register(tN) is binding RSX_SPIRV_TEXTURE_BINDING + N
  * (rsx_shader_spirv.h): sixteen single bindings, where the shared layout has
  * one binding of sixteen. Those pipelines use this layout, made on first use
- * so a title without cube maps never builds it. */
+ * so a title with neither never builds it. */
 static VkPipelineLayout vk_eng_split_layout(void)
 {
     if (s_e2.split_pipe_layout) return s_e2.split_pipe_layout;
@@ -4300,13 +4342,13 @@ static VkPipelineLayout vk_eng_split_layout(void)
     return s_e2.split_pipe_layout;
 }
 
-/* Which units a pixel program declares as TextureCube. */
-static u32 vk_eng_cube_units(const char* ps_hlsl)
+/* Which units a pixel program declares as `type`, TextureCube or Texture3D. */
+static u32 vk_eng_declared_units(const char* ps_hlsl, const char* type)
 {
     u32 mask = 0;
     char decl[40];
     for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
-        snprintf(decl, sizeof decl, "TextureCube rsx_tex%u ", u);
+        snprintf(decl, sizeof decl, "%-11s rsx_tex%u ", type, u);
         if (strstr(ps_hlsl, decl)) mask |= 1u << u;
     }
     return mask;
@@ -4347,7 +4389,9 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
     P->stride = vertex_stride;
     P->rt_count = rt_count;
     P->rt_fmt = cf;
-    P->cube_mask = vk_eng_cube_units(ps_hlsl);
+    P->cube_mask = vk_eng_declared_units(ps_hlsl, "TextureCube");
+    P->vol_mask = vk_eng_declared_units(ps_hlsl, "Texture3D");
+    P->split = (P->cube_mask | P->vol_mask) != 0;
     P->used = 1;
     return slot + 1u;
 }
@@ -4375,7 +4419,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
     if (P->variant[topo_idx]) return P->variant[topo_idx];
     VkRenderPass rp = vk_eng_render_pass(P->rt_fmt, P->rt_count);
     if (!rp || P->nslots > VK_GUEST_ATTRS) return VK_NULL_HANDLE;
-    const VkPipelineLayout layout = P->cube_mask ? vk_eng_split_layout() : s_g.pipe_layout;
+    const VkPipelineLayout layout = P->split ? vk_eng_split_layout() : s_g.pipe_layout;
     if (!layout) return VK_NULL_HANDLE;
     const rsx_be_render_state* rs = &P->rs;
 
@@ -4780,44 +4824,34 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
 /* The view a bound engine handle samples through: an uploaded texture, a
  * colour target (bound directly when surface_view was not asked), or a view.
  * A unit gets a view of its own kind only -- a cube for a TextureCube unit, a
- * 2D one otherwise -- and NULL for anything else, which then samples the
- * dummy of the unit's kind. */
-static VkImageView vk_eng_sample_view(u32 handle, int want_cube)
+ * volume for a Texture3D one, a 2D one otherwise -- and NULL for anything else,
+ * which then samples the dummy of the unit's kind. */
+static VkImageView vk_eng_sample_view(u32 handle, int shape)
 {
     if (!handle || handle >= VK_ENG_MAX_OBJ) return VK_NULL_HANDLE;
     const vk_eng_obj* o = &s_eobj[handle];
     if (o->kind != VK_ENG_TEXTURE && o->kind != VK_ENG_COLOR && o->kind != VK_ENG_VIEW)
         return VK_NULL_HANDLE;
-    return ((int)o->cube == want_cube) ? o->im.view : VK_NULL_HANDLE;
+    return o->shape == shape ? o->im.view : VK_NULL_HANDLE;
 }
 
 /* What an engine draw samples on a unit with nothing bound: transparent
- * black (0,0,0,0), the Metal backend's placeholder, as a 1x1 2D texture and
- * a 1x1 cube, each made on first use. A material that reads a unit the title
+ * black (0,0,0,0), the Metal backend's placeholder, as a 1x1 texture of each
+ * kind, made on first use. A material that reads a unit the title
  * never binds then adds nothing, as it does on Metal; the magenta "not bound"
  * colour it read before showed through as a pink cast. The fixed-function
  * path keeps its magenta s_vk.dummy. */
 static const u8 s_eng_unbound_texel[4] = { 0x00, 0x00, 0x00, 0x00 };
-static VkImageView vk_eng_dummy_cube_view(void)
+static VkImageView vk_eng_dummy_view(int shape)
 {
-    if (!vk_eng_get(s_e2.dummy_cube, VK_ENG_TEXTURE)) {
-        s_e2.dummy_cube = vk_eng_texture_create(NULL, RSX_BE_FMT_R8G8B8A8, 1, 1, 1, 6,
-                                                0xAAE4u, 0x85u);
-        if (!s_e2.dummy_cube) return VK_NULL_HANDLE;
-        for (u32 f = 0; f < 6; f++)
-            vk_eng_texture_upload(NULL, s_e2.dummy_cube, f, 0, 1, 1, s_eng_unbound_texel, 4, 1);
+    u32* hd = &s_e2.dummy[shape];
+    if (!vk_eng_get(*hd, VK_ENG_TEXTURE)) {
+        *hd = vk_eng_make_texture(RSX_BE_FMT_R8G8B8A8, 1, 1, 1, 1, shape, 0xAAE4u, 0x85u);
+        if (!*hd) return VK_NULL_HANDLE;
+        for (u32 f = 0; f < (shape == VK_SHAPE_CUBE ? 6u : 1u); f++)
+            vk_eng_texture_upload(NULL, *hd, f, 0, 1, 1, s_eng_unbound_texel, 4, 1);
     }
-    return s_eobj[s_e2.dummy_cube].im.view;
-}
-static VkImageView vk_eng_dummy_2d_view(void)
-{
-    if (!vk_eng_get(s_e2.dummy_2d, VK_ENG_TEXTURE)) {
-        s_e2.dummy_2d = vk_eng_texture_create(NULL, RSX_BE_FMT_R8G8B8A8, 1, 1, 1, 1,
-                                              0xAAE4u, 0x85u);
-        if (!s_e2.dummy_2d) return VK_NULL_HANDLE;
-        vk_eng_texture_upload(NULL, s_e2.dummy_2d, 0, 0, 1, 1, s_eng_unbound_texel, 4, 1);
-    }
-    return s_eobj[s_e2.dummy_2d].im.view;
+    return s_eobj[*hd].im.view;
 }
 
 /* ---------------------------------------------------------------------------
@@ -5011,19 +5045,19 @@ static u32 vk_eng_ps_range(u32 bytes) { return (bytes + 255u) & ~255u; }
 /* 0: the draw cannot be described (a dummy could not be made). */
 static int vk_eng_set_key(const vk_eng_pipe* P, vk_set_key* k)
 {
-    const int split = P->cube_mask != 0;
-    const VkImageView dummy_cube = split ? vk_eng_dummy_cube_view() : VK_NULL_HANDLE;
-    if (split && !dummy_cube) return 0;
-    const VkImageView dummy_2d = vk_eng_dummy_2d_view();
-    if (!dummy_2d) return 0;
+    VkImageView dummy[3] = { vk_eng_dummy_view(VK_SHAPE_2D) };
+    if (P->cube_mask) dummy[VK_SHAPE_CUBE] = vk_eng_dummy_view(VK_SHAPE_CUBE);
+    if (P->vol_mask) dummy[VK_SHAPE_3D] = vk_eng_dummy_view(VK_SHAPE_3D);
     for (u32 u = 0; u < RSX_MAX_TEXTURES; u++) {
-        const int cube = (P->cube_mask >> u) & 1u;
-        VkImageView v = ((s_e2.tex_mask >> u) & 1u) ? vk_eng_sample_view(s_e2.tex[u], cube)
+        const int shape = (P->cube_mask >> u) & 1u ? VK_SHAPE_CUBE :
+                          (P->vol_mask >> u) & 1u ? VK_SHAPE_3D : VK_SHAPE_2D;
+        if (!dummy[shape]) return 0;
+        VkImageView v = ((s_e2.tex_mask >> u) & 1u) ? vk_eng_sample_view(s_e2.tex[u], shape)
                                                      : VK_NULL_HANDLE;
         k->smp[u] = v ? vk_eng_sampler(&s_e2.samp[u]) : s_vk.sampler;
-        k->view[u] = v ? v : (cube ? dummy_cube : dummy_2d);
+        k->view[u] = v ? v : dummy[shape];
     }
-    k->split = (u32)split;
+    k->split = (u32)P->split;
     k->vs_bytes = s_e2.vs_bytes ? s_e2.vs_bytes : 16u;
     k->ps_bytes = vk_eng_ps_range(s_e2.ps_bytes ? s_e2.ps_bytes : 16u);
     k->pad = 0;
@@ -5222,7 +5256,7 @@ static void vk_eng_draw_from(rsx_topology topology, const void* vertices, u32 ve
         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
     pvkCmdSetDepthBias(s_vk.cmd, 0.0f, 0.0f, s_e2.depth_slope);
     pvkCmdBindDescriptorSets(s_vk.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                             P->cube_mask ? s_e2.split_pipe_layout : s_g.pipe_layout,
+                             P->split ? s_e2.split_pipe_layout : s_g.pipe_layout,
                              0, 1, &set, 2, at);
     pvkCmdBindVertexBuffers(s_vk.cmd, 0, 1, &vbuf, &voff);
     if (indexed) {
@@ -5295,6 +5329,8 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .submit_and_wait      = vk_eng_submit_and_wait,
     .texture_create       = vk_eng_texture_create,
     .texture_upload       = vk_eng_texture_upload,
+    .texture_create_3d    = vk_eng_texture_create_3d,
+    .texture_upload_3d    = vk_eng_texture_upload_3d,
     .texture_release      = vk_eng_texture_release,
     .color_target_create  = vk_eng_color_target_create,
     .color_target_release = vk_eng_color_target_release,

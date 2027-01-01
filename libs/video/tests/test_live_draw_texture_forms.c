@@ -5,7 +5,9 @@
  *      the program: first half 2.0 (A and G), second 3.0 (R and B), divided by
  *      four in the program. Refused, it reads white; cut to 1.0, the same.
  *   B. SET_TEXTURE_ADDRESS's gamma bits make sRGB texels linear;
- *   C. SET_SHADER_PACKER encodes the colour output as sRGB.
+ *   C. SET_SHADER_PACKER encodes the colour output as sRGB;
+ *   D. a swizzled 3-D texture gives each texel from its own slice, and one
+ *      outside guest memory reads zero. Refused, it was white.
  * Build and run: see live_draw_test_harness.h.
  */
 #include "live_draw_test_harness.h"
@@ -16,6 +18,7 @@
 #define ZETA    0x00100000u
 #define TEX_1D  0x00200000u   /* local: 16x1 Y16_X16_FLOAT */
 #define TEX_2D  0x00201000u   /* local: 4x4 A8R8G8B8, all 0x80 */
+#define TEX_3D  0x00202000u   /* local: 4x4x4 A8R8G8B8, swizzled */
 #define VTX     0x00000000u   /* main memory */
 #define FP_QRT  0x00001000u   /* TEX r0, TC0, unit 0 ; MOV r0, r0 / 4 */
 #define FP_TX   0x00001100u   /* TEX r0, TC0, unit 0 */
@@ -24,9 +27,10 @@
 #define LINEAR  0x20u
 #define PACKER  0x1FECu       /* SET_SHADER_PACKER */
 
+static uint8_t rgb[16 * 16 * 3];
+
 static void draw_expect(const char* what, u32 fp, u32 ctrl, int r, int g, int b)
 {
-    static uint8_t rgb[16 * 16 * 3];
     u32 w = 0, h = 0;
     char name[128];
     int good = 0;
@@ -73,5 +77,29 @@ int main(void)
     ldh_m(NV4097_SET_TEXTURE_ADDRESS, 3u | (3u << 8) | (3u << 16));
     ldh_m(PACKER, 1u);
     draw_expect("sRGB output", FP_TXH, 0u, 188, 188, 188);
+    ldh_m(PACKER, 0u);
+
+    for (u32 z = 0; z < 4; z++) for (u32 y = 0; y < 4; y++) for (u32 x = 0; x < 4; x++) {
+        /* x, y and z bits interleaved, x first */
+        const u32 at = (x & 1u) | (y & 1u) << 1 | (z & 1u) << 2 | (x >> 1) << 3 | (y >> 1) << 4 | (z >> 1) << 5;
+        const uint8_t texel[4] = { 255, (uint8_t)(x * 60u), (uint8_t)(y * 60u), (uint8_t)(z * 60u) };
+        memcpy(ldh_local + TEX_3D + at * 4u, texel, 4);
+    }
+    ldh_setup_quad(VTX, 1, 1, 1, 0);                                /* slice 3 on the left, 0 on the right */
+    ldh_texture0(TEX_3D, 0x85u, 4, 4, 0);
+    ldh_m(NV4097_SET_TEXTURE_FORMAT, 1u | (3u << 4) | (0x85u << 8) | (1u << 16));
+    ldh_m(NV4097_SET_TEXTURE_CONTROL3, 4u << 20);
+    ldh_draw(FP_TX, 0x40u, 0, 0, 0x207u);
+    u32 w = 0, h = 0, good = 0;
+    if (ldh_read_rgb(SURF_E, "texture_forms_e.ppm", rgb, 16, 16, &w, &h) == 0 && w == 16 && h == 16)
+        for (u32 i = 0; i < 256; i++) {
+            const u32 x = i % 16u / 4u, y = i / 64u;
+            good += rgb[i * 3] == x * 60u && rgb[i * 3 + 1] == y * 60u && rgb[i * 3 + 2] == (3u - x) * 60u;
+        }
+    char name[96];
+    snprintf(name, sizeof name, "3-D texture: %u of 256 pixels from their own texel", good);
+    ldh_check(name, good == 256);
+    ldh_m(NV4097_SET_TEXTURE_OFFSET, LDH_LOCAL_SIZE);
+    draw_expect("3-D texture outside guest memory", FP_TX, 0x40u, 0, 0, 0);
     return ldh_done(T);
 }

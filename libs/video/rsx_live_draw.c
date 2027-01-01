@@ -175,7 +175,9 @@ extern volatile unsigned long long g_yz_auto_start_tick;
  * through an A8R8G8B8 texture (see zdepth_pack_create). */
 #define UAV_ZPACK_BASE    (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)
 #define SRV_ZPACK_BASE    (UAV_ZPACK_BASE + MAX_SURFACES)
-#define SRV_CPU_HEAP_SLOTS (SRV_ZPACK_BASE + MAX_SURFACES)
+/* Bound where a 3-D texture could not be read: a Texture3D cannot take the white 2-D one. */
+#define SRV_NO_VOLUME     (SRV_ZPACK_BASE + MAX_SURFACES)
+#define SRV_CPU_HEAP_SLOTS (SRV_NO_VOLUME + 1)
 #define SRV_TABLE_SIZE   16
 #define SRV_RING_TABLES  4096
 
@@ -271,6 +273,7 @@ typedef struct {
 typedef struct {
     u32 location, offset, format, width, height, pitch, remap;
     u32 cubemap;
+    u32 depth;                /* slices of a 3-D texture, 0 for any other */
     ID3D12Resource* tex;
     u64 content_hash;
     u32 last_hash_frame;
@@ -2289,11 +2292,28 @@ static ID3D12Resource* create_texture_rgba(const u8* rgba, u32 w, u32 h)
  * Twisted Metal's sky density and flame colours are 1-D tables. */
 static int tex_is_flat(const rsx_dsp_texture* t)
 {
-    return t->dimension == 1u || t->dimension == 2u;
+    return t->dimension == 1u || t->dimension == 2u || (t->dimension == 3u && t->depth <= 1u);
+}
+
+/* A 3-D texture, declared Texture3D and sampled with three coordinates. Only
+ * the translator with buffered constants declares one. */
+static int tex_is_volume(const rsx_dsp_texture* t)
+{
+    return t->dimension == 3u && t->depth > 1u && !t->cubemap && ld_fp_constants_buffered();
+}
+
+/* The levels read from guest memory: the base only of a linear texture (see
+ * texture_source_span). */
+static u32 volume_levels(const rsx_dsp_texture* t)
+{
+    return (t->format & TEX_FMT_LINEAR) ? 1u : t->mipmaps;
 }
 
 static u32 texture_source_span(const rsx_dsp_texture* t)
 {
+    if (tex_is_volume(t))
+        return rsx_texture_volume_span(t->format & 0xFFu, t->width, t->height, t->depth,
+                                       volume_levels(t), t->pitch);
     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
     const int linear = (t->format & TEX_FMT_LINEAR) != 0;
     u32 texel_size = 0, block_size = 0;
@@ -2420,8 +2440,69 @@ static u64 texture_content_hash(const rsx_dsp_texture* t, int* readable)
     return hash;
 }
 
+/* Every slice of every level goes straight into the upload buffer. Refused, a
+ * volume was bound as white: Twisted Metal's explosions were bright squares. */
+static ID3D12Resource* decode_guest_volume(const rsx_dsp_texture* t)
+{
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    const u32 n = rsx_texture_mip_chain(t->format & 0xFFu, t->width, t->height,
+                                        volume_levels(t), t->pitch, lv);
+    const u8* level = n ? guest_ptr(t->location, t->offset, texture_source_span(t)) : NULL;
+    u8* scratch = level ? (u8*)malloc(lv[0].tl.face_bytes) : NULL;
+    if (!scratch) return NULL;
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    rd.Width = t->width; rd.Height = t->height; rd.DepthOrArraySize = (UINT16)t->depth;
+    rd.MipLevels = (UINT16)n; rd.Format = rsx_d3d12_texfmt(lv[0].tl.fmt); rd.SampleDesc.Count = 1;
+    ID3D12Resource* tex = NULL;
+    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                      D3D12_RESOURCE_STATE_COPY_DEST, NULL,
+                                                      &IID_ID3D12Resource, (void**)&tex)))
+        tex = NULL;
+    u32 d = t->depth;
+    for (u32 m = 0; tex && m < n; m++) {
+        const rsx_tex_layout* tl = &lv[m].tl;
+        const u32 pitch = (tl->dst_row_bytes + 255) & ~255u;
+        const u32 start = (g.upload_used + 511) & ~511u;
+        if ((u64)start + (u64)pitch * tl->rows * d > UPLOAD_SIZE) {
+            tex->lpVtbl->Release(tex);
+            tex = NULL;
+            break;
+        }
+        for (u32 z = 0; z < d; z++)
+            rsx_texture_decode_slice(g.upload_mapped + start + (size_t)z * pitch * tl->rows, pitch,
+                                     level, &lv[m], d, z, scratch, rsx_texture_argb_is_rgba());
+        D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
+        src.pResource = g.upload; src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = start;
+        src.PlacedFootprint.Footprint.Format = rd.Format;
+        src.PlacedFootprint.Footprint.Width = tl->compressed ? (lv[m].w + 3) & ~3u : lv[m].w;
+        src.PlacedFootprint.Footprint.Height = tl->compressed ? (lv[m].h + 3) & ~3u : lv[m].h;
+        src.PlacedFootprint.Footprint.Depth = d;
+        src.PlacedFootprint.Footprint.RowPitch = pitch;
+        dst.pResource = tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = m;
+        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
+        g.upload_used = start + pitch * tl->rows * d;
+        ld_profile_note_ring_highwater();
+        level += (size_t)tl->face_bytes * d;
+        if (d > 1) d >>= 1;
+    }
+    free(scratch);
+    if (!tex) return NULL;
+    D3D12_RESOURCE_BARRIER b = {0};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = tex;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
+    return tex;
+}
+
 static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
 {
+    if (tex_is_volume(t)) return decode_guest_volume(t);
     const u32 base_fmt = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
     const int linear = (t->format & TEX_FMT_LINEAR) != 0;
     const u32 w = t->width, h = t->height;
@@ -2680,6 +2761,21 @@ static ID3D12Resource* decode_guest_texture_profiled(
 static void write_texture_srv(u32 index, const texcache_t* entry)
 {
     const u32 base_fmt = entry->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+    if (entry->depth) {
+        u8 op[4];   /* A, R, G, B; its zero and one selectors are D3D12's */
+        rsx_tex_layout tl;
+        rsx_texture_component_remap(entry->remap, entry->format & 0xFFu, op);
+        rsx_texture_layout(entry->format & 0xFFu, entry->width, entry->height, &tl);
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+        desc.Format = rsx_d3d12_texfmt(tl.fmt);
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        desc.Shader4ComponentMapping =
+            D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(op[1], op[2], op[3], op[0]);
+        desc.Texture3D.MipLevels = (UINT)-1;
+        g.dev->lpVtbl->CreateShaderResourceView(
+            g.dev, entry->tex, &desc, srv_cpu(SRV_TEXTURE_BASE + index));
+        return;
+    }
     const int compressed = base_fmt == TEX_FMT_DXT1 ||
                            base_fmt == TEX_FMT_DXT23 ||
                            base_fmt == TEX_FMT_DXT45;
@@ -2740,6 +2836,8 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
 static u32 texture_srv_slot(const rsx_dsp_texture* t)
 {
     const u32 remap = t->remap & 0xFFFF;
+    const u32 depth = tex_is_volume(t) ? t->depth : 0;
+    const u32 unread = depth ? SRV_NO_VOLUME : SRV_WHITE;
     static int refresh_enabled = -1;
     if (refresh_enabled < 0)
         refresh_enabled = getenv("RSX_NO_TEX_REFRESH") ? 0 : 1;
@@ -2749,7 +2847,8 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
         if (entry->location != t->location || entry->offset != t->offset ||
             entry->format != t->format || entry->width != t->width ||
             entry->height != t->height || entry->pitch != t->pitch ||
-            entry->remap != remap || entry->cubemap != t->cubemap)
+            entry->remap != remap || entry->cubemap != t->cubemap ||
+            entry->depth != depth)
             continue;
         if (refresh_enabled && entry->tex &&
             entry->last_hash_frame != g_ld_frames) {
@@ -2821,7 +2920,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             }
         }
         entry->last_use_serial = ++g_ld_texture_use_serial;
-        return entry->tex ? SRV_TEXTURE_BASE + i : SRV_WHITE;
+        return entry->tex ? SRV_TEXTURE_BASE + i : unread;
     }
 
     u32 index;
@@ -2865,6 +2964,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
     replacement.pitch = t->pitch;
     replacement.remap = remap;
     replacement.cubemap = t->cubemap;
+    replacement.depth = depth;
     replacement.last_hash_frame = g_ld_frames;
     replacement.last_use_serial = ++g_ld_texture_use_serial;
     {
@@ -2886,12 +2986,12 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
             (g_ld_texture_decode_fail & (g_ld_texture_decode_fail - 1)) == 0)
             fprintf(stderr,
                     "[texture-cache] decode failed n=%llu src=%u:0x%08X "
-                    "fmt=0x%02X %ux%u pitch=%u\n",
+                    "fmt=0x%02X %ux%ux%u dim=%u pitch=%u\n",
                     (unsigned long long)g_ld_texture_decode_fail,
                     t->location, t->offset, t->format, t->width, t->height,
-                    t->pitch);
+                    t->depth, t->dimension, t->pitch);
     }
-    return replacement.tex ? SRV_TEXTURE_BASE + index : SRV_WHITE;
+    return replacement.tex ? SRV_TEXTURE_BASE + index : unread;
 }
 
 typedef struct {
@@ -6254,12 +6354,13 @@ static ID3D12PipelineState* get_pso(
     static int ctrl_auto = -1;
     if (ctrl_auto < 0) ctrl_auto = getenv("RSX_FP_CTRL_AUTO") ? 1 : 0;
     const u32 fp_ctrl = ctrl_auto ? RSX_FP_CTRL_AUTO : rsx_dsp_shader_control(&g.rsx);
-    u32 cube_mask = 0;
+    u32 cube_mask = 0, vol_mask = 0;
     for (u32 unit = 0; unit < RSX_DSP_NUM_TEXTURES; unit++) {
         rsx_dsp_texture texture;
         rsx_dsp_get_texture(&g.rsx, unit, &texture);
-        if (texture.enabled && texture.cubemap)
-            cube_mask |= 1u << unit;
+        if (!texture.enabled) continue;
+        if (texture.cubemap) cube_mask |= 1u << unit;
+        else if (tex_is_volume(&texture)) vol_mask |= 1u << unit;
     }
     const u32 vtex_mask = vertex_texture_mask();
     const u32 txl_mask = vp_txl_unit_mask(vp_uc, vp_instrs);
@@ -6311,6 +6412,11 @@ static ID3D12PipelineState* get_pso(
     const u32 fp_ctrl_key = fp_ctrl & 0x4Eu;   /* 32-bit exports, depth export */
     key = fnv1a(&fp_ctrl_key, sizeof(fp_ctrl_key), key);
     key = fnv1a(&cube_mask, sizeof(cube_mask), key);
+    if (vol_mask) {
+        static const u32 vol_tag = 0x4D4C4F56u;   /* "VOLM" */
+        key = fnv1a(&vol_tag, sizeof(vol_tag), key);
+        key = fnv1a(&vol_mask, sizeof(vol_mask), key);
+    }
     key = fnv1a(&vtex_mask, sizeof(vtex_mask), key);
     /* Texel-addressed (RSX_TEX_FMT_UNNORM) units need their coordinates divided
      * by the texture size in the shader -- D3D12 has no unnormalised addressing
@@ -6325,6 +6431,7 @@ static ID3D12PipelineState* get_pso(
         unnorm_mask |= 1u << uu;
         unnorm_dim[uu][0] = ut.width;
         unnorm_dim[uu][1] = ut.height;
+        if ((vol_mask >> uu) & 1u) unnorm_dim[uu][2] = ut.depth;
         /* A depth texture bound to a zeta's snapshot reads that host
          * resource, which is as large as the largest pass that used the zeta
          * (bounded by the zeta), not as large as the texture. Texel
@@ -6466,8 +6573,8 @@ static ID3D12PipelineState* get_pso(
     if (ld_fp_constants_buffered()) {
         const u8* const gm = color_units ? gamma : NULL;
         const u8* const xm = color_units ? expand : NULL;
-        fi = rsx_fp_decompile_buffered_shadow_color_expand_ex(
-                fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask ? shadow : NULL, gm, xm,
+        fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+                fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask, shadow_mask ? shadow : NULL, gm, xm,
                 ps_hlsl, sizeof(ps_hlsl), &decompiled_constant_count);
         if (fi <= 0 && shadow_mask) {
             /* The comparison is refused for some fetches (TXB/TXL/TXD on a
@@ -6478,8 +6585,8 @@ static ID3D12PipelineState* get_pso(
                 fprintf(stderr, "[shadow16] comparison rejected by the translator "
                                 "(units 0x%X); program translated without it\n",
                         shadow_mask);
-            fi = rsx_fp_decompile_buffered_shadow_color_expand_ex(
-                fp_uc, fp_size, fp_ctrl, cube_mask, NULL, gm, xm,
+            fi = rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(
+                fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask, NULL, gm, xm,
                 ps_hlsl, sizeof(ps_hlsl), &decompiled_constant_count);
         }
         if (fi > 0 &&
@@ -6495,7 +6602,7 @@ static ID3D12PipelineState* get_pso(
             fi = -1;
         if (fi > 0) {
             const int np = rsx_fp_apply_unnorm_scale(
-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask, 0u);
+                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask, vol_mask);
             { static int n = 0;
               if (PS3_LOG_FIRST(n, 8))
                   fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
@@ -9105,6 +9212,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             }
         }
         smp_slots[u] = sampler_slot(&t, sampler_key(&t));
+        if (tex_is_volume(&t)) { slots[u] = texture_srv_slot(&t); g_ld_bind_real++; continue; }   /* never a surface */
         /* Pick WHICH surface at this offset to sample.
          *
          * Matching on (location, offset) alone was fine when only one surface
@@ -10254,6 +10362,12 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     static const u8 white[4] = {255, 255, 255, 255};
     g.white_tex = create_texture_rgba(white, 1, 1);
     if (g.white_tex) srv_write(SRV_WHITE, g.white_tex);
+    D3D12_SHADER_RESOURCE_VIEW_DESC none = {0};
+    none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    none.Texture3D.MipLevels = 1;
+    g.dev->lpVtbl->CreateShaderResourceView(g.dev, NULL, &none, srv_cpu(SRV_NO_VOLUME));
 
     /* dispatcher + sink */
     rsx_dispatch_sink sink = {0};

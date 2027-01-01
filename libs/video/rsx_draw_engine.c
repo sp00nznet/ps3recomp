@@ -1553,54 +1553,6 @@ static u32 eng_texture_span(u32 fmt, u32 w, u32 h, u32 levels, u32 pitch, int cu
     return lv[n - 1].offset + lv[n - 1].tl.face_bytes;
 }
 
-/* A 3D texture: each level is `depth` slices (halving with the level), one
- * face_bytes each -- consecutive for a linear image, one Morton block for a
- * swizzled one. */
-static u32 eng_texture_span_3d(u32 fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
-{
-    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
-    const u32 n = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
-    if (!n) return 0;
-    u32 total = 0, d = depth ? depth : 1u;
-    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
-    return total;
-}
-
-/* Slice z of a swizzled 3D level, de-interleaved into row-major rows of
- * w * bpp bytes, so the 2D decode can convert it as a linear image. */
-static void eng_deswizzle_3d_slice(u8* dst, const u8* src, u32 w, u32 h, u32 d, u32 z, u32 bpp)
-{
-    u32 lw = 0, lh = 0, ld = 0;
-    while ((1u << lw) < w) lw++;
-    while ((1u << lh) < h) lh++;
-    while ((1u << ld) < d) ld++;
-    for (u32 y = 0; y < h; y++)
-        for (u32 x = 0; x < w; x++)
-            memcpy(dst + ((size_t)y * w + x) * bpp,
-                   src + (size_t)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * bpp, bpp);
-}
-
-/* Slice z of a block-compressed 3D level in NVIDIA's VTC layout
- * (https://registry.khronos.org/OpenGL/extensions/NV/NV_texture_compression_vtc.txt),
- * into dst in plain S3TC order. Slices go in groups of four, and each 4x4x4
- * block is four consecutive 4x4 blocks, one per layer; the d % 4 slices left
- * over form a last group of 4x4x1, 4x4x2 or 4x4x3 blocks. So block i of slice
- * z is at (4 * floor(z / 4) * blocks + i * n + z % 4) * block_bytes, n the
- * layer count of z's group. For full groups that is the spec's blockIndex; for
- * the last group the spec's formula stores the slices one after another, which
- * contradicts its prose for d % 4 >= 2, and the prose is followed. `blocks` is
- * the blocks in one slice. Only a volume whose width and height are powers of
- * two is stored this way; any other is slice after slice. */
-static void eng_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z, u32 block_bytes)
-{
-    const u32 group = z & ~3u;
-    const u32 n = group + 4 <= d ? 4 : d - group;
-    const u8* base = src + (size_t)group * blocks * block_bytes;
-    for (u32 i = 0; i < blocks; i++)
-        memcpy(dst + (size_t)i * block_bytes,
-               base + ((size_t)i * n + (z & 3)) * block_bytes, block_bytes);
-}
-
 /* One hash per cached texture per presented frame. Word-at-a-time FNV over
  * the whole span is deliberately cheap: this is a mutation detector, not a
  * content id (rsx_live_draw.c:2002-2026). */
@@ -1724,7 +1676,7 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      * blocks interleaved) drew dark squares where the smoke was. */
     if (!into && depth > 1 && !cube && g.be->texture_create_3d && g.be->texture_upload_3d &&
         (lv[0].tl.compressed || lv[0].tl.bytes_per_texel)) {
-        const u32 span = eng_texture_span_3d(fmt, w, h, depth, levels, pitch);
+        const u32 span = rsx_texture_volume_span(fmt, w, h, depth, levels, pitch);
         const u8* src = eng_guest_linear(location, offset, span);
         if (!src) return 0;
         const rsx_be_format tfmt = eng_texfmt(lv[0].tl.fmt);
@@ -1736,29 +1688,14 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         u32 d = depth;
         for (u32 m = 0; m < nlv; m++) {
             const rsx_tex_layout* tl = &lv[m].tl;
-            const int vtc = tl->compressed && !(lv[m].w & (lv[m].w - 1u)) &&
-                            !(lv[m].h & (lv[m].h - 1u));
-            const u32 lin_bytes = tl->swizzled ? tl->row_bytes * tl->rows : 0u;
-            if (!eng_staging_reserve(tl->dst_row_bytes * tl->rows + lin_bytes)) {
+            const u32 dst_bytes = tl->dst_row_bytes * tl->rows;
+            if (!eng_staging_reserve(dst_bytes + tl->face_bytes)) {
                 g.be->texture_release(g.be->user, handle);
                 return 0;
             }
             for (u32 z = 0; z < d; z++) {
-                if (vtc) {
-                    /* Block rows go up as they are (rsx_texture_decode only copies them). */
-                    eng_unvtc_3d_slice(g.tex_staging, level_src, tl->face_bytes / tl->block_bytes, d, z,
-                                       tl->block_bytes);
-                } else if (tl->swizzled) {
-                    u8* lin = g.tex_staging + tl->dst_row_bytes * tl->rows;
-                    eng_deswizzle_3d_slice(lin, level_src, lv[m].w, lv[m].h, d, z, tl->bytes_per_texel);
-                    rsx_tex_layout ltl = *tl; ltl.swizzled = 0;
-                    rsx_texture_decode(g.tex_staging, tl->dst_row_bytes, lin, lv[m].w, lv[m].h,
-                                       &ltl, rsx_texture_argb_is_rgba());
-                } else {
-                    rsx_texture_decode(g.tex_staging, tl->dst_row_bytes,
-                                       level_src + (size_t)z * tl->face_bytes, lv[m].w, lv[m].h,
-                                       tl, rsx_texture_argb_is_rgba());
-                }
+                rsx_texture_decode_slice(g.tex_staging, tl->dst_row_bytes, level_src, &lv[m], d, z,
+                                         g.tex_staging + dst_bytes, rsx_texture_argb_is_rgba());
                 g.be->texture_upload_3d(g.be->user, handle, z, m, lv[m].w, lv[m].h,
                                         g.tex_staging, tl->dst_row_bytes);
             }
@@ -1811,7 +1748,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     if (!w || !h || w > ENG_MAX_TEX_DIM || h > ENG_MAX_TEX_DIM) return 0;
     if (!depth) depth = 1;
     const u32 lfmt = fmt & 0xFFu;   /* keep ENG_TEX_SIGNED for the key and upload */
-    const u32 span = depth > 1 ? eng_texture_span_3d(lfmt, w, h, depth, levels, pitch)
+    const u32 span = depth > 1 ? rsx_texture_volume_span(lfmt, w, h, depth, levels, pitch)
                                : eng_texture_span(lfmt, w, h, levels, pitch, cube);
     if (!span) return 0;
 

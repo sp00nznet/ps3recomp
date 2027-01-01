@@ -124,6 +124,17 @@ jobs:
           [ "$rc" -eq 0 ]
           ! grep -qE 'VUID|SYNC-HAZARD|SKIP' dac.log
 
+      # Every texel of a 3-D texture from its own slice and level.
+      - name: 3-D texture
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_volume
+          rc=0; ./build/test_vulkan_volume > volume.log 2>&1 || rc=$?
+          cat volume.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' volume.log
+
       # PS3RECOMP_VK_DIRECT_PRESENT: a direct engine present (no read-back, no
       # CPU wait) must leave the same frame a read-back present does, with
       # the validation layer's synchronization checks on, unbatched and

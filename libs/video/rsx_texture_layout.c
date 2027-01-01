@@ -499,3 +499,51 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
     if (mask && ((format & 0x9Fu) == 0x94u || (format & 0x9Fu) == 0x95u)) mask |= 0x10u;
     return mask;
 }
+
+u32 rsx_texture_volume_span(u32 rsx_fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
+{
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
+    u32 total = 0, d = depth ? depth : 1u;
+    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
+    return total;
+}
+
+/* A compressed volume is stored in NVIDIA's VTC layout
+ * (https://registry.khronos.org/OpenGL/extensions/NV/NV_texture_compression_vtc.txt)
+ * when its width and height are powers of two; any other is slice after slice.
+ * Slices go in groups of four, and each 4x4x4 block is four consecutive 4x4
+ * blocks, one per layer; the d % 4 slices left over form a last group of
+ * 4x4x1, 4x4x2 or 4x4x3 blocks. So block i of slice z is at
+ * (4 * floor(z / 4) * blocks + i * n + z % 4) * block_bytes, n the layer count
+ * of z's group. For full groups that is the spec's blockIndex; for the last
+ * group the spec's formula stores the slices one after another, which
+ * contradicts its prose for d % 4 >= 2, and the prose is followed. */
+void rsx_texture_decode_slice(void* dst, u32 dst_pitch, const u8* level,
+                              const rsx_tex_level* lv, u32 d, u32 z,
+                              u8* scratch, int argb_as_rgba)
+{
+    rsx_tex_layout tl = lv->tl;
+    const u32 w = lv->w, h = lv->h;
+    const u8* src = level + (size_t)z * tl.face_bytes;
+    if (tl.compressed && !(w & (w - 1u)) && !(h & (h - 1u))) {
+        const u32 blocks = tl.face_bytes / tl.block_bytes, group = z & ~3u;
+        const u32 n = group + 4 <= d ? 4 : d - group;
+        src = level + (size_t)group * blocks * tl.block_bytes;
+        for (u32 i = 0; i < blocks; i++)
+            memcpy(scratch + (size_t)i * tl.block_bytes,
+                   src + ((size_t)i * n + (z & 3)) * tl.block_bytes, tl.block_bytes);
+        src = scratch;
+    } else if (tl.swizzled) {
+        /* Row-major rows of this slice, which the 2D decode converts as linear. */
+        const u32 lw = rsx_log2_ceil(w), lh = rsx_log2_ceil(h), ld = rsx_log2_ceil(d);
+        const u32 bpp = tl.bytes_per_texel;
+        for (u32 y = 0; y < h; y++)
+            for (u32 x = 0; x < w; x++)
+                memcpy(scratch + ((size_t)y * w + x) * bpp,
+                       level + (size_t)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * bpp, bpp);
+        tl.swizzled = 0;
+        src = scratch;
+    }
+    rsx_texture_decode(dst, dst_pitch, src, w, h, &tl, argb_as_rgba);
+}

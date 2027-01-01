@@ -3144,28 +3144,11 @@ static int vp_tex_unchanged(const VPTexSlot* c, const u8* guest, const rsx_tex_l
            vp_tex_hash(guest + c->off, tl, c->w) == c->csum;
 }
 
-/* The DXGI format a guest texture is uploaded as -- the DECODED image's, which
- * is not always the guest's: the packed 16-bit colour formats arrive unpacked
- * to RGBA8, and DEPTH24_D8 as a float. rsx_texture_layout.h says which class
- * each format byte lands in. The SRV over the upload must name the same one. */
 static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
 {
     rsx_tex_layout tl;
     rsx_texture_layout(fmt, 4, 4, &tl);
-    switch (tl.fmt) {
-    case RSX_TEXFMT_R8G8B8A8:      return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case RSX_TEXFMT_R8G8:          return DXGI_FORMAT_R8G8_UNORM;
-    case RSX_TEXFMT_BC1:           return DXGI_FORMAT_BC1_UNORM;
-    case RSX_TEXFMT_BC2:           return DXGI_FORMAT_BC2_UNORM;
-    case RSX_TEXFMT_BC3:           return DXGI_FORMAT_BC3_UNORM;
-    case RSX_TEXFMT_R16:           return DXGI_FORMAT_R16_UNORM;
-    case RSX_TEXFMT_R16G16:        return DXGI_FORMAT_R16G16_UNORM;
-    case RSX_TEXFMT_R16G16F:       return DXGI_FORMAT_R16G16_FLOAT;
-    case RSX_TEXFMT_R16G16B16A16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case RSX_TEXFMT_R32F:          return DXGI_FORMAT_R32_FLOAT;
-    case RSX_TEXFMT_R32G32B32A32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-    default:                       return DXGI_FORMAT_R8_UNORM;
-    }
+    return rsx_d3d12_texfmt(tl.fmt);
 }
 
 #include "rsx_d3d12_bc_heap.h"
