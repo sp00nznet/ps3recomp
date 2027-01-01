@@ -9,6 +9,7 @@
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
+#include "ps3emu/log_first.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -356,8 +357,9 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
     if (s_progress[progressBarIndex].value > 100)
         s_progress[progressBarIndex].value = 100;
 
-    printf("[cellMsgDialog] ProgressBar[%u] = %u%%\n",
-           progressBarIndex, s_progress[progressBarIndex].value);
+    { static int n; if (PS3_LOG_FIRST(n, 32))
+        printf("[cellMsgDialog] ProgressBar[%u] = %u%%\n",
+               progressBarIndex, s_progress[progressBarIndex].value); }
 
     return CELL_OK;
 }

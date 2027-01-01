@@ -10,6 +10,7 @@
 
 #include "cellKb.h"
 #include <stdio.h>
+#include "ps3emu/log_first.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -240,7 +241,7 @@ s32 cellKbGetInfo(CellKbInfo* info)
 
 s32 cellKbSetReadMode(u32 port_no, u32 rmode)
 {
-    printf("[cellKb] SetReadMode(port=%u, rmode=%u)\n", port_no, rmode);
+    { static int n; if (PS3_LOG_FIRST(n, 4)) printf("[cellKb] SetReadMode(port=%u, rmode=%u)\n", port_no, rmode); }
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
@@ -257,7 +258,7 @@ s32 cellKbSetReadMode(u32 port_no, u32 rmode)
 
 s32 cellKbSetCodeType(u32 port_no, u32 codetype)
 {
-    printf("[cellKb] SetCodeType(port=%u, codetype=%u)\n", port_no, codetype);
+    { static int n; if (PS3_LOG_FIRST(n, 4)) printf("[cellKb] SetCodeType(port=%u, codetype=%u)\n", port_no, codetype); }
 
     if (!s_kb_initialized)
         return CELL_KB_ERROR_UNINITIALIZED;
