@@ -246,14 +246,14 @@ static inline void ef_broadcast(EventFlagSync* s)
 #define EF_SPU_USED_SLOTS    0x08u  /* be u16: wait slots in use (bit 0x8000>>s) */
 #define EF_SPU_WAIT_MODE     0x0Au  /* be u16: per-slot mode (1 = AND) */
 #define EF_SPU_PORT          0x0Cu  /* u8 */
-#define EF_IS_IWL            0x0Du  /* u8: addr is a wkl instead of taskset */
+#define EF_IS_IWL            0x0Du  /* u8: addr is the SPURS instance, not a taskset */
 #define EF_DIRECTION         0x0Eu  /* u8: CELL_SPURS_EVENT_FLAG_* direction */
 #define EF_CLEAR_MODE        0x0Fu  /* u8: 0 = AUTO, 1 = MANUAL */
 #define EF_SPU_WAIT_MASK_ARR 0x10u  /* be u16 [16]: per-slot wait masks */
 #define EF_PENDING_RECV_EVT  0x30u  /* be u16 [16]: events handed to waiters */
 #define EF_WAITING_TASK_ID   0x50u  /* u8 [16]: waiting task ids */
 #define EF_WAITING_WKL_ID    0x60u  /* u8 [16]: waiting workload ids */
-#define EF_ADDR              0x70u  /* be u64: taskset EA (isIwl=0) */
+#define EF_ADDR              0x70u  /* be u64: the owner, see isIwl */
 #define EF_EVENT_PORT_ID     0x78u  /* be u32 */
 #define EF_EVENT_QUEUE_ID    0x7Cu  /* be u32 */
 #define EF_GUEST_SIZE        0x80u
@@ -298,6 +298,15 @@ static inline void ef_line_end(uint32_t ea)
     spu_lockline_unlock();
 }
 
+/* The taskset of a task asleep on something the whole instance shares (an event
+ * flag or LFQueue without a taskset of its own). Such an object records the
+ * sleeper's workload, and a taskset is the argument of its workload. */
+static u32 wkl_info_off(u32 wid);
+static u32 spurs_sleeper_taskset(u32 spurs_ea, u32 wid)
+{
+    return wid < 32u ? vm_read32(spurs_ea + wkl_info_off(wid) + 0x0C) : 0u;
+}
+
 static void spurs_ef_set_locked(uint32_t ea, u16 bits)
 {
     spu_lockline_lock();
@@ -334,6 +343,8 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
     for (int s = 0; s < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS; s++) {
         if (pendingRecv & (0x8000u >> s)) {
             uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
+            if (vm_read8(ea + EF_IS_IWL))
+                taskset_ea = spurs_sleeper_taskset(taskset_ea, vm_read8(ea + EF_WAITING_WKL_ID + s));
             u32 taskId = vm_read8(ea + EF_WAITING_TASK_ID + s);
             if (ps3_log_verbose())
                 fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
@@ -1034,6 +1045,40 @@ static int spurs_guest_range_valid(u32 ea, u32 bytes)
  * Taskset
  * =====================================================================*/
 
+/* A taskset is a workload of its instance, with the taskset as its argument
+ * (spurs_sleeper_taskset). The runtime starts tasks itself, so the entry is not
+ * enabled and the scheduler passes over it; no policy module marks it here.
+ * Ids are taken from the top, so cellSpursAddWorkload returns the ones it
+ * always has. With none free the taskset goes without, as id 0. */
+static void spurs_taskset_drop_wid(u32 taskset_ea)
+{
+    AcquireSRWLockExclusive(&s_workload_registry_lock);
+    for (u32 i = 0; i < SPURS_MAX_WID; i++)
+        if (s_workloads[i].in_use && !s_workloads[i].pm && s_workloads[i].data == taskset_ea)
+            memset(&s_workloads[i], 0, sizeof(s_workloads[i]));
+    ReleaseSRWLockExclusive(&s_workload_registry_lock);
+}
+static u32 spurs_taskset_take_wid(u32 spurs_ea, u32 taskset_ea)
+{
+    spurs_taskset_drop_wid(taskset_ea);   /* created again without a join */
+    struct SpursInst* si;
+    if (spurs_api_lock(spurs_ea, &si)) return 0;
+    u32 wid = si->is2 ? SPURS_MAX_WID : 16u;
+    while (wid && s_workloads[wid - 1].in_use) wid--;
+    if (wid--) {
+        s_workloads[wid].in_use = 1;
+        s_workloads[wid].data = taskset_ea;
+        s_workloads[wid].spurs_ea = spurs_ea;
+        for (u32 o = 0; o < SPURS_WKL_INFO_SZ; o += 8)
+            vm_write64(spurs_ea + wkl_info_off(wid) + o, o == 8 ? taskset_ea : 0);
+    } else {
+        fprintf(stderr, "[cellSpurs] no workload id left for taskset 0x%08X\n", taskset_ea);
+        wid = 0;
+    }
+    spurs_api_unlock(si);
+    return wid;
+}
+
 static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
                                 u64 args, const u8* priority, u32 maxContention,
                                 u32 taskset_size)
@@ -1067,7 +1112,7 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
     /* Write the REAL big-endian CellSpursTaskset layout (fork Option-B) so the lifted
      * SPU leaf + spurs_pm_build_context read valid data (the native writes above are
      * little-endian = garbage to the SPU). Overwrites 0x00-0x80 with BE fields. */
-    spurs_taskset_init(taskset_ea, spurs_ea, args, /*wid*/0,
+    spurs_taskset_init(taskset_ea, spurs_ea, args, spurs_taskset_take_wid(spurs_ea, taskset_ea),
                        taskset_size, /*evf1*/0, /*evf2*/0);
     g_ydkj_real_taskset_ea = taskset_ea;
 
@@ -1159,9 +1204,9 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
 
 s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
 {
-    taskset = GUEST_PTR(taskset, CellSpursTaskset*);
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    spurs_taskset_drop_wid((u32)(uintptr_t)taskset);
 
     printf("[cellSpurs] DestroyTaskset()\n");
     return CELL_OK;
@@ -1179,9 +1224,9 @@ s32 cellSpursShutdownTaskset(CellSpursTaskset* taskset)
 
 s32 cellSpursJoinTaskset(CellSpursTaskset* taskset)
 {
-    taskset = GUEST_PTR(taskset, CellSpursTaskset*);
     if (!taskset)
         return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    spurs_taskset_drop_wid((u32)(uintptr_t)taskset);
 
     printf("[cellSpurs] JoinTaskset()\n");
     /* In a full implementation, wait for all tasks to complete */
@@ -2702,13 +2747,18 @@ s32 _cellSpursEventFlagInitialize(void* spurs, void* taskset,
                                     CellSpursEventFlag* eventFlag,
                                     u32 clearMode, u32 direction)
 {
-    (void)spurs; (void)taskset;
     printf("[cellSpurs] _EventFlagInitialize(clearMode=%u, dir=%u)\n",
            clearMode, direction);
     if (!eventFlag) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
     /* Forward raw guest pointers; cellSpursEventFlagInitialize translates them
      * (translating here too would double-translate -> out-of-bounds). */
-    return cellSpursEventFlagInitialize((CellSpursTaskset*)taskset, eventFlag, clearMode, direction);
+    s32 rc = cellSpursEventFlagInitialize((CellSpursTaskset*)taskset, eventFlag, clearMode, direction);
+    if (!rc && !taskset && spurs) {   /* cellSpursEventFlagInitializeIWL */
+        const uint32_t ea = (uint32_t)(uintptr_t)eventFlag;
+        vm_write8(ea + EF_IS_IWL, 1);
+        vm_write64(ea + EF_ADDR, (uint64_t)(uint32_t)(uintptr_t)spurs);
+    }
+    return rc;
 }
 
 /* _cellSpursSendSignal — internal signal delivery */
@@ -4389,70 +4439,66 @@ s32 cellSpursQueueAttachLv2EventQueue(u64 queue_ea)
     return CELL_OK;
 }
 
-/* _cellSpursLFQueueInitialize(void* pTasksetOrSpurs, CellSpursLFQueue* pQueue,
- *      const void* buffer, u32 size, u32 depth, u32 direction)
+/* ---- LFQueue ---------------------------------------------------------------
  *
- * This one CANNOT be a stub, because the consumer is recompiled SPU code that
- * reads the queue out of main memory itself. Disassembling image 1 around the
- * task's WAIT_SIGNAL call site (LS 0x12B80) shows the real protocol: it builds
- * a 128-byte line at LS 0x80 and commits it with
+ * The other end of this queue is a title's own SPU task, which edits the
+ * queue's 128-byte line with GETLLAR/PUTLLC, so the line itself is the
+ * interface. This layout is read from both halves of the pop in Starhawk's
+ * decompression task (SPU image at EA 0xD67F00: LS 0x9CD8 takes a slot, LS
+ * 0xA168 gives it back). Big-endian:
  *
- *   wrch MFC_LSA,0x80 / MFC_EAH / MFC_EAL / MFC_Size,128 / MFC_Cmd,0xB4 (PUTLLC)
- *   rdch MFC_RdAtomicStat ; brnz -> retry
+ *   0x00 u16 pops done      0x02 u16 pops done beyond a gap (top bit = next)
+ *   0x06 u16 next slot to pop
+ *   0x08 u16 pushes done    0x0A u16 pushes done beyond a gap
+ *   0x0E u16 next slot to push
+ *   0x10 u32 entry size     0x14 u32 depth     0x18 u64 buffer, + 1 if ANY2ANY
+ *   0x20 event ports        0x24 u32 direction 0x2C u32 set up
+ *   0x30 u16 counters of the tasks asleep on an empty queue
+ *   0x32 u16[15] their ids, (workload id << 8) | task id
+ *   0x50 the same for pushers asleep on a full queue
+ *   0x70 u64 owner: a taskset, or the SPURS instance + 1
  *
- * i.e. a GETLLAR/PUTLLC lock-line atomic on the queue's own cache line. So the
- * bytes in guest memory ARE the interface, and they have to be the real
- * big-endian CellSyncLFQueue: one 128-byte, 128-aligned line.
- *
- *   0x00 pop1     0x10 size     0x18 buffer(u64)  0x24 direction  0x2C init
- *   0x08 push1    0x14 depth    0x20 bs[4]        0x28 v1         0x70 eaSignal
- *
- * The title's own call corroborates the size: it passes q=0x4059FD00 with
- * buffer=0x4059FD80, exactly 128 bytes later.
- *
- * NOTE: libs/sync/cellSync.c has a CellSyncLFQueue too, but that one is a
- * HOST-native struct (atomic_uint, a 64-bit host buffer pointer). It is fine
- * for a queue both of whose ends are HLE, and completely wrong here -- writing
- * it into guest memory would hand the SPU a host pointer where a 32-bit big-
- * endian EA belongs. Hence a separate, guest-accurate initializer rather than
- * delegating to it.
- *
- * What is set here is only what the arguments determine outright: size, depth,
- * buffer, direction, and the init flag, over a zeroed line (the documented
- * empty state). The bs[]/v1 slot state machine is left zero -- see PROGRESS.md;
- * it is not guessed at. */
+ * Slots count modulo twice the depth. The counters are 5 bits each, modulo 30:
+ * read << 10 | resumed << 5 | written. An ANY2ANY queue keeps them at 0x04 and
+ * 0x0C. (cellSpursQueue is a different line, with its depth at 0x0C; the host
+ * struct in libs/sync/cellSync.c is a third thing.) */
+enum {
+    LFQ_POP_DONE = 0x00, LFQ_ANY_SLEEPERS = 0x04, LFQ_PUSH_DONE = 0x08, LFQ_PUSH_GAPS = 0x0A,
+    LFQ_PUSH_NEXT = 0x0E, LFQ_SIZE = 0x10, LFQ_DEPTH = 0x14, LFQ_BUFFER = 0x18, LFQ_PORTS = 0x20,
+    LFQ_DIRECTION = 0x24, LFQ_V1 = 0x28, LFQ_INIT = 0x2C, LFQ_SLEEPERS = 0x30, LFQ_SLEEPER_IDS = 0x32,
+    LFQ_PUSH_SLEEPERS = 0x50, LFQ_OWNER = 0x70,
+    LFQ_PPU2SPU = 2, LFQ_ANY2ANY = 3, LFQ_INIT_DONE = 2
+};
+
 s32 _cellSpursLFQueueInitialize(u64 owner_ea, u64 queue_ea, u64 buffer_ea,
                                 u32 size, u32 depth, u32 direction)
 {
     if (!queue_ea || !buffer_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    if (!size || !depth)         return CELL_SPURS_TASK_ERROR_INVAL;
+    if (!size || size > 0x4000u || (size & 15u) || !depth || depth > 0x7FFFu || direction > LFQ_ANY2ANY)
+        return CELL_SPURS_TASK_ERROR_INVAL;
+    if ((queue_ea & 127u) || (buffer_ea & 15u)) return CELL_SPURS_TASK_ERROR_ALIGN;
 
-    uint32_t q = (uint32_t)queue_ea;
+    const uint32_t q = (uint32_t)queue_ea;
+    const int any = direction == LFQ_ANY2ANY;
     for (uint32_t o = 0; o < 128; o += 4) vm_write32(q + o, 0);
-
-    /* W3 at +0x0C is the ring modulus the consumer reduces indices by: the
-     * empty test is (W1-W0) mod 2*W3 and the buffer slot is index mod W3
-     * (derived at 0x12914..0x129B8). Leaving it zero degenerated both and made
-     * the queue look permanently empty no matter what a producer wrote. */
-    vm_write32(q + 0x0C, depth);
-    vm_write32(q + 0x10, size);
-    vm_write32(q + 0x14, depth);
-    vm_write64(q + 0x18, (u64)(uint32_t)buffer_ea);   /* bcptr<void,u64> */
-    /* NOT direction at +0x24 and NOT init at +0x2C. Both sit inside the
-     * 16-byte group at +0x20..+0x2F that the consumer owns and shifts wholesale
-     * (shlqbyi <group>,1 at 0x12A0C). The trace shows the two values we used to
-     * write there marching through it one byte per dequeue --
-     *   +0x24: 00000002 -> 00000200 -> 00020000 -> 02000000
-     *   +0x2C: 00000001 -> 00000100 -> 00010000 -> 01000000
-     * -- i.e. we were feeding garbage into the SPU's own state every cycle.
-     * Whatever holds direction/init, it is not these offsets. */                          /* init: constructed */
-    vm_write64(q + 0x70, (u64)(uint32_t)owner_ea);    /* eaSignal <- taskset/spurs */
+    vm_write32(q + LFQ_SIZE, size);
+    vm_write32(q + LFQ_DEPTH, depth);
+    vm_write64(q + LFQ_BUFFER, (u64)((uint32_t)buffer_ea | (any ? 1u : 0u)));
+    vm_write32(q + LFQ_PORTS, any ? 0xFFFF0000u : 0xFFFFFFFFu);   /* none attached */
+    vm_write32(q + LFQ_DIRECTION, direction);
+    vm_write64(q + LFQ_OWNER, (u64)(uint32_t)owner_ea);
+    if (any) {
+        vm_write32(q + LFQ_V1, 0xFFFFFFFFu);
+        vm_write16(q + LFQ_SLEEPERS, 0xFFFFu);
+        vm_write16(q + LFQ_PUSH_SLEEPERS, 0xFFFFu);
+    }
+    vm_write32(q + LFQ_INIT, LFQ_INIT_DONE);
 
     memset(vm_base + (uint32_t)buffer_ea, 0, (size_t)size * depth);
 
     static int _n = 0;
     if (PS3_LOG_FIRST(_n, 8))
-        printf("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u) -> BE line written\n",
+        printf("[cellSpurs] _LFQueueInitialize(owner=0x%08X q=0x%08X buf=0x%08X size=%u depth=%u dir=%u)\n",
                (u32)owner_ea, (u32)queue_ea, (u32)buffer_ea, size, depth, direction);
     return CELL_OK;
 }
@@ -4464,132 +4510,59 @@ s32 cellSpursLFQueueAttachLv2EventQueue(u64 queue_ea)
     return CELL_OK;
 }
 
-/* Big-endian guest reads/writes for use strictly under spu_lockline_lock().
- * Do NOT call vm_read/vm_write helpers while holding spu_lockline_lock() since
- * the lock is non-recursive and vm_write takes it on reserved lines. */
-static inline u16 lfq_r16(uint32_t ea)
+/* _cellSpursLFQueuePushBody(queue, entry, isBlocking) */
+s32 _cellSpursLFQueuePushBody(u32 queue_ea, u32 entry_ea, u32 isBlocking)
 {
-    const uint8_t* p = vm_base + ea;
-    return (u16)(((u16)p[0] << 8) | (u16)p[1]);
-}
+    if (!queue_ea || !entry_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+    if ((queue_ea & 127u) || (entry_ea & 15u)) return CELL_SPURS_TASK_ERROR_ALIGN;
+    const u32 q = queue_ea, direction = vm_read32(q + LFQ_DIRECTION);
+    if (vm_read32(q + LFQ_INIT) != LFQ_INIT_DONE) return CELL_SPURS_TASK_ERROR_STAT;
+    if (direction != LFQ_PPU2SPU && direction != LFQ_ANY2ANY) return CELL_SPURS_TASK_ERROR_PERM;
+    const u32 size = vm_read32(q + LFQ_SIZE), depth = vm_read32(q + LFQ_DEPTH), span = depth * 2u;
+    const u32 buffer = vm_read32(q + LFQ_BUFFER + 4) & ~1u, owner = vm_read32(q + LFQ_OWNER + 4);
+    const u32 counters = q + (direction == LFQ_ANY2ANY ? LFQ_ANY_SLEEPERS : LFQ_SLEEPERS);
 
-static inline u32 lfq_r32(uint32_t ea)
-{
-    const uint8_t* p = vm_base + ea;
-    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
-}
-
-static inline u64 lfq_r64(uint32_t ea)
-{
-    return ((u64)lfq_r32(ea) << 32) | (u64)lfq_r32(ea + 4u);
-}
-
-static inline void lfq_w16(uint32_t ea, u16 v)
-{
-    uint8_t* p = vm_base + ea;
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-/* SDK ABI: _cellSpursLFQueuePushBody(CellSpursLFQueue* queue, const void* buffer,
- *                                    unsigned int isBlocking)
- * Takes raw 32-bit guest EAs (queue_ea, buffer_ea) per project ABI. */
-s32 _cellSpursLFQueuePushBody(u32 queue_ea, u32 buffer_ea, u32 isBlocking)
-{
-    if (!queue_ea || !buffer_ea || !vm_base)
-        return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-    if (queue_ea & 0x7Fu)
-        return CELL_SPURS_TASK_ERROR_ALIGN;
-
-    u32 sz = 0, dep = 0, buf = 0;
-    u64 ea_sig = 0;
-    int32_t mod = 0, cur = 0, nxt = 0;
-    uint32_t slot = 0, waiters = 0;
-    int woke = -1;
-
-    for (int spins = 0;; ++spins) {
+    /* Until there is a free slot, and no more unfinished pushes than the 16
+     * bits at LFQ_PUSH_GAPS can track.
+     * ponytail: a full queue is polled. The console sleeps on the event queue
+     * cellSpursLFQueueAttachLv2EventQueue makes; do that if a title spends time here. */
+    u32 next, unfinished;
+    for (;;) {
         spu_lockline_lock();
-
-        sz     = lfq_r32(queue_ea + 0x10);
-        dep    = lfq_r32(queue_ea + 0x14);
-        buf    = (u32)lfq_r64(queue_ea + 0x18);
-        ea_sig = lfq_r64(queue_ea + 0x70);
-
-        if (sz == 0 || dep == 0 || buf == 0) {
-            spu_lockline_unlock();
-            return CELL_SPURS_TASK_ERROR_INVAL;
-        }
-
-        mod = (int32_t)lfq_r32(queue_ea + 0x0C);
-        if (mod <= 0) mod = (int32_t)dep;
-
-        int32_t pop   = (int32_t)(int16_t)lfq_r16(queue_ea + 0x06); /* W1 low16: consumer pop */
-        int32_t tail  = (int32_t)(int16_t)lfq_r16(queue_ea + 0x08); /* W2: producer push */
-        int32_t nsync = (pop < 0) ? ~pop : pop;
-        cur = (tail < 0) ? ~tail : tail;
-        uint32_t occ = (uint32_t)((cur >= nsync) ? (cur - nsync) : (cur + 2 * mod - nsync));
-
-        if (occ < dep) {
-            slot = (uint32_t)(cur % mod);
-            nxt  = (cur + 1) % (2 * mod);
-
-            /* Copy payload from guest buffer EA into ring slot before publishing index. */
-            memcpy(vm_base + buf + (size_t)slot * sz, vm_base + buffer_ea, sz);
-
-            /* Publish producer index to the 128-byte lock line under spu_lockline_lock()
-             * and invalidate any SPU GETLLAR reservation on this line atomically. */
-            lfq_w16(queue_ea + 0x08, (u16)nxt);
-            lfq_w16(queue_ea + 0x0A, (u16)nxt);
-
-            /* +0x70 encodes (spurs | 1) when bit 0 is set, or a taskset EA otherwise. */
-            u32 taskset_ea = (ea_sig && !(ea_sig & 1ull)) ? (u32)ea_sig : 0u;
-            if (taskset_ea) {
-                uint8_t* qp = vm_base + queue_ea;
-                waiters = qp[0x20];
-                if (waiters > 0 && waiters <= 3) {
-                    woke = qp[0x21];
-                    qp[0x21] = qp[0x22];
-                    qp[0x22] = qp[0x23];
-                    qp[0x23] = 0;
-                    qp[0x20] = (uint8_t)(waiters - 1);
-                }
-            }
-
-            if (spu_coh_is_reserved(queue_ea & ~127u))
-                spu_coh_notify_write(queue_ea & ~127u);
-            spu_lockline_unlock();
-
-            /* Wake outside lockline lock: only signal targeted taskset waiters when
-             * +0x70 is a taskset EA (never blindly signal tasks 0 and 1 or spurs|1). */
-            if (taskset_ea) {
-                extern int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj);
-                if (woke >= 0)
-                    spu_taskset_signal_task(taskset_ea, (uint32_t)woke);
-                else
-                    spu_taskset_signal_parked_obj(taskset_ea, queue_ea);
-            }
-            break;
-        }
-
+        next = ef_r16(q + LFQ_PUSH_NEXT);
+        unfinished = (next + span - ef_r16(q + LFQ_PUSH_DONE)) % span;
+        if ((next + span - ef_r16(q + LFQ_POP_DONE)) % span < depth && unfinished < 16u) break;
         spu_lockline_unlock();
-        if (!isBlocking)
-            return CELL_SPURS_TASK_ERROR_BUSY;
-        if (spins >= 200) {
+        if (!isBlocking) return CELL_SPURS_TASK_ERROR_AGAIN;
 #ifdef _WIN32
-            Sleep(1);
+        Sleep(1);
 #else
-            usleep(1000);
+        usleep(200);
 #endif
-            spins = 0;
-        }
     }
 
-    static int _n = 0;
-    if (PS3_LOG_FIRST(_n, 20)) {
-        printf("[cellSpurs] _cellSpursLFQueuePushBody#%d q=0x%08X slot=%u (cur=%d->%d) "
-               "buf=0x%08X size=%u depth=%u waiters=%u woke=%d sig=0x%08X\n",
-               _n, queue_ea, slot, cur, nxt, buf + slot * sz, sz, dep,
-               waiters, woke, (u32)ea_sig);
+    /* Take the slot, fill it and finish it in one step under the line lock, so
+     * no SPU can see it half done. An SPU task pushing to an ANY2ANY queue may
+     * still hold an earlier slot: then ours waits beyond the gap. */
+    memcpy(vm_base + buffer + (next % depth) * size, vm_base + entry_ea, size);
+    ef_w16(q + LFQ_PUSH_NEXT, (u16)((next + 1u) % span));
+    u32 done = ef_r16(q + LFQ_PUSH_DONE), gaps = ef_r16(q + LFQ_PUSH_GAPS) | (0x8000u >> unfinished);
+    u32 ring = ef_r16(counters), read = (ring >> 10) & 31u, wake = 0;
+    u16 ids[16];
+    for (; gaps & 0x8000u; gaps = (gaps << 1) & 0xFFFFu) {
+        done = (done + 1u) % span;
+        if (read != (ring & 31u)) {   /* one sleeper for each finished push */
+            ids[wake++] = ef_r16(q + LFQ_SLEEPER_IDS + 2u * (read % 15u));
+            read = (read + 1u) % 30u;
+        }
     }
+    ef_w16(q + LFQ_PUSH_DONE, (u16)done);
+    ef_w16(q + LFQ_PUSH_GAPS, (u16)gaps);
+    ef_w16(counters, (u16)((ring & 0x83FFu) | (read << 10)));
+    ef_line_end(q);   /* before signalling: signal_task takes its own locks */
+
+    for (u32 i = 0; i < wake; i++)
+        spu_taskset_signal_task(owner & 15u ? spurs_sleeper_taskset(owner & ~15u, ids[i] >> 8) : owner,
+                                ids[i] & 0xFFu);
     return CELL_OK;
 }
