@@ -278,11 +278,12 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
                                  uint64_t a5, uint64_t a6, uint64_t a7)
 { ppu_guest_call(opd, a0, a1, a2, a3, a4, a5, a6, a7); }
 
-/* RSX present backend. D3D12 on Windows, Metal on Apple, and the null
- * backend's headless software path anywhere else -- the same selection
- * runtime/host/host_posix.c makes, so the ticker below is backend-agnostic
- * and a POSIX host gets a frame clock instead of no clock at all. */
-#if defined(_WIN32)
+/* RSX present backend. D3D12 on Windows, Metal on Apple, Vulkan when the
+ * runtime was built with it (PS3RECOMP_RSX_VULKAN), and the null backend's
+ * headless software path anywhere else -- the selection the project template
+ * makes, so the ticker below is backend-agnostic and a POSIX host gets a frame
+ * clock instead of no clock at all. */
+#if defined(_WIN32) && !defined(PS3RECOMP_RSX_VULKAN)
 extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_d3d12_backend_present(void);
 extern "C" int  rsx_d3d12_backend_pump_messages(void);
@@ -296,6 +297,13 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
 #  define rsx_backend_init    rsx_metal_backend_init
 #  define rsx_backend_present rsx_metal_backend_present
 #  define rsx_backend_pump    rsx_metal_backend_pump_messages
+#elif defined(PS3RECOMP_RSX_VULKAN)
+extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
+extern "C" void rsx_vulkan_backend_present(void);
+extern "C" int  rsx_vulkan_backend_pump_messages(void);
+#  define rsx_backend_init    rsx_vulkan_backend_init
+#  define rsx_backend_present rsx_vulkan_backend_present
+#  define rsx_backend_pump    rsx_vulkan_backend_pump_messages
 #else
 extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" void rsx_null_backend_present(void);
