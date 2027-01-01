@@ -111,7 +111,6 @@ int main(int argc, char **argv)
             continue;
         ++handled;
         if (profile == 7003) {
-            unsigned branch_mask = 0, branch_ids[32], nb = 0;
             for (unsigned i = 0; i < size; i += 4) {
                 code[i] = p[ucode + i + 3];
                 code[i + 1] = p[ucode + i + 2];
@@ -124,35 +123,16 @@ int main(int argc, char **argv)
                 continue;
             }
             size = instructions * 16;
-            for (unsigned i = 0; i < size; i += 16) {
-                unsigned op = (le32(code + i + 4) >> 27) & 31;
-                if (op == 17 || op == 18)
-                    branch_mask |= 1u << ((le32(code + i + 12) >> 23) & 31);
-            }
-            for (unsigned i = 0; i < 32; i++)
-                if (branch_mask & (1u << i))
-                    branch_ids[nb++] = i;
-            /* Bound exponential work. Such programs still compile on runtime demand. */
-            if (nb > 8) {
-                ++skipped;
+            /* One text serves every value of the branch bits (rsx_vp_decompiler.h). */
+            if (rsx_vp_decompile(code, size, text, sizeof text) <= 0) {
+                ++failed;
                 continue;
             }
-            for (unsigned combination = 0; combination < (1u << nb); combination++) {
-                unsigned bits = 0;
-                for (unsigned i = 0; i < nb; i++)
-                    if (combination & (1u << i))
-                        bits |= 1u << branch_ids[i];
-                rsx_vp_set_branch_bits(bits);
-                if (rsx_vp_decompile(code, size, text, sizeof text) <= 0) {
-                    ++failed;
-                    continue;
-                }
-                prepare(text, "vs_5_0");
+            prepare(text, "vs_5_0");
 #ifdef RSX_D3D12_PULL_SHADER_H
-                if (pull_on() && pull_patch(text, sizeof text))
-                    prepare(text, "vs_5_0");
+            if (pull_on() && pull_patch(text, sizeof text))
+                prepare(text, "vs_5_0");
 #endif
-            }
         } else {
             unsigned ctrl = (p[program + 19] ? 0 : 0x40) | (p[program + 20] ? 0xe : 0);
             /* The parser has validated the complete microcode range. */
