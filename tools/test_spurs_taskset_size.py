@@ -28,7 +28,7 @@ static uint32_t registered_taskset2;
 void spu_taskset2_lock(void) {}
 void spu_taskset2_unlock(void) {}
 int spu_taskset2_known(uint32_t ea) { return registered_taskset2==ea; }
-int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+int spu_taskset2_register_notify(uint32_t ea, spu_task2_flag_notify notify)
 { (void)notify; assert(!registered_taskset2); registered_taskset2=ea; return 1; }
 int spu_taskset2_release(uint32_t ea)
 { assert(registered_taskset2==ea); registered_taskset2=0; return 1; }

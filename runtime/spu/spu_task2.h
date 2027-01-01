@@ -11,7 +11,8 @@ size_t spu_task2_image_size(const uint8_t* image, size_t available);
 void spu_taskset2_lock(void);
 void spu_taskset2_unlock(void);
 typedef int64_t (*spu_task2_flag_notify)(uint32_t, uint64_t);
-int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify);
+int spu_taskset2_register_notify(uint32_t ea, spu_task2_flag_notify notify);
+void spu_taskset2_register(uint32_t ea);   /* ports declare and call this one themselves: keep its signature */
 int spu_taskset2_known(uint32_t ea);
 int spu_taskset2_busy(uint32_t ea, uint32_t task);
 int spu_taskset2_release(uint32_t ea);

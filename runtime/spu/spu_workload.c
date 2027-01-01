@@ -666,11 +666,13 @@ static int task2_reserve(uint32_t ea, uint32_t task)
 }
 int spu_taskset2_known(uint32_t ea)
 {
+    /* Runs after every successful PUTLLC on every SPU: no lock while no Task2 set exists. */
+    if (!__atomic_load_n(&s_task2_sets, __ATOMIC_ACQUIRE)) return 0;
     spu_taskset2_lock(); int found = task2_find(ea) != NULL;
     spu_taskset2_unlock(); return found;
 }
 #if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
-int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+int spu_taskset2_register_notify(uint32_t ea, spu_task2_flag_notify notify)
 {
     spu_taskset2_lock();
     int ok = task2_find(ea) == NULL;
@@ -691,7 +693,7 @@ static int legacy_taskset2(uint32_t ea)
     return 0;
 }
 
-int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
+int spu_taskset2_register_notify(uint32_t ea, spu_task2_flag_notify notify)
 {
     (void)notify;
     spu_taskset2_lock();
@@ -704,6 +706,7 @@ int spu_taskset2_register(uint32_t ea, spu_task2_flag_notify notify)
     return ok;
 }
 #endif
+void spu_taskset2_register(uint32_t ea) { (void)spu_taskset2_register_notify(ea, NULL); }
 int spu_taskset2_busy(uint32_t ea, uint32_t task)
 {
     spu_taskset2_lock(); task2_set* s = task2_find(ea); int busy = 0;

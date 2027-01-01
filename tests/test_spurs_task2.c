@@ -478,6 +478,8 @@ static void lifecycle_tests(void)
     CloseHandle(simple_gate);
     puts("PASS: Taskset2 512-byte attribute ABI, event allocation rollback and 40 full create/run/join/destroy cycles");
 }
+static DWORD WINAPI putllc_thread(void* p)
+{ extern void spu_taskset_line_committed(uint32_t); (void)p; spu_taskset_line_committed(0x5000); return 0; }
 int main(int argc, char** argv)
 {
     (void)argv;
@@ -492,8 +494,13 @@ int main(int argc, char** argv)
     spu_taskset2_set_exit(0x1000, 0, 1, 0x12345678);
     assert(vm_read32(0x2988) == 0x12345678 && vm_base[0x298F] == 2);
     assert((u32)cellSpursCreateTask2WithBinInfo(0x1000,0,0,0,0,0,0) == CELL_SPURS_TASK_ERROR_NOSYS);
-    assert((u32)cellSpursJoinTask2(0x1000,0,0) == CELL_SPURS_TASK_ERROR_NOSYS);
-    assert((u32)cellSpursDestroyTaskset2(0x1000) == CELL_SPURS_TASK_ERROR_NOSYS);
+    assert(cellSpursJoinTask2(0x1000,0,0) == CELL_OK);
+    assert(cellSpursDestroyTaskset2(0x1000) == CELL_OK);
+    /* No Task2 set exists, so an SPU's PUTLLC must not wait for the Task2 lock. */
+    spu_taskset2_lock();
+    HANDLE putllc = CreateThread(NULL, 0, putllc_thread, NULL, 0, NULL);
+    assert(putllc && WaitForSingleObject(putllc, 5000) == WAIT_OBJECT_0);
+    spu_taskset2_unlock(); CloseHandle(putllc);
     free(vm_base);
     return 0;
 #endif

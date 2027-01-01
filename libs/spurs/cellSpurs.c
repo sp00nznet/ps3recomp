@@ -1159,7 +1159,7 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
     if (spu_taskset2_known((u32)ea)) { spu_taskset2_unlock(); return CELL_SPURS_TASK_ERROR_BUSY; }
     extern int64_t sys_event_flag_set_host(uint32_t, uint64_t);
     uint8_t* saved = malloc(SPURS_TASKSET2_SIZE);
-    if (!saved || !spu_taskset2_register((u32)ea, sys_event_flag_set_host)) {
+    if (!saved || !spu_taskset2_register_notify((u32)ea, sys_event_flag_set_host)) {
         free(saved); spu_taskset2_unlock(); return CELL_SPURS_TASK_ERROR_NOMEM;
     }
     memcpy(saved, vm_base + (u32)ea, SPURS_TASKSET2_SIZE);
@@ -1198,7 +1198,7 @@ s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, u64 att
         /* Only a Taskset2 has the task exit-code array (+0x1980) that the SPU
          * side of cellSpursJoinTask2 reads; the runtime fills it on task exit
          * for the tasksets registered here. */
-        spu_taskset2_register(ts_ea, NULL);
+        spu_taskset2_register(ts_ea);
         /* A Taskset2 also carries two lv2 event flags (ids at +0x1898 and
          * +0x189C), and the SPU task library refuses to create a task in a
          * taskset whose flags are 0 (CELL_SPURS_TASK_ERROR_PERM). God of War:
@@ -1474,7 +1474,7 @@ s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
 #endif
     return rc;
 #else
-    return CELL_SPURS_TASK_ERROR_NOSYS;
+    return CELL_OK;   /* what titles got while this was an unresolved import */
 #endif
 }
 
@@ -1513,7 +1513,7 @@ s32 cellSpursDestroyTaskset2(u64 taskset_ea)
     }
     spu_taskset2_unlock(); return rc;
 #else
-    return CELL_SPURS_TASK_ERROR_NOSYS;
+    return CELL_OK;   /* what titles got while this was an unresolved import */
 #endif
 }
 
