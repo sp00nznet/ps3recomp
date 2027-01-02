@@ -3068,9 +3068,11 @@ static void spu_indirect_branch_full(spu_context* ctx)
         for (int i = 0; i < n_seen; i++) if (seen[i] == ctx->pc) { known = 1; break; }
         if (!known && n_seen < 16) {
             seen[n_seen++] = ctx->pc;
-            fprintf(stderr, "[spu] img=%d branched into unlifted LS 0x%05X "
-                    "(lr=0x%05X) -- ending the job\n",
-                    ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+            fprintf(stderr, "[spu] img=%d branched into unlifted LS 0x%05X (lr=0x%05X)%s\n",
+                    ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
+                    getenv("SPU_INTERP_UNLIFTED") ? "" :
+                    " -- ending the job. If the title loads this code itself (a firmware codec, a plugin), "
+                    "SPU_INTERP_UNLIFTED=1 runs it in the interpreter");
             { fprintf(stderr, "      last dispatched PCs (oldest first):");
               for (unsigned q = 0; q < 8; q++) {
                   unsigned idx = (g_spu_pch_n + q) & 7u;
