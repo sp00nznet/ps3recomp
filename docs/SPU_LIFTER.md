@@ -24,7 +24,9 @@ Related pieces:
   ([SPU_INTERPRETER_LIFTED_HANDOFF.md](SPU_INTERPRETER_LIFTED_HANDOFF.md)).
 - `tools/lift_jobmods.py --merge-chunks` (PR #386) passes `--merge-chunks` to
   `spu_lifter.py`: each run of chunks between call targets becomes one C
-  function with gotos instead of chunks linked by trampolines.
+  function with gotos instead of chunks linked by trampolines. A computed jump
+  (`bi $rN`) stays inside too, through a switch, when its target is a chunk of
+  the function whose address the image holds as a constant.
 - `SPU_INTERP_STATS=<seconds>` (PR #394) is read in `runtime/spu/spu_interp.c`
   (`getenv`, about line 454). While set, the interpreter reports how much SPU
   code runs interpreted, by image and 1 KB page of local store.

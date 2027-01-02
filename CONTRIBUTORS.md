@@ -876,6 +876,10 @@ capability in it.
   branched programs, and X16 and DDX/DDY are handled (#635). PPU: per-thread
   caches for HLE NID lookups, profiler breadcrumbs and indirect-call targets,
   and exact VMX converts (#634).
+- **v0.23.0: `SPU_FLOAT_RZ=1` on x86** (#632, taken in with #989). SPU single
+  precision runs as host instructions at round toward zero, with the results of
+  the exact path, as @tekulvw's #479 does it on ARM. Also their SSE4.1 quadword
+  shifts.
 
 ### MaChInEgUn3 — [@MaChInEgUn3](https://github.com/MaChInEgUn3)
 First release here, 5 PRs in **v0.18.0**.
@@ -1222,6 +1226,21 @@ while bringing *Tokyo Jungle* to the Steam Deck.
 - `vperm` lifts to two `pshufb` on SSSE3 hosts (#975).
 - `PS3_MODS_ROOT` reads replacement files from a mods folder (#980), and a port
   can hook trophy unlocks to draw its own pop-up (#976).
+- **v0.23.0, 5 PRs for the draw engine and Vulkan.** Converted vertices stay in a
+  block the GPU keeps (#985). A draw copies only the vertex constant rows its
+  program names, and draws with the same textures share a descriptor set (#986).
+  A render target honours the surface clip's origin (#987), and a depth-only pass
+  no longer claims the surface at a leftover colour address (#990). Optional FXAA
+  on the displayed picture (#988). Each comes with a test.
+  Three more commits come from #938 and #978: depth and shadow maps read as colour
+  are converted on the GPU, released images wait for the open batch instead of
+  ending it, and `PS3RECOMP_VK_KICK=1` submits without waiting.
+
+### Deftones565 — [@Deftones565](https://github.com/Deftones565)
+- **Vulkan, v0.23.0**: handing recorded draws to the GPU without waiting for them
+  is patch 0080 of their
+  [Tokyojunglevulkan](https://github.com/Deftones565/Tokyojunglevulkan) (MIT),
+  which *@kannibalk1w1* rewrote for the toolkit's backend.
 
 ### arithon-f — [@arithon-f](https://github.com/arithon-f)
 First release here, 3 PRs in **v0.22.0**.
@@ -1252,6 +1271,16 @@ First release here, 1 PR in **v0.22.0**.
 First release here, 1 PR in **v0.22.0**.
 - **A SPURS task is told which task it is by the dispatch that runs it**, not by
   globals that two dispatches could overwrite (#848).
+- **v0.23.0: *Twisted Metal* in game on Windows.** #870 and thirteen more commits
+  from their fork. A match now draws whole, correctly lit frames on the D3D12
+  live renderer.
+  - D3D12 live: the depth bounds test, shadow maps read from the depth buffer with
+    the hardware comparison, colour target selectors 0 and 2, packed reads of
+    depth and float surfaces, NV3089 copies that go through guest memory, and
+    fewer feedback copies.
+  - GCM: a semaphore acquire that waits in place, hooks that let a title hold the
+    walker or a copy until its SPU jobs are done (#870), and two ways to present
+    every flip.
 
 ### ksknsjekss-netizen — [@ksknsjekss-netizen](https://github.com/ksknsjekss-netizen)
 - **Issues #875 and #876**: a fixed memory size from lv2 syscall 352 and a wrong
