@@ -176,19 +176,12 @@ name    = "youdontknowjack"
 dir     = "../ps3games/youdontknowjack/project"
 cmd     = ["build-gate/ydkj_boot", "input/EBOOT.elf"]
 timeout = 90
-# expect = "any" for the same reason Tokyo Jungle has it: the terminal state is a
-# coin flip while the RUN is stable. This title reaches 118 milestone keys ending
-# at rsx:draw_arrays whether it survives to the timeout or exits 0xC0000005 --
-# identical streams either way. It boots fully and starts drawing, then hits a
-# late race maybe half the time.
+# PS3_DEV_FLASH: FMOD loads the console's MP3 decoder from the firmware and
+# never leaves the legal screen without it. The folder is the one RPCS3 makes
+# when it installs a firmware; any other dev_flash will do.
 #
-# The race only appears at full speed: with stdout/stderr on DEVNULL it exits
-# 0xC0000005 in roughly one run of two, and with them redirected to a FILE it
-# survived five for five. Writing the log is enough to hide it -- the inverse of
-# the usual problem, where logging hides bugs by slowing the guest down.
-#
-# So the crash is real and worth fixing, but asserting the exit code here only
-# tests which side of the coin landed. The milestones are what carry the signal.
-expect  = "any"
-env     = { PS3_VFS_ROOT = "input" }
+# This was expect = "any" for a crash (0xC0000005) in one quiet run of two. With
+# the 2027-01 lift none of six such runs ended before the timeout.
+expect  = "timeout"
+env     = { PS3_VFS_ROOT = "input", PS3_DEV_FLASH = "../../../tools/rpcs3/dev_flash" }
 render_env = { RSX_LIVE_DRAW = "1" }
