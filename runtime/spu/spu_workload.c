@@ -1548,9 +1548,10 @@ void spu_taskset_round_drop(uint32_t taskset_ea, uint32_t taskId)
         if (s_round[i] == key) s_round[i] = 0;
 }
 
-/* How many round tasks are busy: out of WAIT_SIGNAL, or parked with their
- * signal bit set (woken, not yet running: the bit is cleared after the wait
- * returns). The first busy one is returned in *taskset_ea / *taskId.
+/* How many round tasks are busy: out of WAIT_SIGNAL (a signalled task leaves
+ * the parked table with its bit, before its host thread runs), or parked with
+ * a signal bit not taken yet. The first busy one is returned in *taskset_ea /
+ * *taskId.
  * GCM_REPORT_SPU_HOLD_MS holds the RSX's next report while this is non-zero. */
 int spu_taskset_round_busy(uint32_t* taskset_ea, uint32_t* taskId)
 {
@@ -1679,7 +1680,7 @@ int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
     return n;
 }
 
-/* Set or clear a task's bit in the guest `signalled` bitset from a host thread.
+/* Set a task's bit in the guest `signalled` bitset from a host thread.
  *
  * SPU tasks update this same line with GETLLAR/PUTLLC (a task signalling
  * another, or a barrier releasing its waiters), and those commits are
@@ -1691,7 +1692,7 @@ int spu_taskset_signal_parked_obj(uint32_t taskset_ea, uint32_t wait_obj)
  * before, task 4 slept forever and the frame label stopped advancing after two
  * frames. Do the whole read-modify-write under the lock, as a PPU atomic would,
  * and drop every reservation on the line. */
-static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
+static void spu_signalled_set(uint32_t taskset_ea, uint32_t taskId)
 {
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
@@ -1704,18 +1705,14 @@ static void spu_signalled_update(uint32_t taskset_ea, uint32_t taskId, int set)
     uint8_t* p = vm_base + word;
     spu_lockline_lock();
     uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-    v = set ? (v | mask) : (v & ~mask);
+    v |= mask;
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
     spu_coh_notify_write(word);
     spu_lockline_unlock();
 }
 
-/* Wake WAIT_SIGNAL sleepers when the signalled line is written, including by
- * guest SPU/PPU atomics that bypass spu_taskset_signal_task. Coherence calls
- * this with lock-line held; the guest bit remains the only predicate. */
-static void spu_taskset_wake_written(void* opaque)
+static void spu_taskset_wake_all(void)
 {
-    (void)opaque;
 #ifdef _WIN32
     AcquireSRWLockExclusive(&s_sig_lock);
     WakeAllConditionVariable(&s_sig_cv);
@@ -1727,14 +1724,70 @@ static void spu_taskset_wake_written(void* opaque)
 #endif
 }
 
+/* A task in WAIT_SIGNAL. Its signal is taken -- the guest bit cleared -- by the
+ * write that sets it, under the lock-line lock, and not by the waiter once its
+ * host thread runs again. The console's policy module takes it within
+ * microseconds; a host thread can wait tens of milliseconds for a core, and a
+ * second signal sent in that time found the bit still set and went down with
+ * the first. Twisted Metal's post-FX tasks leave their last barrier by one
+ * signal and start the next frame by another: once in some thousand frames a
+ * task lost its start, the five others waited for it at the next barrier, and
+ * the frame label stopped. */
+typedef struct {
+    uint32_t taskset, task;
+    volatile int taken;
+} spu_sig_waiter;
+
+/* Lock-line lock held. 1 when this call took the signal. */
+static int spu_sig_take(spu_sig_waiter* w)
+{
+    extern uint8_t* vm_base;
+    uint8_t* p = vm_base + w->taskset + CSTS_SIGNALLED + w->task / 8u;
+    const uint8_t bit = (uint8_t)(0x80u >> (w->task % 8u));
+    if (w->taken || !(*p & bit)) return 0;
+    __atomic_fetch_and(p, (uint8_t)~bit, __ATOMIC_SEQ_CST);
+    spu_taskset_parked_del(w->taskset, w->task);
+    w->taken = 1;
+    return 1;
+}
+
+/* The signalled line was written, by whatever means: a host signal, or guest
+ * SPU/PPU atomics that bypass spu_taskset_signal_task. Coherence calls this
+ * with lock-line held, before it breaks the line's reservations. */
+static void spu_sig_written(void* opaque)
+{
+    if (spu_sig_take(opaque)) spu_taskset_wake_all();
+}
+
+/* Sleep for at most a second. 0 when it went by without a signal. */
+static int spu_sig_sleep(const spu_sig_waiter* w)
+{
+    int awake = 1;
+#define SPU_SIG_PENDING() (w->taken || spurs_bitset_test(w->taskset + CSTS_SIGNALLED, w->task))
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&s_sig_lock);
+    while (!SPU_SIG_PENDING() && awake)
+        awake = SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, 1000, 0);
+    ReleaseSRWLockExclusive(&s_sig_lock);
+#else
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
+    pthread_mutex_lock(&s_sig_lock);
+    while (!SPU_SIG_PENDING() && awake)
+        awake = pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) == 0;
+    pthread_mutex_unlock(&s_sig_lock);
+#endif
+#undef SPU_SIG_PENDING
+    return awake;
+}
+
 /* Deliver a signal to a task (callable from any PPU/host thread). */
 void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId)
 {
     if (!taskset_ea || taskId >= 128) return;
     /* Update before taking s_sig_lock: watched-line notifications run under
      * lock-line and take s_sig_lock, so lock-line must never nest inside it. */
-    spu_signalled_update(taskset_ea, taskId, 1);
-    spu_taskset_wake_written(NULL);
+    spu_signalled_set(taskset_ea, taskId);
+    spu_taskset_wake_all();
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
         fprintf(stderr, "[spu_workload] signal task %u (taskset 0x%08X)\n",
                 taskId, taskset_ea); fflush(stderr); }
@@ -1886,41 +1939,31 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
     /* Release the global SPU-serial lock while parked so another SPU task can
      * run (and possibly signal us); re-acquired before returning to resume. */
     spu_serial_release();
+    const uint32_t line = taskset_ea + CSTS_SIGNALLED;
+    spu_sig_waiter w = { taskset_ea, taskId, 0 };
     spu_coh_watch watch;
     spu_lockline_lock();
-    spu_coh_watch_add(&watch, taskset_ea + CSTS_SIGNALLED, spu_taskset_wake_written, NULL);
+    spu_coh_watch_add(&watch, line, spu_sig_written, &w);
+    if (spu_sig_take(&w)) spu_coh_notify_write(line);   /* sent before the wait */
     spu_lockline_unlock();
-#ifdef _WIN32
-    AcquireSRWLockExclusive(&s_sig_lock);
-    while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
-        if (!SleepConditionVariableSRW(&s_sig_cv, &s_sig_lock, 1000, 0)) {
+    while (!w.taken && !drained) {
+        if (!spu_sig_sleep(&w)) {
             static int _n = 0;
             if (++secs && _n < 16) { _n++;
                 fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
                         "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
-            if (drain && secs >= drain) { drained = 1; break; }
+            drained = drain && secs >= drain;
         }
+        if (w.taken) break;
+        /* A bit set by a store that notified nobody. */
+        spu_lockline_lock();
+        if (spu_sig_take(&w)) spu_coh_notify_write(line);
+        spu_lockline_unlock();
     }
-    ReleaseSRWLockExclusive(&s_sig_lock);
-#else
-    pthread_mutex_lock(&s_sig_lock);
-    while (!spurs_bitset_test(taskset_ea + CSTS_SIGNALLED, taskId)) {
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1;
-        if (pthread_cond_timedwait(&s_sig_cv, &s_sig_lock, &ts) != 0) {
-            static int _n = 0;
-            if (++secs && _n < 16) { _n++;
-                fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) sleeping "
-                        "%us in WAIT_SIGNAL\n", taskId, taskset_ea, secs); fflush(stderr); }
-            if (drain && secs >= drain) { drained = 1; break; }
-        }
-    }
-    pthread_mutex_unlock(&s_sig_lock);
-#endif
     spu_lockline_lock();
     spu_coh_watch_remove(&watch);
     spu_lockline_unlock();
-    /* Signals coalesce in the bit, so consuming it outside s_sig_lock loses none. */
-    if (!drained) spu_signalled_update(taskset_ea, taskId, 0);
+    if (w.taken) drained = 0;
     if (drained) { static int _d = 0; if (PS3_LOG_FIRST(_d, 24))
         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }

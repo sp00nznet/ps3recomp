@@ -53,6 +53,7 @@ int  spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId);
 void spu_taskset_parked_add(uint32_t taskset_ea, uint32_t taskId, uint32_t wait_obj);
 void spu_taskset_parked_del(uint32_t taskset_ea, uint32_t taskId);
 void spu_taskset_signal_task(uint32_t taskset_ea, uint32_t taskId);
+int  spu_taskset_round_busy(uint32_t* taskset_ea, uint32_t* taskId);
 
 /* ---------------------------------------------------------------------------
  * Harness
@@ -293,6 +294,34 @@ static void test_unmatched_remove_keeps_bookkeeping(void)
     pthread_join(th, NULL);
 }
 
+/* On the console a waiting task's signal is taken within microseconds of being
+ * set. The waiter's host thread may need far longer to run again, and a signal
+ * sent in that time is the next one: it must not go down with the first. */
+static void test_signal_before_the_waiter_runs_is_kept(void)
+{
+    TEST("a signal sent before the woken task runs again is kept");
+    for (int round = 0; round < 6; round++) {
+        clear_guest();
+        waiter w; pthread_t th;
+        park(&w, &th, TASKSET_A, WAITER);
+        const int busy = spu_taskset_round_busy(NULL, NULL);
+        const uint64_t t = now_ms();
+        /* The barrier's last arrival, or the PPU, releases it; then the PPU starts the next round. */
+        if (round & 1) spu_taskset_signal_task(TASKSET_A, WAITER);
+        else spu_signal(TASKSET_A, WAITER, MFC_PUTLLC_CMD);
+        CHECK(spu_taskset_round_busy(NULL, NULL) == busy + 1);   /* at once, running or not */
+        spu_taskset_signal_task(TASKSET_A, WAITER);
+        CHECK(wait_return(&w, t, WAKE_MS) != ~(uint64_t)0);
+        pthread_join(th, NULL);
+        CHECK(signalled(TASKSET_A, WAITER));
+        if (!signalled(TASKSET_A, WAITER)) continue;   /* lost: the wait below would never end */
+        const uint64_t t2 = now_ms();
+        spu_taskset_wait_signal(TASKSET_A, WAITER);
+        CHECK(now_ms() - t2 < WAKE_MS);
+        CHECK(!signalled(TASKSET_A, WAITER));
+    }
+}
+
 int main(void)
 {
     printf("SPURS task wake on an SPU-side signal\n");
@@ -303,6 +332,7 @@ int main(void)
     test_other_taskset_stays_parked();
     test_waiter_behind_other_entries_wakes();
     test_unmatched_remove_keeps_bookkeeping();
+    test_signal_before_the_waiter_runs_is_kept();
     printf("SPURS task wake on an SPU-side signal: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
