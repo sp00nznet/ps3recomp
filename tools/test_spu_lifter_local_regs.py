@@ -4,6 +4,7 @@ of loops, computed jumps, calls, channel operations) are lifted chunk by chunk, 
 and with --merge-chunks --local-regs; the registers must agree at every channel operation and at
 the end, and so must the local store."""
 import os
+import platform
 import random
 import shutil
 import struct
@@ -34,13 +35,13 @@ def program(rng):
         fix.append((len(code), op9, rt, block))
         code.append(0)
 
-    def address(block):                 # as a constant, or computed (off != 0): not in the image
-        rt, off = rng.choice(JUMP), rng.choice([0, 0, 0, 4])
+    def address(block, rt):             # as a constant, or computed (off != 0): not in the image
+        off = rng.choice([0, 0, 0, 4])
         fix.append((len(code), 'ila', rt, block, off))
         code.extend([0, ri10(0x1C, off, rt, rt)])
 
-    for _ in JUMP * 4:
-        address(rng.randint(1, n))
+    for rt in JUMP * 4:                 # both: an unset one leads to the start, which refuels
+        address(rng.randint(1, n), rt)
     for b in range(n):
         start.append(len(code))
         for _ in range(rng.randint(1, 5)):
@@ -53,7 +54,7 @@ def program(rng):
                 lambda: ri10(0x24, rng.randint(0, 7), BASE, reg()),             # stqd
                 lambda: ri10(0x34, rng.randint(0, 7), BASE, reg())])())         # lqd
         if rng.randrange(3) == 0:
-            address(rng.randint(0, n))
+            address(rng.randint(0, n), rng.choice(JUMP))
         kind = rng.randrange(10)
         target = rng.randint(0, n)          # n: the return at the end
         if kind == 0:
@@ -134,7 +135,8 @@ static uint8_t ls[SPU_LS_SIZE];
 static void run(void (*const *t)(spu_context*)) {
     memset(&c, 0, sizeof c); memset(ls, 0, sizeof ls);
     c.ls = ls; c.steps = 1; returned = 0; h = 1469598103934665603ull;
-    for (int r = 0; r < 128; r++) for (int k = 0; k < 4; k++) c.gpr[r]._u32[k] = (uint32_t)(r * 7 + k) % 5;
+    /* every third register: words that differ from 0 in the high half only, for brhz and brz */
+    for (int r = 0; r < 128; r++) for (int k = 0; k < 4; k++) c.gpr[r]._u32[k] = (uint32_t)(r * 7 + k) % 5 << (r % 3 ? 0 : 16);
     table = t; g_spu_trampoline_fn = t[0];
     while (g_spu_trampoline_fn && !returned) { void (*fn)(spu_context*) = g_spu_trampoline_fn; g_spu_trampoline_fn = 0; fn(&c); }
     mix(c.gpr, sizeof c.gpr); mix(ls, sizeof ls);
@@ -158,12 +160,12 @@ loc_00000010:
     r3 = ctx->gpr[3]; r6 = ctx->gpr[6];
 loc_00000010_in:
     r3 = spu_ai(r3, 1);
-    if (r3._u32[0] == 7) { ctx->gpr[3] = r3; goto loc_00000040; }
+    if (spu_w0(r3) == 7) { ctx->gpr[3] = r3; goto loc_00000040; }
     goto loc_00000020_in;
 loc_00000020:
     r3 = ctx->gpr[3]; r6 = ctx->gpr[6];
 loc_00000020_in:
-    if (r6._u32[0] != 0) goto loc_00000010_in;
+    if (spu_w0(r6) != 0) goto loc_00000010_in;
     ctx->gpr[3] = r3;
     spu_wrch(ctx, MFC_Cmd, ctx->gpr[3]);
 loc_00000040:
@@ -196,6 +198,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c, exe = Path(tmp) / 'p.c', Path(tmp) / 'p.exe'
     c.write_text(DRIVER + ''.join(source) + 'int main(void) {\n' + '\n'.join(calls) + '\nreturn 0; }\n')
     subprocess.run([cc, '-O1', '-w', '-I', str(RUNTIME), '-o', str(exe), str(c),
+                    *(['-msse4.1'] if platform.machine().lower() in ('x86_64', 'amd64') else []),
                     *([] if sys.platform == 'win32' else ['-lm'])], check=True)
     rows = subprocess.run([str(exe)], check=True, capture_output=True, text=True, timeout=60).stdout.splitlines()
 assert len(rows) == N and len(set(rows)) > N // 2, rows

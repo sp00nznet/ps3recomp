@@ -511,6 +511,7 @@ def compute_link_returns(insns, bounds) -> set:
 
 _GPR = re.compile(r"ctx->gpr\[(\d+)\]")
 _GPR_SET = re.compile(r"ctx->gpr\[(\d+)\] = ")
+_GPR_LOW = re.compile(r"ctx->gpr\[(\d+)\]\._u(32|16)\[0\]")
 _GOTO = re.compile(r"goto (loc_[0-9A-F]+);")
 _LS_ACCESS = re.compile(r"\bspu_ls_(?:read|write)128\(ctx, ")
 _WAY_OUT = re.compile(r"\breturn;|\bSPU_(?:DIRECT|RET|RET_REG)\(")
@@ -562,7 +563,8 @@ def localize_registers(lines: list[str]) -> list[str]:
                 out.append(f"{name}_in:")
                 continue
             away = [t for t in _GOTO.findall(line) if not lo <= label_at.get(t, -1) < hi]
-            local = _GPR.sub(r"r\1", line)
+            local = _GPR.sub(r"r\1", _GPR_LOW.sub(      # the preferred word or its low half
+                lambda g: ("(uint16_t)" if g[2] == "16" else "") + f"spu_w0(r{g[1]})", line))
             if away or _WAY_OUT.search(line):
                 local = leave(local, store)
             out.append(_GOTO.sub(lambda g: g[0] if g[1] in away else f"goto {g[1]}_in;", local))
