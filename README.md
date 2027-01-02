@@ -551,6 +551,9 @@ Windows.*
   (#996), 17 percent of the command walker's time in *Twisted Metal* instead of
   27. Textures of 16- and 32-bit components decode several times faster in every
   renderer that shares the decoder.
+- **Scripted pads for players two to four**: `PAD_FILE2`, `PAD_FILE3` and
+  `PAD_FILE4` do for their port what `PAD_FILE` does for the first. The port counts
+  as connected, so split screen can be tried without a second controller.
 
 **Fixed**
 - **Fragment programs: a source is clamped before its absolute value is taken**, not

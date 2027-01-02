@@ -168,10 +168,36 @@ static void pad_publish_unlock(void) { __atomic_clear(&s_publish_lock, __ATOMIC_
  * libpad reports a controller plugged in or taken away. */
 static int s_port_reported[PAD_MAX_HOST_PORTS];
 static int s_port_changed[PAD_MAX_HOST_PORTS];
+
+/* The file that scripts this port's pad (PAD_FILE, see cellPadGetData), or NULL. */
+static const char* pad_file(u32 port)
+{
+    static const char* path[PAD_MAX_HOST_PORTS];
+    static volatile int asked = 0;
+    if (!asked) {
+        path[0] = getenv("PAD_FILE");    /* a file that scripts the pad on port 0 */
+        path[1] = getenv("PAD_FILE2");   /* the same for port 1, which then counts as connected */
+        path[2] = getenv("PAD_FILE3");   /* the same for port 2 */
+        path[3] = getenv("PAD_FILE4");   /* the same for port 3 */
+        asked = 1;
+    }
+    return path[port] && *path[port] ? path[port] : NULL;
+}
+
+/* Whether the title sees a controller on this port: a real one or a virtual
+ * one. Port 0 always has a virtual pad, so boot flows that block until a
+ * controller is connected can proceed without one; the others have it when
+ * they are scripted. */
+static int pad_present(u32 port)
+{
+    return port < PAD_MAX_HOST_PORTS &&
+           (s_host_state[port].connected || port == 0 || pad_file(port));
+}
+
 static void pad_track_assign(void)
 {
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        const int on = s_host_state[i].connected || i == 0;   /* port 0: the virtual pad */
+        const int on = pad_present((u32)i);
         if (on != s_port_reported[i]) { s_port_reported[i] = on; s_port_changed[i] = 1; }
     }
 }
@@ -991,7 +1017,7 @@ s32 cellPadInit(u32 max_connect)
     /* What is there at start is the baseline; only later changes are
      * flagged CELL_PAD_STATUS_ASSIGN_CHANGES. */
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        s_port_reported[i] = s_host_state[i].connected || i == 0;
+        s_port_reported[i] = pad_present((u32)i);
         s_port_changed[i] = 0;
     }
 #if PAD_BACKEND_SDL2
@@ -1115,11 +1141,11 @@ skip_inject: ;
         snap = s_host_state[port_no];
         pad_publish_unlock();
     }
-    if (port_no >= PAD_MAX_HOST_PORTS || (!snap.connected && port_no != 0)) {
+    if (port_no >= PAD_MAX_HOST_PORTS || (!snap.connected && port_no != 0 && !pad_file(port_no))) {
         goto emit;   /* data stays zeroed -> len=0 */
     }
-    /* port 0 is always a valid (virtual) pad; s_host_state[0] is neutral if no
-     * physical device, which yields no-buttons-pressed data below. */
+    /* A virtual pad's s_host_state is neutral, which yields
+     * no-buttons-pressed data below. */
 
     {
     PadHostState* hs = &snap;
@@ -1236,16 +1262,16 @@ skip_inject: ;
      *                            # long hold; the default is 40)
      *   echo 0 0 128 0 128 128 > pad.txt   # sticks: lx ly rx ry, held until the
      *                                      # next line that has them
-     */
-    { static int s_pf = -1; static char pf_path[512];
-      static unsigned held_mask = 0; static int held_n = 0;
-      static int stick[4], sticks = 0;
-      if (s_pf < 0) { const char* e = getenv("PAD_FILE");
-                      s_pf = (e && *e) ? 1 : 0;
-                      if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-      if (s_pf && port_no == 0) {
-          if (held_n <= 0) {
-              FILE* f = fopen(pf_path, "rb");
+     *
+     * PAD_FILE2, PAD_FILE3, PAD_FILE4: the same for ports 1 to 3, which then
+     * count as connected. Split screen without a second controller. */
+    { static struct { unsigned mask; int held, sticks, stick[4]; } scripted[PAD_MAX_HOST_PORTS];
+      const char* path = pad_file(port_no);
+      if (path) {
+          unsigned* held_mask = &scripted[port_no].mask; int* held_n = &scripted[port_no].held;
+          int* stick = scripted[port_no].stick, *sticks = &scripted[port_no].sticks;
+          if (*held_n <= 0) {
+              FILE* f = fopen(path, "rb");
               if (f) {
                   char buf[64]; buf[0] = 0;
                   int taken = 0;
@@ -1254,21 +1280,23 @@ skip_inject: ;
                       unsigned m = (unsigned)strtoul(buf, &rest, 0);
                       int n = (int)strtol(rest, &rest, 0);
                       if (sscanf(rest, "%d %d %d %d", &st[0], &st[1], &st[2], &st[3]) == 4) {
-                          memcpy(stick, st, sizeof stick); sticks = taken = 1; }
-                      if (m) { held_mask = m; held_n = n > 0 ? n : 40; taken = 1;
-                               printf("[cellPad] PAD_FILE press 0x%04X\n", m); fflush(stdout); }
+                          memcpy(stick, st, sizeof st); *sticks = taken = 1; }
+                      if (m) { *held_mask = m; *held_n = n > 0 ? n : 40; taken = 1;
+                               if (port_no) printf("[cellPad] PAD_FILE%u press 0x%04X\n", port_no + 1, m);
+                               else         printf("[cellPad] PAD_FILE press 0x%04X\n", m);
+                               fflush(stdout); }
                   }
                   fclose(f);
-                  if (taken) { FILE* w = fopen(pf_path, "wb"); if (w) fclose(w); }
+                  if (taken) { FILE* w = fopen(path, "wb"); if (w) fclose(w); }
               }
           }
-          if (sticks) { hs->analog_lx = (u8)stick[0]; hs->analog_ly = (u8)stick[1];
+          if (*sticks) { hs->analog_lx = (u8)stick[0]; hs->analog_ly = (u8)stick[1];
                         hs->analog_rx = (u8)stick[2]; hs->analog_ry = (u8)stick[3];
                         hs->connected = 1; }
-          if (held_n > 0) {
-              if (data->len > 0) held_n--;
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(held_mask & 0xFF);
-              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((held_mask >> 8) & 0xFF); }
+          if (*held_n > 0) {
+              if (data->len > 0) --*held_n;
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(*held_mask & 0xFF);
+              data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((*held_mask >> 8) & 0xFF); }
       } }
 
     /* Analog sticks */
@@ -1435,7 +1463,7 @@ s32 cellPadGetInfo(CellPadInfo2* info)
      * and have to answer the same way. */
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
-        if (s_host_state[i].connected || i == 0) connected++;
+        if (pad_present(i)) connected++;
 
     vm_write32(gaddr + 0x00, s_max_connect);
     vm_write32(gaddr + 0x04, connected);
@@ -1445,8 +1473,7 @@ s32 cellPadGetInfo(CellPadInfo2* info)
      * Packed for 7 ports, status landed at 0x28 and GH3 -- which reads
      * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
-        int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
-                  (s_host_state[i].connected || i == 0));
+        int on = (i < s_max_connect && pad_present(i));
         vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
         vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
         vm_write8(gaddr + 0x208 + i, (u8)((on ? CELL_PAD_STATUS_CONNECTED : 0) | pad_status_take(i)));
@@ -1472,10 +1499,7 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
 
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++) {
-        /* Always present a virtual pad on port 0 (standard emulator behavior) so
-         * boot flows that block until a controller is connected can proceed even
-         * with no physical device attached. */
-        if (s_host_state[i].connected || i == 0) {
+        if (pad_present(i)) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
@@ -1528,9 +1552,9 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
 
     u32 connected = 0;
     for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
-        /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
-         * the ports agree (a game that cross-checks them must see one truth). */
-        if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
+        /* The same rule as in cellPadGetInfo2, so both views of the ports agree
+         * (a game that cross-checks them must see one truth). */
+        if (pad_present(i)) {
             info->port_status[i]       = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
             info->port_setting[i]      = s_port_setting[i];
             info->device_capability[i] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
