@@ -761,6 +761,9 @@ well:
   #845 and #846.
 - **v0.22.0**: the remaining part of their issue #664, lv2 syscall 352 and the
   page attributes a real libspurs_jq asks for.
+- **v0.23.0**: the scissored clear they gave the shared draw engine and Metal
+  (#560) is what Vulkan and the D3D12 live renderer do now, too. *Twisted Metal*'s
+  split screen was black without it.
 
 ### deucebucket — [@deucebucket](https://github.com/deucebucket)
 - Reported that `fw_spu/` was tracking decrypted firmware PRXs and lifted C,

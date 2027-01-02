@@ -570,6 +570,15 @@ Windows.*
 - **Fragment programs: a source is clamped before its absolute value is taken**, not
   after. `sqrt(saturate(x))` came out infinite for a negative x, on every renderer,
   and *Twisted Metal*'s chrome glowed white.
+- **Split screen shows every view.** A clear under a scissor clears only that part,
+  on Vulkan and the D3D12 live renderer too; *[@erikomis](https://github.com/erikomis)*
+  did it for the shared draw engine and Metal in v0.18.0 (#560). *Twisted Metal*
+  blanks the corners that its two views leave free, and both views went with them.
+- **Targets that share memory share their pixels** (Vulkan, D3D12 live). A title can
+  draw into part of a surface by naming an address inside it, or with a smaller
+  clip, and then use the whole. Each was an image of its own: where two players of
+  *Twisted Metal* choose their cars, one view came from an older picture and the
+  other covered the screen.
 - **A mesh of more than 65,536 indices is drawn whole.** libgcm cuts a draw into
   packets of 256, and the D3D12 live renderer and the shared draw engine (Vulkan,
   Metal) kept 256 of them and dropped the rest. *Twisted Metal*'s largest map has
