@@ -76,7 +76,7 @@ int main(void)
     if (cache_existing_main()) return 1;
     cache_fixture_lock = &s_mfc_claim_lock;
     const char* flag = getenv("SPU_MFC_LOOKUP_CACHE");
-    int enabled = flag && !strcmp(flag, "1");
+    int enabled = !flag || strcmp(flag, "0");
     spu_context* ctx = calloc(1, sizeof(*ctx)); CHECK(ctx != NULL);
     mfc_engine* original = mfc_for(ctx); original->tag_completed = 0x12345678;
     atomic_store(&cache_fixture_reads, 0);

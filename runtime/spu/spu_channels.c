@@ -449,7 +449,8 @@ static DWORD WINAPI spu_pcsample_thread(LPVOID p)
     }
 }
 
-/* Default-off memoization of the last virtual owner used by this host thread.
+/* The last virtual owner used by this host thread, memoized. SPU_MFC_LOOKUP_CACHE=0
+ * walks the registry under its lock on every MFC channel access instead.
  * Engines remain registry-owned, not host-thread or physical-SPU-owned. A hit
  * borrows exactly the same pointer as the locked path; both require the owner
  * to stop before release/range cleanup. No context layout or memory is touched.
@@ -472,7 +473,7 @@ static int spu_mfc_cache_enabled(void)
     int value = atomic_load_explicit(&cached, memory_order_relaxed);
     if (!value) {
         const char* flag = getenv("SPU_MFC_LOOKUP_CACHE");
-        value = flag && !strcmp(flag, "1") ? 2 : 1;
+        value = flag && !strcmp(flag, "0") ? 1 : 2;
         atomic_store_explicit(&cached, value, memory_order_relaxed);
     }
     return value == 2;
