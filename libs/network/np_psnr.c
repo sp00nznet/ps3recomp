@@ -66,10 +66,10 @@ void np_psnr_setup(const char* username, const char* server)
         set_env("PS3_NET_ONLINE", "1");
         set_env("PSNR_SERVER", server);
     }
-    /* The first valid one of: --username, PS3_NP_ONLINE_ID, and -- online
-     * only -- the OS login name. */
     int found = 0;
     for (int i = 0; i < 2 && !found; i++) {
+        /* The first valid one of: --username, PS3_NP_ONLINE_ID, and -- online
+         * only -- the OS login name. */
         const char* name = i ? getenv("PS3_NP_ONLINE_ID") : username;
         if (!name || !*name) continue;
         found = clean_online_id(name, s_id);

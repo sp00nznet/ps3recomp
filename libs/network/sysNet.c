@@ -177,6 +177,7 @@ int ps3_net_adapter(uint32_t* ip, uint32_t* mask)
 {
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
+    /* The address of the adapter to use; without it, the one with the default route. */
     const char* name = getenv("PS3_NET_IP");
     uint32_t first = 0, first_mask = 0;
     net_startup();

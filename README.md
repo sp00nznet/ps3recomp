@@ -451,9 +451,9 @@ licence requires.
 
 ## Changelog
 
-### v0.23.0 — *"Fifteen"* (January 2027)
+### v0.23.0 — *"Sixteen"* (January 2027)
 
-*Fifteen pull requests, thirteen commits that had only been in
+*Sixteen pull requests, thirteen commits that had only been in
 [@pclapida](https://github.com/pclapida)'s fork, and three that
 [@kannibalk1w1](https://github.com/kannibalk1w1) had in larger pull requests.
 With them, our Twisted Metal port plays matches from start to finish on
@@ -503,7 +503,18 @@ Windows.*
   match that meant 13.3 fps instead of 16.5, and a fifth of the sound was missing.
   *[@canersaka](https://github.com/canersaka)*'s runner had opted out of this already;
   now the runtime does it for every port.
-- **The MFC lookup cache is on** (*[@tekulvw](https://github.com/tekulvw)*, an
+- **Windows has an on-screen keyboard** (*[@tekulvw](https://github.com/tekulvw)*,
+  #750). A game that asks the player for text gets a small dialog on its window,
+  with any renderer. A default build used to turn every request down, so no game
+  ever got a word from the player (`-DPS3RECOMP_NATIVE_OSK_WINDOWS=OFF`).
+- **LAN games work** with `PS3_NET_ONLINE=1`. A game is on one network adapter: the
+  one with the route to the internet, or the one `PS3_NET_IP` names. cellNetCtl
+  reported the first address of the host name, often a VPN's, and Windows sends a
+  broadcast on one adapter, a different one each time, so players in one network
+  could not find each other. Two copies of *Twisted Metal* have played a match.
+- **The player's name** (`--username`, `PS3_NP_ONLINE_ID`) is the console user's name
+  too, so the players of a LAN game are not all called "User".
+- **The MFC lookup cache is on** (*@tekulvw*, an
   option since #421). Every DMA register access walked a list under a lock that
   all SPU threads share. In a *Twisted Metal* match: 13.0 fps instead of 11.7
   (`SPU_MFC_LOOKUP_CACHE=0`).
@@ -581,6 +592,9 @@ Windows.*
   landed in a draw list once. The porting guide, `NID_SYSTEM.md` and
   `CUSTOM_MODULES.md` showed such a call as the pattern to follow, and show the right
   one now.
+- **The text conversions of `cellL10n` are found.** The table generator knows an
+  export by its `cell` prefix, and these twenty have none, so a game was told "done"
+  and kept an empty buffer. *Twisted Metal* lost the name typed for a LAN game.
 - **`cellAdecOpenEx` exists, and no decoder has handle 0**, which a game takes for
   "not open". `CellAdecResource` has its fields in the console's order: the size
   first, then the address.
@@ -595,9 +609,10 @@ Windows.*
   was ignored. No result changed in the SPU programs compared.
 
 **To pick this up**: lift the SPU images again, with `--merge-chunks --local-regs`,
-and rebuild the port. If `extract_spu_images.py` lists `[job]` lines, register them with
-`build_spu_workloads.py --images`, and if the PPU lifter warns about
-`--code-end`, lift again with the value it names. "Speed" in the
+make the table of HLE functions again (`gen_hle_nids.py --all`), and rebuild the
+port. If `extract_spu_images.py` lists `[job]` lines, register them with
+`build_spu_workloads.py --images`, and if the PPU lifter warns about `--code-end`,
+lift again with the value it names. "Speed" in the
 [porting guide](docs/GAME_PORTING_GUIDE.md) has the compiler settings worth trying.
 
 ### v0.22.0 — *"Sixty-Seven"* (January 2027)

@@ -1,4 +1,7 @@
-# Online play (psnr and open-net)
+# Online play (psnr and open-net) and LAN games
+
+A title with a LAN mode of its own needs no server: see
+[LAN games](#lan-games). The rest of this page is about matchmaking.
 
 Titles that matchmake through sceNpMatching2 find each other through a psnr
 server, a small stand-in for PSN's rooms and leaderboards. Two projects have
@@ -50,8 +53,9 @@ the OS login name. Offline with no name, nothing changes ("PS3Player").
 |---|---|
 | `PS3_NET_ONLINE=1` | Real host sockets (`libs/network/sysNet.c`), and cellNetCtl reports a connection. |
 | `PSNR_SERVER=host[:port]` | The psnr server. Port 36100 by default. With `PS3_NET_ONLINE`, the NP manager reports ONLINE. |
-| `PS3_NP_ONLINE_ID=name` | The player's name, if `--username` isn't given. The name also gives the instance its own console identity: the OpenPSID (`sys_ss_get_open_psid`) and MAC are derived from it. Titles tell consoles apart by these, so two instances with the same name count as one player. Offline with no name, both stay at their old fixed values, so offline saves are untouched. |
+| `PS3_NP_ONLINE_ID=name` | The player's name, if `--username` isn't given. It is the console user's name too, which LAN games show. The name also gives the instance its own console identity: the OpenPSID (`sys_ss_get_open_psid`) and MAC are derived from it. Titles tell consoles apart by these, so two instances with the same name count as one player. Offline with no name, both stay at their old fixed values, so offline saves are untouched. |
 | `PS3_OPEN_PSID=<32 hex>` | Set the OpenPSID outright instead. |
+| `PS3_NET_IP=address` | The network adapter the title is on: the address cellNetCtl reports, the one broadcasts leave by, and on Windows the one its sockets bind. Without it: the adapter with the default route. |
 | `PS3_NET_P2P_PORT=n` | The host port this instance's P2P sockets bind, whatever port the title asks for. Default 3658. psnr hands this port to peers. Two instances on one machine need two ports. |
 | `PS3_NP_SIGNALING_DELAY_MS=n` | How long after a member joins that signaling reports them "established". Default 1000. |
 | `PS3_NET_TRACE=1` | Log every packet sent, and every packet received (not the empty polls). |
@@ -68,6 +72,25 @@ Redirect stderr to a file and the runtime logs every wait (see
 `runtime/ps3_log.h`). Two instances doing that crawl to about 1 fps once the
 stage starts, and the title drops the peer as "not responding". Set
 `PS3_VERBOSE=0` for play; at that setting both hold 40-50 fps.
+
+## LAN games
+
+Some titles find each other by broadcast, without any server. `PS3_NET_ONLINE=1`
+on every PC is all they need. If the PCs do not see each other, look at the
+address in the log's `PS3_NET_ONLINE` line: with a VPN or virtual machines on the
+PC it can be the wrong adapter, and `PS3_NET_IP` names the right one. The
+firewall has to let the program receive.
+
+Two copies can play each other on one Windows PC over its loopback addresses. Each
+needs a working folder of its own if the title saves there:
+
+```
+PS3_NET_ONLINE=1 PS3_NET_IP=127.0.0.1 PS3_NP_ONLINE_ID=homer ./twistedmetal EBOOT.elf
+PS3_NET_ONLINE=1 PS3_NET_IP=127.0.0.2 PS3_NP_ONLINE_ID=marge ./twistedmetal EBOOT.elf
+```
+
+*Twisted Metal* (2012) plays a match this way: one copy creates a room, the other
+finds it in the list and joins, and both cars move in both programs.
 
 ## What is implemented
 

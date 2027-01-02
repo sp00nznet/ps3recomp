@@ -122,7 +122,7 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
 | cellSaveData | Save Data | **Complete** | Callback-driven save/load, directory enumeration, file ops, simplified PARAM.SFO |
 | cellGame | Game Utility | **Complete** | Boot check, content permit, param read, data directory management |
 | cellMsgDialog | Message Dialog | **Complete** | Prints to stdout, auto-responds YES/OK, progress bar tracking |
-| cellOskDialog | OSK Dialog | **Complete** | UTF-16 support, configurable default response, async pattern |
+| cellOskDialog | OSK Dialog | **Complete** | A dialog on Windows, opt-in on macOS and headless on Linux ([NATIVE_OSK.md](NATIVE_OSK.md)); without one, a request fails |
 | cellVideoUpload | Video Upload | **Complete** | Init/term, upload returns NOT_SUPPORTED |
 | cellScreenshot | Screenshot | **Complete** | Enable/disable, parameter/overlay tracking (capture via GCM integration) |
 | cellBGDL | Background DL | **Complete** | Init/term, download list always empty, start returns BUSY |

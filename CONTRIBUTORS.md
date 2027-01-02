@@ -679,6 +679,10 @@ came from this work.
   `PS3RECOMP_METAL_DRAWABLE_BOUND_MS` tunes or disables the guard (#808).
 - **v0.22.0**: their guest `longjmp` proposal (#735) restores the runtime's
   indirect-call depth on a throw. The version that landed does too.
+- **v0.23.0, 1 PR.** The Windows host for the native OSK (#750): a dialog owned by
+  the game window, with a test that runs it on a desktop of its own. It is built by
+  default, so a title on Windows gets text from the player for the first time.
+  Their MFC lookup cache (#421) is on by default now as well.
 
 ### Noah Peterson — [@NoahBPeterson](https://github.com/NoahBPeterson)
 Runs the *inFAMOUS* port.
