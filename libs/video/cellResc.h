@@ -52,8 +52,8 @@ extern "C" {
 /* ---------------------------------------------------------------------------
  * Ratio conversion mode
  * -----------------------------------------------------------------------*/
-#define CELL_RESC_INTERLACE_FILTER         0
-#define CELL_RESC_NORMAL_BILINEAR          1
+#define CELL_RESC_INTERLACE_FILTER         1
+#define CELL_RESC_NORMAL_BILINEAR          0
 #define CELL_RESC_ELEMENT_BILINEAR         2
 
 /* ---------------------------------------------------------------------------

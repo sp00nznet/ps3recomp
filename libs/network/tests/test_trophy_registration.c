@@ -59,6 +59,7 @@ int main(void)
     assert(hooked == 2 && ps3_trophy_unlock_time(2) > 1 && !ps3_trophy_unlock_time(1));
     hooked = -1;
     assert(sceNpTrophyUnlockTrophy(1, 1, 2, NULL) == SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED);
+    assert(SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED == (s32)0x80022915);   /* np/trophy.h */
     assert(hooked == -1);
     ps3_trophy_set_unlock_hook(NULL);
     assert(sceNpTrophyUnlockTrophy(1, 1, 0, NULL) == CELL_OK);

@@ -475,6 +475,8 @@ python tools/spu_disasm.py spu_code.bin --raw --base 0x0 --output spu_disasm/
 
 ```bash
 python tools/find_functions.py path/to/EBOOT.ELF --output functions.json
+python tools/find_functions.py path/to/EBOOT.ELF --output functions.json \
+    --fill-gaps --code-end 0x4874E0     # the code between the functions found, too
 ```
 
 ### Output Format

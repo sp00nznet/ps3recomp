@@ -109,6 +109,15 @@ int main(int argc, char** argv)
         CHECK(call_rc(ctx) == 0x8001002Au, "cellFsReaddir on a dir fd that is not open: 0x%08X (want EBADF)", call_rc(ctx));
     }
 
+    /* ---- a firmware file belongs to no machine's own folder ---- */
+    if (!getenv("PS3_DEV_FLASH")) {
+        char got[1100], want[1100];
+        host_path(got, sizeof got, "/dev_flash/sys/external/x.pic");
+        snprintf(want, sizeof want, "%s/dev_flash/sys/external/x.pic", dir);
+        for (char* p = want; *p; p++) if (*p == '\\') *p = '/';
+        CHECK(strcmp(got, want) == 0, "/dev_flash without PS3_DEV_FLASH is <root>/dev_flash (%s)", got);
+    }
+
     /* ---- a file to seek and stat ---- */
     uint32_t fd = 0;
     uint32_t rc = open_guest("/dev_hdd1/ps3recomp_fs_errors.bin", 0x42 /* O_RDWR|O_CREAT */, &fd);

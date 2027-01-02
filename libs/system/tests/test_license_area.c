@@ -54,7 +54,17 @@ int main(void)
     setenv("PS3_NP_ONLINE_ID", "marge", 1);
     CHECK(cellSysutilGetSystemParamString(CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME, 0x200, 64) == CELL_OK);
     CHECK(strcmp((char*)vm_base + 0x200, "marge") == 0);
+    /* No music from the console's menu: "stopped" is 1, and 0 would make FMOD mute the title's music. */
+    memset(vm_base + 0x300, 0xAA, 64);
+    CHECK(cellSysutilGetBgmPlaybackStatus((void*)(uintptr_t)0x300) == CELL_OK);
+    CHECK(vm_base[0x300] == 1 && vm_base[0x301] == 0);      /* stopped, allowed */
+    CHECK(vm_base[0x31F] == 0 && vm_base[0x320] == 0xAA);   /* 32 bytes and no more */
+    cellSysutilDisableBgmPlayback();
+    CHECK(cellSysutilGetBgmPlaybackStatus((void*)(uintptr_t)0x300) == CELL_OK && vm_base[0x301] == 1);
+    memset(vm_base + 0x300, 0xAA, 64);
+    CHECK(cellSysutilGetBgmPlaybackStatus2((void*)(uintptr_t)0x300) == CELL_OK);
+    CHECK(vm_base[0x300] == 1 && vm_base[0x307] == 0 && vm_base[0x308] == 0xAA);
     if (failures) return 1;
-    puts("PASS: licence area default and PS3_LICENSE_AREA override, the user's name");
+    puts("PASS: licence area default and PS3_LICENSE_AREA override, the user's name, system music status");
     return 0;
 }

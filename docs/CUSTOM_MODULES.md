@@ -78,7 +78,7 @@ s32 cellFooDecDecode(u32 handle, const CellFooDecSrc* src, CellFooDecInfo* info)
 ```
 
 **Key conventions:**
-- Error codes use the module's assigned error base from the PS3 SDK
+- Error codes and constants are the PS3 SDK's, names and numbers: the title compares against them. With your own SDK, `python tools/check_sdk_constants.py <SDK>/target` lists every one that differs
 - Structs match PS3 SDK layout (member names, sizes, alignment). A pointer member is a `u32`: pointers have four bytes in a PS3 program
 - Pointer parameters are **guest addresses**. C spells them `u32*`, but the value is the number the title had in the register, so never dereference one
 - All functions return `s32` (CELL_OK on success, negative on error)

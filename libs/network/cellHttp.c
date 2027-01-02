@@ -855,7 +855,7 @@ s32 cellHttpResponseGetAllHeaders(CellHttpTransId transId, void* headers, u32* i
             if (required) vm_write32((u32)(uintptr_t)required, need);
             if (!pool_ea || poolSize < need) {
                 if (items) vm_write32((u32)(uintptr_t)items, 0);
-                return pool_ea ? CELL_HTTP_ERROR_NO_BUFFER : CELL_OK;
+                return pool_ea ? CELL_HTTP_ERROR_INSUFFICIENT : CELL_OK;
             }
         }
     }
@@ -994,7 +994,7 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     HttpTransSlot* t = &s_transactions[transId];
     if (t->custom_header_count >= CELL_HTTP_MAX_CUSTOM_HEADERS) {
         printf("[cellHttp] AddRequestHeader - too many custom headers\n");
-        return CELL_HTTP_ERROR_NO_BUFFER;
+        return CELL_HTTP_ERROR_NO_MEMORY;
     }
 
     HttpCustomHeader* h = &t->custom_headers[t->custom_header_count];
@@ -1043,7 +1043,7 @@ s32 cellHttpRequestSetHeader(CellHttpTransId transId, const void* header)
     while (i < t->custom_header_count && http_name_eq(t->custom_headers[i].name, name)) i++;
     if (i == t->custom_header_count) {
         if (t->custom_header_count >= CELL_HTTP_MAX_CUSTOM_HEADERS)
-            return CELL_HTTP_ERROR_NO_BUFFER;
+            return CELL_HTTP_ERROR_NO_MEMORY;
         t->custom_header_count++;
     }
     HttpCustomHeader* h = &t->custom_headers[i];
@@ -1074,7 +1074,7 @@ s32 cellHttpRequestGetAllHeaders(CellHttpTransId transId, void* headers, u32* it
     if (required) vm_write32((u32)(uintptr_t)required, need);
     if (!pool_ea || poolSize < need) {
         if (items) vm_write32((u32)(uintptr_t)items, 0);
-        return pool_ea ? CELL_HTTP_ERROR_NO_BUFFER : CELL_OK;
+        return pool_ea ? CELL_HTTP_ERROR_INSUFFICIENT : CELL_OK;
     }
     u32 at = pool_ea + count * 8u;
     for (u32 i = 0; i < count; i++) {

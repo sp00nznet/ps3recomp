@@ -23,7 +23,7 @@ extern "C" {
 #define CELL_DAISY_ERROR_OUT_OF_MEMORY       0x80410B04
 #define CELL_DAISY_ERROR_QUEUE_FULL          0x80410B05
 #define CELL_DAISY_ERROR_QUEUE_EMPTY         0x80410B06
-#define CELL_DAISY_ERROR_BUSY                0x80410B07
+#define CELL_DAISY_ERROR_BUSY                0x8041051A
 
 /* Pipe depth limits */
 #define CELL_DAISY_MAX_PIPES     32

@@ -88,7 +88,7 @@ extern "C" {
 #define CELL_NET_CTL_LINK_TYPE_10BASE_FULL      2
 #define CELL_NET_CTL_LINK_TYPE_100BASE_HALF     3
 #define CELL_NET_CTL_LINK_TYPE_100BASE_FULL     4
-#define CELL_NET_CTL_LINK_TYPE_1000BASE_FULL    5
+#define CELL_NET_CTL_LINK_TYPE_1000BASE_FULL    6
 
 /* Max handler callbacks */
 #define CELL_NET_CTL_HANDLER_MAX            3

@@ -262,7 +262,7 @@ not changed while a title runs.
 - **`FLOW_FORCE_RTCFG`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:2919`
 - **`FLOW_FSDBG`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:642`
+  `runtime/syscalls/sys_fs.c:639`
 - **`FLOW_LOCKOK`** — _(no description in source)_
   `libs/system/sysPrxForUser.c:550`
 - **`FLOW_NOSPILL`** — import call leaves the caller with a garbage r2 -> all later TOC-relative loads (the C++ ctor list, globals, ...) read garbage -> boot corruption. */ FLOW_NOSPILL: with the lifted code using a constant main TOC (--main-toc/TOCFIX), the caller no longer reads [r1+0x28] to restore r2, so this ABI TOC-spill is unnecessary — and in the frameless-cascade it can clobber a caller frame slot (e.g. the deserializer's this-pointer). Skip it to test that theory. */
@@ -272,9 +272,9 @@ not changed while a title runs.
 - **`FLOW_SPURSKERNEL`** — _(no description in source)_
   `runtime/ppu/ppu_hle.cpp:1101`
 - **`FLOW_TITLEFIX`** — DIAGNOSTIC (FLOW_TITLEFIX): the game builds the title path with an EMPTY filename (a stale-lift string-construction bug) -> opens the dir. Redirect a bare ".../Data/Titles/" open to the language file so we can confirm the render path. */
-  `runtime/syscalls/sys_fs.c:414`
+  `runtime/syscalls/sys_fs.c:411`
 - **`FLOW_TITLEOPEN`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:400`
+  `runtime/syscalls/sys_fs.c:397`
 
 ## `FP`
 
@@ -320,17 +320,17 @@ not changed while a title runs.
 ## `FS`
 
 - **`FS_CALLER`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:385`  _(+3 more sites)_
+  `runtime/ppu/ppu_fs.cpp:384`  _(+3 more sites)_
 - **`FS_FSTAT_CAP`** — FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file has. You Don't Know Jack reads a 100 KB archive whole but only probes (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven by the size it just asked for, capping it makes the title take the read path. Answers whether the split is size-based -- nothing more. */
-  `runtime/ppu/ppu_fs.cpp:782`
+  `runtime/ppu/ppu_fs.cpp:781`
 - **`FS_FSTAT_CAP_PATH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:783`
+  `runtime/ppu/ppu_fs.cpp:782`
 - **`FS_READ_ALL`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:586`
+  `runtime/ppu/ppu_fs.cpp:585`
 - **`FS_READ_PATH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:590`
+  `runtime/ppu/ppu_fs.cpp:589`
 - **`FS_STACK`** — FS_STACK=<substr>: every open funnels through one guest wrapper, so one caller level says nothing about WHICH subsystem wanted the file. Dump the guest call chain for the opens that matter. */
-  `runtime/ppu/ppu_fs.cpp:390`
+  `runtime/ppu/ppu_fs.cpp:389`
 
 ## `GCM`
 
@@ -443,7 +443,7 @@ not changed while a title runs.
 ## `LBP`
 
 - **`LBP_HLE_JOBDONE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3252`
+  `runtime/spu/spu_channels.c:3261`
 - **`LBP_NO_TASKSET`** — null base and DMAs EVERYTHING from EA 0 (observed on LBP's FMOD mixer: 105k GETs from ea=0x0, degenerate handler targets -> branch-to-0, and the PPU pump blocks forever on EventFlag 0x0100). Planting it makes the mixer read the real FMOD control block (0x0094F5xx) and the EventFlag handshake completes. Default ON; LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
   `runtime/spu/spu_workload.c:1176`
 - **`LBP_PERSIST_LS`** — _(no description in source)_
@@ -827,10 +827,10 @@ not changed while a title runs.
   `libs/video/rsx_metal_backend.m:2863`
 - **`PS3_DEBUG`** — _(no description in source)_
   `runtime/ppu/tests/boot_main.cpp:1235`
-- **`PS3_DEV_FLASH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:197`  _(+1 more sites)_
+- **`PS3_DEV_FLASH`** — PS3_DEV_FLASH=<dir>: the dev_flash folder of an installed firmware, for titles that load files from it (FMOD's MP3 decoder, fonts). Several folders may be given. Default: <vfs root>/dev_flash. */
+  `runtime/platform/ps3_dev_flash.c:39`  _(+1 more sites)_
 - **`PS3_DISCGAME_BOOT`** — _(no description in source)_
-  `libs/system/cellSysutil.c:657`
+  `libs/system/cellSysutil.c:662`
 - **`PS3_DISPLAY_GAMMA`** — _(no description in source)_
   `libs/misc/cellAvconfExt.c:234`
 - **`PS3_EDAT`** — _(no description in source)_
@@ -860,19 +860,19 @@ not changed while a title runs.
 - **`PS3_FRONTIER_RING_TSV`** — _(no description in source)_
   `runtime/diag/yz_frontier_trace.c:223`
 - **`PS3_FSLOG`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:572`  _(+12 more sites)_
+  `runtime/ppu/ppu_fs.cpp:571`  _(+12 more sites)_
 - **`PS3_FSLOG_BT`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:394`  _(+2 more sites)_
+  `runtime/ppu/ppu_fs.cpp:393`  _(+2 more sites)_
 - **`PS3_FSLOG_EOF`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:555`
+  `runtime/ppu/ppu_fs.cpp:554`
 - **`PS3_FSLOG_READS`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:502`  _(+2 more sites)_
+  `runtime/ppu/ppu_fs.cpp:501`  _(+2 more sites)_
 - **`PS3_FSLOG_TOC`** — data.toc read -> who parses it?
-  `runtime/ppu/ppu_fs.cpp:595`
+  `runtime/ppu/ppu_fs.cpp:594`
 - **`PS3_FSTRACE`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:627`
+  `runtime/syscalls/sys_fs.c:624`
 - **`PS3_FS_BLOCK_SIZE`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:667`
+  `runtime/ppu/ppu_fs.cpp:666`
 - **`PS3_GAMEDATA_ROOT`** — _(no description in source)_
   `libs/network/sceNpTrophy.c:55`  _(+1 more sites)_
 - **`PS3_GAME_FREE_SPACE_RAW`** — _(no description in source)_
@@ -898,9 +898,9 @@ not changed while a title runs.
 - **`PS3_ICALL_TRACE`** — PS3_ICALL_TRACE=<tid>: also log every call on that guest thread, in order. */
   `runtime/ppu/ppu_loader.cpp:2775`
 - **`PS3_LANG`** — _(no description in source)_
-  `libs/system/cellSysutil.c:400`
+  `libs/system/cellSysutil.c:399`
 - **`PS3_LICENSE_AREA`** — The console's licence area (a game picks region variants of its assets by it). $PS3_LICENSE_AREA (a number, the CELL_SYSUTIL_LICENSE_AREA_* values) wins; ASSUMPTION: without it, North America. */
-  `libs/system/cellSysutil.c:445`
+  `libs/system/cellSysutil.c:444`
 - **`PS3_LWCOND_FALLBACK_MS`** — _(no description in source)_
   `runtime/ppu/ppu_sysprx.cpp:507`
 - **`PS3_LWCOND_REAL`** — _(no description in source)_
@@ -932,7 +932,7 @@ not changed while a title runs.
 - **`PS3_NO_JOBCHAIN`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:4114`
 - **`PS3_NO_SAIL`** — PS3_NO_SAIL=1: report that the player cannot be created. On hardware this call spawns the SAIL player's own worker threads, and a title that then waits for one of them to signal readiness will wait forever against a stub that spawns nothing. Failing cleanly lets a title take its "no video" path instead of deadlocking during setup. */
-  `libs/codec/cellSail.c:508`
+  `libs/codec/cellSail.c:507`
 - **`PS3_NO_SPURS_PM`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:2585`
 - **`PS3_NO_THREAD_EXIT_UNWIND`** — _(no description in source)_
@@ -960,7 +960,7 @@ not changed while a title runs.
 - **`PS3_PRX_CALLTRACE`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:3064`
 - **`PS3_QUIT_GRACE_MS`** — _(no description in source)_
-  `libs/system/cellSysutil.c:752`
+  `libs/system/cellSysutil.c:757`
 - **`PS3_RIF_KEY`** — _(no description in source)_
   `libs/filesystem/edat.c:422`
 - **`PS3_SAMPLE`** — _(no description in source)_
@@ -1010,7 +1010,7 @@ not changed while a title runs.
 - **`PS3_USLEEP_WAIT_US`** — _(no description in source)_
   `runtime/syscalls/sys_timer.c:471`
 - **`PS3_USRDIR_BASE`** — PS3_USRDIR_BASE: a title installed as a full /dev_hdd0/game/<ID> tree keeps its USRDIR there, not at the vfs root, so the flattening above sends it to a directory that does not exist. ps1_netemu writes its settings with a bare "/USRDIR/CONFIG" and read them back the same way; both missed, and it printed "save config file: /USRDIR/CONFIG" / "failed" on every boot. Opt-in so flattened trees keep the old path. */
-  `runtime/syscalls/sys_fs.c:302`
+  `runtime/syscalls/sys_fs.c:299`
 - **`PS3_VERBOSE`** — _(no description in source)_
   `runtime/ps3_log.h:41`
 - **`PS3_VFS_ROOT`** — _(no description in source)_
@@ -1506,7 +1506,7 @@ not changed while a title runs.
 - **`SPU_DMA_WATCH`** — SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers this guest address. A DMA landing in the loaded ELF image is always a bug, and it is invisible to the sampling traces -- YDKJ had an SPU job writing over the title's own OPD table at 0x00530D78, which turned every call through it into "code 0x00000000 not registered". */
   `runtime/spu/spu_dma.h:298`
 - **`SPU_DSPDESC`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3403`
+  `runtime/spu/spu_channels.c:3412`
 - **`SPU_DSP_IMAGE_EA`** — _(no description in source)_
   `runtime/spu/spu_dma.h:647`
 - **`SPU_DUMP_GET`** — _(no description in source)_
@@ -1534,7 +1534,7 @@ not changed while a title runs.
 - **`SPU_HOST_STACK_BIG`** — _(no description in source)_
   `runtime/syscalls/lv2_register.c:689`
 - **`SPU_IBCOV`** — SPU_IBCOV: image-3 (Bink SPU) PC-page coverage. Track which 0x1000-byte LS pages the task's indirect branches land in; dump the set periodically. If coverage stays in the kernel/wait region (~0x13xxx) the decode routine never runs; if it spans a wide high range, decode executes but doesn't output. */
-  `runtime/spu/spu_channels.c:2950`
+  `runtime/spu/spu_channels.c:2959`
 - **`SPU_IMAGE_DIAG`** — SPU_IMAGE_DIAG=1: r6 is a caller-supplied guest buffer that differs on every call, which this handler ignores -- it points the segments at the source image instead. Show the segments written and what the caller's buffer holds, to establish whether the caller expects it to be filled. */
   `runtime/ppu/ppu_sysprx.cpp:969`
 - **`SPU_IMG_DUMP`** — _(no description in source)_
@@ -1542,9 +1542,9 @@ not changed while a title runs.
 - **`SPU_INTERP_STATS`** — _(no description in source)_
   `runtime/spu/spu_interp.c:401`
 - **`SPU_INTERP_UNLIFTED`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3106`
+  `runtime/spu/spu_channels.c:2840`
 - **`SPU_IRQTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:2849`  _(+3 more sites)_
+  `runtime/spu/spu_channels.c:2858`  _(+3 more sites)_
 - **`SPU_IRQWAIT_DIAG`** — _(no description in source)_
   `runtime/spu/spu_drain.c:392`
 - **`SPU_IRQWAIT_LS`** — _(no description in source)_
@@ -1552,13 +1552,13 @@ not changed while a title runs.
 - **`SPU_JOBDRAIN`** — _(no description in source)_
   `runtime/spu/spu_drain.c:89`  _(+1 more sites)_
 - **`SPU_JOBEXEC`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3273`
+  `runtime/spu/spu_channels.c:3282`
 - **`SPU_JOBEXEC_DUMP`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3284`
+  `runtime/spu/spu_channels.c:3293`
 - **`SPU_JOBPROF`** — _(no description in source)_
   `runtime/spu/spu_workload.c:1445`
 - **`SPU_JOBTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3203`
+  `runtime/spu/spu_channels.c:3212`
 - **`SPU_LLARWATCH`** — _(no description in source)_
   `runtime/spu/spu_channels.c:851`
 - **`SPU_LOCKGUARD`** — _(no description in source)_
@@ -1592,9 +1592,9 @@ not changed while a title runs.
 - **`SPU_MFC_TRACE`** — SPU_MFC_TRACE: attribute silent DMA-poll loops (a wedged task whose host thread samples "in ntdll" because VirtualQuery dominates). Prints every 64k-th transfer per thread: enough to see the loop's pc/ea. */
   `runtime/spu/spu_dma.h:434`  _(+1 more sites)_
 - **`SPU_MISS_DUMP_IMG`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3416`
+  `runtime/spu/spu_channels.c:3425`
 - **`SPU_MISS_DUMP_PCMIN`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3417`
+  `runtime/spu/spu_channels.c:3426`
 - **`SPU_MISS_FATAL`** — _(no description in source)_
   `runtime/spu/spu_workload.c:435`
 - **`SPU_NO_LS0_END`** — _(no description in source)_
@@ -1660,17 +1660,17 @@ not changed while a title runs.
 - **`SPU_TAILRET`** — _(no description in source)_
   `runtime/spu/spu_drain.c:517`
 - **`SPU_TRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3527`
+  `runtime/spu/spu_channels.c:3536`
 - **`SPU_TRACE_AT_WALL`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3507`
+  `runtime/spu/spu_channels.c:3516`
 - **`SPU_TRACE_FILE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3526`
+  `runtime/spu/spu_channels.c:3535`
 - **`SPU_TRACE_FLOWCTX`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3514`
+  `runtime/spu/spu_channels.c:3523`
 - **`SPU_TRACE_IMG`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3520`
-- **`SPU_TRACE_MAX`** — _(no description in source)_
   `runtime/spu/spu_channels.c:3529`
+- **`SPU_TRACE_MAX`** — _(no description in source)_
+  `runtime/spu/spu_channels.c:3538`
 - **`SPU_VRAMPC`** — _(no description in source)_
   `runtime/spu/spu_dma.h:1266`
 - **`SPU_WATCHEA`** — _(no description in source)_
@@ -2012,7 +2012,7 @@ not changed while a title runs.
 - **`YDKJ_NO_CRI_CTX`** — task ELF directly, so LS 0x2700 is empty and the task branch-to-0's: cri func_00026DE0 reads syscallAddr@0x27C4 (=0) and branches there. Plant a minimal context so the task-API call lands on the HLE syscall trampoline (LS 0xA70, intercepted in spu_channels.c) + the task descriptor @0x2FB0. Adopted from JonathanDC64/ps3recomp (aaea4158). Gate: default on for image 22 unless YDKJ_NO_CRI_CTX. */
   `runtime/spu/spu_workload.c:1073`
 - **`YDKJ_NO_CRI_R4`** — YDKJ_CRI_R4: the taskset policy entry (LS 0xA00, image 23) writes r4 into SpursTasksetContext.taskset @LS 0x27B8 (per RPCS3 cellSpursSpu.cpp). Our kernel->policy handoff doesn't convey the taskset EA, so the policy DMAs the taskset from garbage -> waiting!=0 -> wrong resume path -> savedContextLr=0. Inject r4 = taskset EA (0x0F000000) at the policy entry dispatch (this is the exact point before the entry reads r4, after the kernel's arg setup). */
-  `runtime/spu/spu_channels.c:2930`  _(+1 more sites)_
+  `runtime/spu/spu_channels.c:2939`  _(+1 more sites)_
 - **`YDKJ_NO_PORTROUTE`** — _(no description in source)_
   `runtime/syscalls/sys_event.c:1281`
 - **`YDKJ_NO_REENTRY_ISO`** — results go via r3 / guest pointers, so isolating the frame is safe. */ Default ON: without isolation the libsre fn runs at the caller's r1 and its prologue `std r2,40(r1)` clobbers the caller's reserved TOC slot at 0x28(r1) -> caller reloads r2=0 -> null TOC -> func_002B03AC spin -> no draws. Isolating r1 to a fresh slice keeps the caller frame intact. Opt out with YDKJ_NO_REENTRY_ISO=1. */
@@ -2024,7 +2024,7 @@ not changed while a title runs.
 - **`YDKJ_PAD_DELAY`** — _(no description in source)_
   `libs/input/cellPad.c:1107`
 - **`YDKJ_POLTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:2974`
+  `runtime/spu/spu_channels.c:2983`
 - **`YDKJ_Q23STACK`** — Diagnostic: main-thread per-frame poll on q=2/q=3 (timeout ~30us) never advances to content. Dump its guest call chain to identify the frame-loop function + the value it waits on. Fires a few times. YDKJ_Q23STACK. */
   `runtime/syscalls/sys_event.c:615`
 - **`YDKJ_RDY_D2`** — Match the observed real port_send(port=4) shape: data1=0, data2=1, data3=0. source is the port name; use a SPURS-ish tag. Env YDKJ_RDY_D2 overrides data2 for quick format experiments. */
@@ -2042,7 +2042,7 @@ not changed while a title runs.
 - **`YDKJ_SPUTASK`** — SPURS bring-up: when a PPU thread is about to block forever for SPU completion (libsre created the taskset correctly but never started its SPU kernel), drive the title's REAL lifted SPU task runtime (image 22 @guest 0x004F5F80) against the recorded SPURS context. It claims the ready task from libsre's taskset and runs the task body -- real recompiled SPU code, not a synthesized completion. Gated by YDKJ_SPUTASK; fire once. */
   `runtime/syscalls/sys_event.c:545`
 - **`YDKJ_SPU_LSDUMP`** — State-diff oracle: dump full LS + all GPRs at the branch-to-0 so it can be compared byte-for-byte against the RPCS3 savestate LS of the same (cri_mpv) task. Path from YDKJ_SPU_LSDUMP, else ./recomp_spu_ls.bin. */
-  `runtime/spu/spu_channels.c:3434`
+  `runtime/spu/spu_channels.c:3443`
 - **`YDKJ_SPU_TRACE`** — YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
   `runtime/spu/spu_interp.c:465`
 - **`YDKJ_STOP_HALT`** — _(no description in source)_

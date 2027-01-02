@@ -22,14 +22,15 @@ extern "C" {
 #define CELL_HTTP_ERROR_NO_MEMORY               (CELL_ERROR_BASE_HTTP | 0x03)
 #define CELL_HTTP_ERROR_NOT_FOUND               (CELL_ERROR_BASE_HTTP | 0x04)
 #define CELL_HTTP_ERROR_INVALID_PARAMETER       (CELL_ERROR_BASE_HTTP | 0x05)
-#define CELL_HTTP_ERROR_NO_BUFFER               (CELL_ERROR_BASE_HTTP | 0x06)
+#define CELL_HTTP_ERROR_NO_BUFFER               0x80710004  /* none given */
+#define CELL_HTTP_ERROR_INSUFFICIENT            0x80710006  /* the one given is too small */
 #define CELL_HTTP_ERROR_CONNECTION_FAILED       (CELL_ERROR_BASE_HTTP | 0x07)
 #define CELL_HTTP_ERROR_SEND_FAILED             (CELL_ERROR_BASE_HTTP | 0x08)
 #define CELL_HTTP_ERROR_RECV_FAILED             (CELL_ERROR_BASE_HTTP | 0x09)
 #define CELL_HTTP_ERROR_TIMEOUT                 (CELL_ERROR_BASE_HTTP | 0x0A)
 #define CELL_HTTP_ERROR_INVALID_URL             (CELL_ERROR_BASE_HTTP | 0x0B)
 #define CELL_HTTP_ERROR_ABORTED                 (CELL_ERROR_BASE_HTTP | 0x0C)
-#define CELL_HTTP_ERROR_UNKNOWN                 (CELL_ERROR_BASE_HTTP | 0xFF)
+#define CELL_HTTP_ERROR_UNKNOWN                 0x80710051
 #define CELL_HTTP_ERROR_NO_CONTENT_LENGTH       (CELL_ERROR_BASE_HTTP | 0x17) /* 0x80710017 */
 
 /* ---------------------------------------------------------------------------

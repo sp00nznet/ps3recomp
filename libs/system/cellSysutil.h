@@ -89,10 +89,12 @@ extern "C" {
 /* Maximum callback slots */
 #define CELL_SYSUTIL_MAX_CALLBACKS  4
 
-/* BGM playback */
-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     0
-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     1
-#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PAUSE    2
+/* BGM playback: the user's own music, started from the console's menu */
+#define CELL_SYSUTIL_BGMPLAYBACK_ERROR_PARAM     0x8002B101
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY     0
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP     1
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_ENABLE   0
+#define CELL_SYSUTIL_BGMPLAYBACK_STATUS_DISABLE  1
 
 /* System cache path size */
 #define CELL_SYSCACHE_PATH_MAX  1055
@@ -154,7 +156,8 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize);
 
 s32 cellSysutilEnableBgmPlayback(void);
 s32 cellSysutilDisableBgmPlayback(void);
-s32 cellSysutilGetBgmPlaybackStatus(s32* status);
+s32 cellSysutilGetBgmPlaybackStatus(void* status);
+s32 cellSysutilGetBgmPlaybackStatus2(void* status);
 s32 cellSysutilSetBgmPlaybackExtraParam(void* param);
 s32 cellSysutilEnableBgmPlaybackEx(s32 param);
 s32 cellSysutilDisableBgmPlaybackEx(void);

@@ -44,12 +44,12 @@ extern "C" {
 /* ---------------------------------------------------------------------------
  * Codec types
  * -----------------------------------------------------------------------*/
-#define CELL_ADEC_TYPE_ATRACX          0   /* ATRAC3plus */
+#define CELL_ADEC_TYPE_ATRACX          3   /* ATRAC3plus */
 #define CELL_ADEC_TYPE_LPCM            1   /* Linear PCM */
 #define CELL_ADEC_TYPE_AC3             2   /* AC3 / Dolby Digital */
-#define CELL_ADEC_TYPE_MP3             3   /* MPEG-1 Layer 3 */
-#define CELL_ADEC_TYPE_AAC             4   /* AAC */
-#define CELL_ADEC_TYPE_CELP8           5   /* CELP 8kHz */
+#define CELL_ADEC_TYPE_MP3             4   /* MPEG-1 Layer 3 */
+#define CELL_ADEC_TYPE_M4AAC           16  /* MPEG-4 AAC */
+#define CELL_ADEC_TYPE_CELP8           25  /* CELP 8kHz */
 
 /* Callback message types */
 #define CELL_ADEC_MSG_TYPE_AUDONE      0

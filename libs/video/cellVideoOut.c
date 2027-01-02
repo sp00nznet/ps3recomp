@@ -214,7 +214,7 @@ s32 cellVideoOutGetDeviceInfo(u32 videoOut, u32 deviceIndex,
     info->colorInfo.gamma  = ps3_bswap32(100u);
 
     const u16 rates_be = ps3_bswap16(CELL_VIDEO_OUT_REFRESH_RATE_59_94HZ |
-                                     CELL_VIDEO_OUT_REFRESH_RATE_50HZ);
+                                     CELL_VIDEO_OUT_REFRESH_RATE_60HZ);
 
     /* The modes up to the output's own: a title may take the best one listed
      * (The Simpsons Arcade Game does), and this is a 720p display unless the

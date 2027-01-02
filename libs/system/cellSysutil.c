@@ -153,7 +153,6 @@ static void drain_guest_completions(void)
 }
 
 static s32 s_bgm_enabled = 1;
-static s32 s_bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP;
 static char s_cache_path[CELL_SYSCACHE_PATH_MAX];
 static int s_cache_mounted = 0;
 
@@ -510,29 +509,36 @@ s32 cellSysutilDisableBgmPlayback(void)
 {
     printf("[cellSysutil] DisableBgmPlayback()\n");
     s_bgm_enabled = 0;
-    s_bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP;
     return CELL_OK;
 }
 
-s32 cellSysutilGetBgmPlaybackStatus(s32* status)
+/* Nobody plays music from the console's menu here, so the answer is always
+ * "stopped". The values matter: 0 means PLAYING, and FMOD then mutes the title's
+ * own "music" group. `status` is a guest address. CellSysutilBgmPlaybackStatus
+ * (32 bytes): u8 playerState, u8 enableState, char contentId[16],
+ * u8 currentFadeRatio, reserved. */
+s32 cellSysutilGetBgmPlaybackStatus(void* status)
 {
-    /* `status` is a GUEST address (YDKJ's "FMOD BGM status query thread" passes its
-     * own stack, e.g. 0xD011FF00) -- the old `*status = ...` dereferenced it as a
-     * HOST pointer and segfaulted (same bug the GetSystemParamInt comment above
-     * describes). It is also NOT an s32 out-param: the real API fills a
-     * CellSysutilBgmPlaybackStatus (guest, big-endian):
-     *   +0x00 u8  playerState        +0x01 u8 reserved[7]
-     *   +0x08 char contentId[16]     +0x18 u8 reserved2[8]
-     *   +0x20 s32 currentFadeRatio   +0x24 u8 reserved3[4]     (0x28 bytes)
-     */
-    uint32_t out_ea = (uint32_t)(uintptr_t)status;
-    if (!out_ea)
-        return CELL_SYSUTIL_ERROR_VALUE;
+    const uint32_t ea = (uint32_t)(uintptr_t)status;
+    if (!ea)
+        return (s32)CELL_SYSUTIL_BGMPLAYBACK_ERROR_PARAM;
+    for (uint32_t o = 0; o < 32; o += 4)
+        vm_write32(ea + o, 0);
+    vm_write8(ea, CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP);
+    vm_write8(ea + 1, s_bgm_enabled ? CELL_SYSUTIL_BGMPLAYBACK_STATUS_ENABLE
+                                    : CELL_SYSUTIL_BGMPLAYBACK_STATUS_DISABLE);
+    return CELL_OK;
+}
 
-    for (uint32_t o = 0; o < 0x28; o += 4)
-        vm_write32(out_ea + o, 0);
-    vm_write8(out_ea + 0x00, (uint8_t)s_bgm_status);   /* playerState */
-    vm_write32(out_ea + 0x20, 0);                      /* currentFadeRatio */
+/* CellSysutilBgmPlaybackStatus2 (8 bytes): u8 playerState, reserved. */
+s32 cellSysutilGetBgmPlaybackStatus2(void* status)
+{
+    const uint32_t ea = (uint32_t)(uintptr_t)status;
+    if (!ea)
+        return (s32)CELL_SYSUTIL_BGMPLAYBACK_ERROR_PARAM;
+    vm_write32(ea, 0);
+    vm_write32(ea + 4, 0);
+    vm_write8(ea, CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP);
     return CELL_OK;
 }
 
@@ -555,7 +561,6 @@ s32 cellSysutilDisableBgmPlaybackEx(void)
 {
     printf("[cellSysutil] DisableBgmPlaybackEx()\n");
     s_bgm_enabled = 0;
-    s_bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP;
     return CELL_OK;
 }
 

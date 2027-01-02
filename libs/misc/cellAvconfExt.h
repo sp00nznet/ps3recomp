@@ -23,8 +23,8 @@ extern "C" {
 
 /* Output modes */
 #define CELL_AUDIO_OUT_CODING_TYPE_LPCM    0
-#define CELL_AUDIO_OUT_CODING_TYPE_AC3     4
-#define CELL_AUDIO_OUT_CODING_TYPE_DTS     8
+#define CELL_AUDIO_OUT_CODING_TYPE_AC3     1
+#define CELL_AUDIO_OUT_CODING_TYPE_DTS     6
 
 /* Channel counts */
 #define CELL_AUDIO_OUT_CHNUM_2             2
@@ -47,8 +47,8 @@ extern "C" {
 
 /* Speaker layouts */
 #define CELL_AUDIO_OUT_SPEAKER_LAYOUT_2CH          0x0001
-#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_6CH_LREClr   0x0003
-#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_8CH_LREClrxy 0x0007
+#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_6CH_LREClr   0x10000
+#define CELL_AUDIO_OUT_SPEAKER_LAYOUT_8CH_LREClrxy 0x40000000
 
 /* ---------------------------------------------------------------------------
  * Types

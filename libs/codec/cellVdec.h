@@ -24,7 +24,7 @@ extern "C" {
 #define CELL_VDEC_ERROR_EMPTY          0x80610104
 #define CELL_VDEC_ERROR_AU             0x80610105
 #define CELL_VDEC_ERROR_PIC            0x80610106
-#define CELL_VDEC_ERROR_FATAL          0x80610107
+#define CELL_VDEC_ERROR_FATAL          0x80610180
 
 /* ---------------------------------------------------------------------------
  * Codec types

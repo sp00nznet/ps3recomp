@@ -18,10 +18,11 @@ extern "C" {
 /* ---------------------------------------------------------------------------
  * Error codes
  * -----------------------------------------------------------------------*/
-#define CELL_HTTP_UTIL_ERROR_INVALID_PARAM  0x80711001
-#define CELL_HTTP_UTIL_ERROR_NO_MEMORY      0x80711002
-#define CELL_HTTP_UTIL_ERROR_NO_BUFFER      0x80711003
-#define CELL_HTTP_UTIL_ERROR_PARSE_FAILED   0x80711004
+#define CELL_HTTP_UTIL_ERROR_NO_MEMORY          0x80711001
+#define CELL_HTTP_UTIL_ERROR_NO_BUFFER          0x80711002  /* no output given */
+#define CELL_HTTP_UTIL_ERROR_NO_STRING          0x80711003  /* no input given */
+#define CELL_HTTP_UTIL_ERROR_INSUFFICIENT       0x80711004  /* the output is too small */
+#define CELL_HTTP_UTIL_ERROR_INVALID_CHARACTER  0x8071100A
 
 /* ---------------------------------------------------------------------------
  * Types
