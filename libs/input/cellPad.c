@@ -20,9 +20,11 @@
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "ps3emu/log_first.h"
+#include "../misc/osk_native.h"                   /* an open OSK dialog owns the keyboard */
 #if defined(__APPLE__) && defined(PS3RECOMP_NATIVE_OSK_MACOS) && !defined(PS3RECOMP_DISABLE_NATIVE_OSK)
-#include "../misc/osk_native.h"                   /* the OSK sheet owns the keyboard */
 #define PAD_OSK_OWNS_KEYBOARD() osk_native_macos_input_active()
+#elif defined(OSK_NATIVE_HAS_WIN32_HOST)
+#define PAD_OSK_OWNS_KEYBOARD() osk_native_win32_input_active()
 #endif
 
 /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
