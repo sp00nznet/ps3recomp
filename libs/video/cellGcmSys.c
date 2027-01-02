@@ -3321,8 +3321,19 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                   q = end; while (*q == ',' || *q == ' ') q++; } }
             int offs_ok = offs_n == 0;
             for (int i = 0; i < offs_n; i++) if (offs[i] == s_sema_offset) offs_ok = 1;
-            if (blk == 2 && !offs_ok) {
-                /* not one of the listed offsets: skipped, as in mode 0 */
+            if (!blk || (blk == 2 && !offs_ok)) {
+                /* Off, or not one of the listed offsets: passed. Said once per
+                 * label, because a title can rely on one without a hang to show
+                 * for it: Twisted Metal's movie player hands each picture to the
+                 * RSX through label 0x450, and only its last one got stuck. */
+                static u32 seen[16]; static int seen_n;
+                int k = 0;
+                while (k < seen_n && seen[k] != s_sema_offset) k++;
+                if (k == seen_n && seen_n < 16) {
+                    seen[seen_n++] = s_sema_offset;
+                    fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X passed without waiting (label 0x%08X); "
+                                    "GCM_SEMA_ACQUIRE makes it wait\n", s_sema_offset, v, vm_read32(la));
+                }
             } else
             if (blk == 2) {
                 static unsigned long long n_wait, n_timeout, total_ms;
