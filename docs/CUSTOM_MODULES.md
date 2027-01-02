@@ -56,7 +56,7 @@ extern "C" {
 /* ─── Structures ───────────────────────────── */
 typedef struct CellFooDecSrc {
     u32 srcSize;
-    const void* srcPtr;     /* guest pointer to encoded data */
+    u32 srcPtr;             /* guest address of the encoded data */
 } CellFooDecSrc;
 
 typedef struct CellFooDecInfo {
@@ -79,7 +79,8 @@ s32 cellFooDecDecode(u32 handle, const CellFooDecSrc* src, CellFooDecInfo* info)
 
 **Key conventions:**
 - Error codes use the module's assigned error base from the PS3 SDK
-- Structs match PS3 SDK layout (member names, sizes, alignment)
+- Structs match PS3 SDK layout (member names, sizes, alignment). A pointer member is a `u32`: pointers have four bytes in a PS3 program
+- Pointer parameters are **guest addresses**. C spells them `u32*`, but the value is the number the title had in the register, so never dereference one
 - All functions return `s32` (CELL_OK on success, negative on error)
 - `extern "C"` guards for C++ compatibility
 
@@ -89,6 +90,7 @@ s32 cellFooDecDecode(u32 handle, const CellFooDecSrc* src, CellFooDecInfo* info)
 
 ```c
 #include "cellFooDec.h"
+#include "../../runtime/ppu/ppu_memory.h"   /* vm_read*, vm_write* */
 #include <stdio.h>
 #include <string.h>
 
@@ -127,7 +129,7 @@ s32 cellFooDecCreate(u32* handle)
 
     memset(&s_handles[idx], 0, sizeof(FooDecHandle));
     s_handles[idx].in_use = 1;
-    *handle = (u32)idx;
+    vm_write32((u32)(uintptr_t)handle, (u32)idx);   /* a guest address, big-endian */
 
     return CELL_OK;
 }
@@ -150,12 +152,13 @@ s32 cellFooDecDecode(u32 handle, const CellFooDecSrc* src, CellFooDecInfo* info)
     if (!src || !info)
         return CELL_FOODEC_ERROR_ARG;
 
-    printf("[cellFooDec] Decode(handle=%u, srcSize=%u)\n", handle, src->srcSize);
+    const u32 src_ea = (u32)(uintptr_t)src, info_ea = (u32)(uintptr_t)info;
+    printf("[cellFooDec] Decode(handle=%u, srcSize=%u)\n", handle, vm_read32(src_ea));
 
     /* TODO: actual decoding logic */
-    memset(info, 0, sizeof(*info));
-    info->width = 64;
-    info->height = 64;
+    vm_write32(info_ea + 0, 64);   /* width */
+    vm_write32(info_ea + 4, 64);   /* height */
+    vm_write32(info_ea + 8, 0);    /* format */
 
     return CELL_OK;
 }
@@ -167,19 +170,13 @@ Add your source file to the runtime library's source list in the top-level `CMak
 
 ### 4. Register in Game Projects
 
-In the game's `hle_modules.cpp`, create bridge functions and register by NID:
+There is nothing to write by hand. Generate the game's table again, and it has every function the toolkit's modules define:
 
-```c
-static int64_t bridge_cellFooDecCreate(ppu_context* ctx) {
-    uint32_t handle_addr = (uint32_t)ctx->gpr[3];
-    u32 host_handle = 0;
-    s32 rc = cellFooDecCreate(&host_handle);
-    if (rc == CELL_OK && handle_addr)
-        vm_write32(handle_addr, host_handle);
-    ctx->gpr[3] = (uint64_t)(int64_t)rc;
-    return rc;
-}
+```bash
+python tools/gen_hle_nids.py --all --out src/gen/ppu_hle_nids.cpp
 ```
+
+The adapter in `runtime/ppu/ppu_hle.cpp` passes r3-r10 on as they are and puts the result into r3.
 
 ---
 
@@ -280,58 +277,36 @@ When recompiled code calls an HLE function, the call goes through an import stub
 | r2 | TOC (Table of Contents) base |
 | r13 | TLS base |
 
-### Bridge Function Template
+### Calling a Module From a Game's Own Code
+
+A game needs a handler of its own only to do something the module does not. It gets the whole context, and a pointer goes on to the module as the guest address it is:
 
 ```c
-static int64_t bridge_cellFooBar(ppu_context* ctx)
-{
-    /* Extract arguments from GPRs */
-    uint32_t arg1 = (uint32_t)ctx->gpr[3];
-    uint32_t arg2 = (uint32_t)ctx->gpr[4];
-
-    /* For pointer arguments: translate guest → host */
-    const char* str = (const char*)(vm_base + (uint32_t)ctx->gpr[5]);
-
-    /* Call real implementation */
-    s32 rc = cellFooBar(arg1, arg2, str);
-
-    /* Store return value */
-    ctx->gpr[3] = (uint64_t)(int64_t)rc;
-    return rc;
-}
-```
-
-### Output Struct Pattern
-
-When the HLE writes a struct to guest memory, each field must be byte-swapped:
-
-```c
-static int64_t bridge_cellFooGetInfo(ppu_context* ctx)
+static int64_t my_cellFooGetInfo(ppu_context* ctx)
 {
     uint32_t info_addr = (uint32_t)ctx->gpr[3];
 
-    CellFooInfo host_info;
-    s32 rc = cellFooGetInfo(&host_info);
+    s32 rc = cellFooGetInfo((CellFooInfo*)(uintptr_t)info_addr);   /* writes the title's struct itself */
 
-    if (rc == CELL_OK && info_addr) {
-        vm_write32(info_addr,     host_info.field1);  /* big-endian write */
-        vm_write32(info_addr + 4, host_info.field2);
-        vm_write64(info_addr + 8, host_info.field3);
-    }
+    if (rc == CELL_OK)
+        vm_write32(info_addr + 4, 0);   /* what this title needs differently */
 
     ctx->gpr[3] = (uint64_t)(int64_t)rc;
     return rc;
 }
 ```
+
+Never pass `&host_info`, the address of a variable of your own. The module would take its low 32 bits for a guest address: the variable stays as it was, and a few bytes of the title's memory are overwritten, somewhere else in every run.
 
 ---
 
 ## Testing
 
 1. **Build the runtime** — your module must compile clean
-2. **Link to a game** — add bridge functions to a game's `hle_modules.cpp`
-3. **Run and compare** — check HLE log output against RPCS3's behavior
-4. **Stub first** — start with functions returning CELL_OK, then add real behavior
+2. **Check the pointers** — `python tools/audit_guest_ptrs.py libs/codec` finds parameters that are dereferenced
+3. **Link to a game** — generate its NID table again (step 4 above)
+4. **Run and compare** — check HLE log output against RPCS3's behavior
+5. **Stub first** — start with functions returning CELL_OK, then add real behavior
 
 ### RPCS3 Cross-Reference
 

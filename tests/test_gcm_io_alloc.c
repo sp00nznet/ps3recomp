@@ -92,6 +92,9 @@ int main(void)
     EXPECT_EQ(gcm_io2ea(0x1000000), 0x41000000u);
     EXPECT_EQ(cellGcmAddressToOffset(0x40D00000u + 0x456, OUT), (u32)CELL_OK);
     EXPECT_EQ(vm_read32(0x100), 0x800456u);
+    /* a host pointer is refused: nothing may land at its low 32 bits (0x100 here) */
+    EXPECT_EQ((u32)cellGcmAddressToOffset(0x40D00000u, (u32*)(uintptr_t)0x100000100ull), (u32)CELL_GCM_ERROR_INVALID_VALUE);
+    EXPECT_EQ(vm_read32(0x100), 0x800456u);
 
     /* --- first fit reuses holes and only a run that is big enough --- */
     power_on();

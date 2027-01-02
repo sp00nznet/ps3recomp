@@ -4297,7 +4297,16 @@ static u32 gcm_io_alloc(u32 size);   /* defined below */
 
 s32 cellGcmAddressToOffset(u32 address, u32* offset)
 {
-    /* `offset` is a GUEST address; write big-endian via vm_write32. */
+    /* `offset` is a GUEST address; write big-endian via vm_write32. A port's
+     * own code that passes &variable would have the offset written into the
+     * title's memory, at the low half of that address, and never see it:
+     * Twisted Metal's port did, and one run had the word land in a draw list. */
+    if ((uintptr_t)offset > 0xFFFFFFFFu) {
+        static int n = 0;
+        if (PS3_LOG_FIRST(n, 4))
+            printf("[cellGcmSys] AddressToOffset REFUSED: out-param %p is a host pointer, not a guest address\n", (void*)offset);
+        return CELL_GCM_ERROR_INVALID_VALUE;
+    }
     uint32_t off_ea = (uint32_t)(uintptr_t)offset;
     if (!off_ea)
         return CELL_GCM_ERROR_INVALID_VALUE;

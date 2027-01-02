@@ -425,10 +425,9 @@ In practice, the vast majority of game-facing libraries use the default suffix (
 In a recompiled game project, import stubs dispatch NID calls through `nid_dispatch()`. The handler receives a `ppu_context*` and must:
 
 1. **Extract arguments** from GPRs per the PPC64 ABI (r3-r10 = integer/pointer args, f1-f13 = float args)
-2. **Translate pointers** — guest addresses become `vm_base + (uint32_t)addr`
+2. **Pass pointers on as guest addresses** — the HLE function adds `vm_base` itself and writes its output structs big-endian
 3. **Call the real implementation** with explicit C parameters
-4. **Write output structs** to guest memory in big-endian (each field via `vm_write32/16/8`)
-5. **Store return value** in `ctx->gpr[3]`
+4. **Store return value** in `ctx->gpr[3]`
 
 ```c
 // Example: bridge for cellFooGetInfo(u32 id, CellFooInfo* info)
@@ -436,18 +435,14 @@ static int64_t bridge_cellFooGetInfo(ppu_context* ctx) {
     uint32_t id        = (uint32_t)ctx->gpr[3];  // arg 1 from r3
     uint32_t info_addr = (uint32_t)ctx->gpr[4];  // arg 2 from r4 (guest ptr)
 
-    CellFooInfo host_info;
-    s32 rc = cellFooGetInfo(id, &host_info);
-
-    if (rc == CELL_OK && info_addr) {
-        vm_write32(info_addr,     host_info.field1); // big-endian write
-        vm_write32(info_addr + 4, host_info.field2);
-    }
+    s32 rc = cellFooGetInfo(id, (CellFooInfo*)(uintptr_t)info_addr);
 
     ctx->gpr[3] = (uint64_t)(int64_t)rc;
     return rc;
 }
 ```
+
+Never pass the address of a host variable (`&host_info`): see [HLE Bridge Pattern](GAME_PORTING_GUIDE.md) in the porting guide for what that does to the title's memory.
 
 **Critical: TOC save.** The `nid_dispatch()` function must save the TOC register (r2) to `sp+40` before calling any handler. The PPC64 ELF ABI requires callers to restore TOC after inter-module calls, but the lifter does not emit the save instruction. Without this, the caller reads garbage from the stack when it restores r2, corrupting all subsequent TOC-relative loads:
 
