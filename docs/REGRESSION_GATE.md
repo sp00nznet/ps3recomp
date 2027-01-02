@@ -117,6 +117,13 @@ symbol map exposed — nothing else is built that way and no retail title will b
 so it says nothing about whether a change is safe for real games. It remains
 valuable as ground truth for the lifter, which is a different job.
 
+## With nobody at the PC, switch vsync off
+
+Windows refreshes a sleeping display about four times a second, and a port that
+presents with vsync runs no faster than that. Virtua Fighter 5 then lost seven
+calls that it makes when somebody is there. Set `D3D12_VSYNC=0` for an unattended
+run, and `LD_PRESENT_INTERVAL=0` as well with `--shots`.
+
 ## Known gap: the gate is not hermetic
 
 A run mutates the port's on-disk state. Twisted Metal's first run creates its
