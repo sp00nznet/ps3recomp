@@ -1294,6 +1294,13 @@ First release here, 1 PR in **v0.22.0**.
   `cellVideoOutGetDeviceInfo` layout, each traced to its cause. Both are fixed
   in **v0.22.0**.
 
+### LasVola — [@LasVola](https://github.com/LasVola)
+- **Job lists.** Their [Tokyo Jungle fork](https://github.com/LasVola/tokyojungle)
+  plays Survival mode from start to finish. It was the first to run the
+  `JOBLIST` command of a job chain, which ps3recomp passed over without a word:
+  none of that game's geometry and animation jobs had ever run. Ours is a
+  smaller version, written from the command's format.
+
 ---
 
 ## Third-party code

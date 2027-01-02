@@ -3704,9 +3704,8 @@ static void jc_stop(int slot, u32 pc, u32 ret_pc, int halted, u64 cmd)
  * With SPURS_JC_PARALLEL=1 the walker hands JOB commands to a pool of host
  * threads instead, at most min(maxContention, nSpus, the SPUs its priority
  * table allows -- jc_parallel) of one chain's jobs at a time, and drains them -- waits until all have finished -- at SYNC/LWSYNC,
- * FLUSH, JOBLIST, GUARD and wherever the walk stops. Draining at FLUSH and
- * JOBLIST is more than SYNC requires; it keeps those commands ordered exactly
- * as the serial walk orders them.
+ * FLUSH, GUARD and wherever the walk stops. Draining at FLUSH is more than SYNC
+ * requires; it keeps that command ordered exactly as the serial walk orders it.
  *
  * Each job claims a free SPU number for cellSpursGetCurrentSpuId (titles key
  * per-SPU resources on it, see g_spurs_job_spu_num in spurs_job.c), from the
@@ -3731,7 +3730,7 @@ static void jc_stop(int slot, u32 pc, u32 ret_pc, int halted, u64 cmd)
 #define JC_POOL  CELL_SPURS_MAX_SPU
 #define JC_QUEUE 256u   /* power of two, >= MAX_JOBCHAINS * JC_POOL jobs in flight */
 
-typedef struct { u32 jc_ea, job_ea, size_desc; int idx, slot; } jc_work;
+typedef struct { u32 jc_ea, job_ea, size_desc; int idx, slot, quiet; } jc_work;
 static SRWLOCK            s_jcq_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_jcq_work = CONDITION_VARIABLE_INIT;
 static CONDITION_VARIABLE s_jcq_done = CONDITION_VARIABLE_INIT;
@@ -3849,7 +3848,7 @@ static DWORD WINAPI jc_worker(LPVOID p)
         const u32 spu = jc_claim_spu(w.slot, w.idx);
         spurs_job_set_spu_num(spu);
         spurs_job_set_ls_handle(w.jc_ea);
-        const int announce = jc_run_one_job(w.job_ea, w.idx, w.size_desc);
+        const int announce = jc_run_one_job(w.job_ea, w.idx, w.size_desc) && !w.quiet;
         jc_release_spu(spu);
         jc_signal_done_in_order(w.slot, w.jc_ea, w.idx, announce);
 
@@ -3863,7 +3862,7 @@ static DWORD WINAPI jc_worker(LPVOID p)
 
 /* Queue one JOB, after waiting for a free place within the chain's contention.
  * Returns 0 when there are no job threads; the caller then runs it itself. */
-static int jc_submit(int slot, u32 job_ea, int idx, u32 par)
+static int jc_submit(int slot, u32 job_ea, u32 size_desc, int idx, int quiet, u32 par)
 {
     if (!__atomic_exchange_n(&s_jcq_started, 1, __ATOMIC_ACQ_REL)) {
         int n = 0;
@@ -3882,8 +3881,8 @@ static int jc_submit(int slot, u32 job_ea, int idx, u32 par)
     s_jobchains[slot].inflight++;
     jc_work w;
     w.jc_ea = s_jobchains[slot].jc_ea; w.job_ea = job_ea;
-    w.size_desc = s_jobchains[slot].size_desc;
-    w.idx = idx; w.slot = slot;
+    w.size_desc = size_desc;
+    w.idx = idx; w.slot = slot; w.quiet = quiet;
     s_jcq[s_jcq_tail++ & (JC_QUEUE - 1u)] = w;
     ReleaseSRWLockExclusive(&s_jcq_lock);
     WakeConditionVariable(&s_jcq_work);
@@ -3936,8 +3935,29 @@ static void jc_execute(int slot)
         u32 op  = (u32)(cmd & 7);
         u32 ext = (u32)(cmd & 127);
 
-        if (cmd != 0 && op == 0) {                    /* JOB */
-            int idx = jobs++;
+        if ((cmd != 0 && op == 0) || op == 6) {       /* JOB, JOBLIST */
+            u32 job_ea = (u32)(cmd & ~7ull), njobs = 1, dsz = size_desc;
+            if (op == 6) {
+                /* Many jobs as one command: { u32 numJobs, u32 sizeOfJob, u64
+                 * eaJobList }, the descriptors sizeOfJob apart (64 bytes, or n*128 up
+                 * to 1024). Tokyo Jungle queues a frame's 74 animation and 159 geometry
+                 * jobs this way. Passed over without a word, they never ran, and the RSX
+                 * waited in every frame at the self-jump a geometry job writes over
+                 * (@LasVola found it, in their fork of that port).
+                 * No stand-in speaks for a list's jobs: nobody waits for 159 events,
+                 * and on a queue that belongs to another chain they would do harm. */
+                const u32 list = job_ea;
+                njobs = vm_read32(list); dsz = vm_read32(list + 4);
+                job_ea = (u32)vm_read64(list + 8);
+                if (njobs && dsz != 64 && (!dsz || dsz > 1024 || (dsz & 127))) {
+                    static int n_bad = 0;
+                    if (PS3_LOG_FIRST(n_bad, 4))
+                        printf("[cellSpurs] chain 0x%08X: JOBLIST 0x%08X asks for %u jobs of %u "
+                               "bytes -- skipped\n", jc_ea, list, njobs, dsz);
+                    njobs = 0;
+                }
+                if (!njobs) { pc += 8; continue; }
+            }
             idle = 0;                    /* real work: the chain is healthy */
             /* A job streamer works on a fetched piece of the list, so it holds the
              * next command before this job runs. Titles count on it: once a
@@ -3945,18 +3965,19 @@ static void jc_execute(int slot)
              * list, and a walker that lost the CPU in between read a half
              * written job of the next round where its NEXT had been. */
             ahead_pc = pc + 8; ahead = vm_read64(ahead_pc);
-            /* Under SPURS_JC_PARALLEL a job thread runs it and signals it. */
-            if (par > 1 && jc_submit(slot, (u32)(cmd & ~7ull), idx, par)) {
-                pc += 8; continue;
+            for (; njobs; njobs--, job_ea += dsz) {
+                const int idx = jobs++;
+                /* Under SPURS_JC_PARALLEL a job thread runs it and signals it. */
+                if (par > 1 && jc_submit(slot, job_ea, dsz, idx, op == 6, par)) continue;
+                spurs_job_set_ls_handle(jc_ea);
+                const int announce = jc_run_one_job(job_ea, idx, dsz) && op != 6;
+                /* Signal per JOB, not per lap. The application waits once for each
+                 * unit of work it queued -- this title notified the guard 7 times
+                 * and sat in event_queue_receive 30 times -- so batching the
+                 * completion into one event per pass leaves it waiting for
+                 * completions that, from its point of view, never arrive. */
+                jc_job_done(slot, jc_ea, idx, announce);
             }
-            spurs_job_set_ls_handle(jc_ea);
-            const int announce = jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
-            /* Signal per JOB, not per lap. The application waits once for each
-             * unit of work it queued -- this title notified the guard 7 times
-             * and sat in event_queue_receive 30 times -- so batching the
-             * completion into one event per pass leaves it waiting for
-             * completions that, from its point of view, never arrive. */
-            jc_job_done(slot, jc_ea, idx, announce);
             pc += 8; idle_pc = pc; continue;
         }
         if (op == 1) { pc = (u32)(cmd & ~7ull); continue; }   /* RESET_PC */
@@ -3999,10 +4020,10 @@ static void jc_execute(int slot)
             }
             pc += 8; continue;
         }
-        /* NOP(0) / SYNC+LWSYNC(2) / FLUSH(5) / JOBLIST(6, nested arrays TODO) /
-         * SET_LABEL. The serial walk has nothing in flight at any of them;
-         * the parallel one waits for its jobs at the ordering commands. */
-        if (par > 1 && (op == 2 || op == 5 || op == 6)) jc_drain(slot);
+        /* NOP(0) / SYNC+LWSYNC(2) / FLUSH(5) / SET_LABEL. The serial walk has
+         * nothing in flight at any of them; the parallel one waits for its jobs
+         * at the ordering commands. */
+        if (par > 1 && (op == 2 || op == 5)) jc_drain(slot);
         pc += 8;
     }
     if (par > 1) jc_drain(slot);

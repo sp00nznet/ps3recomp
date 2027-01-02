@@ -24,8 +24,9 @@
  * in chain order (data2 = 0, 1, 2, ...): on hardware each SPU takes the chain's
  * jobs in order, and a consumer that reads data2 as "done up to here" must not
  * hear of job 1 while job 0 is still writing. The walker announces these jobs
- * because the event each sends goes to a port nobody bound. Both modes also notify one job
- * guard from several threads at once and check that no notify is lost. */
+ * because the event each sends goes to a port nobody bound. Both modes also run jobs 0-3 as
+ * one JOBLIST, and notify one job guard from several threads at once and check that no
+ * notify is lost. */
 #include <ps3emu/ps3types.h>
 
 #include "../libs/spurs/cellSpurs.c"
@@ -76,10 +77,14 @@ enum {
     CHAIN1   = 0x21000u,   /* second stream, for the maxContention 1 chain   */
     CHAIN2   = 0x22000u,   /* third stream, for the claim order check        */
     CHAIN3   = 0x23000u,   /* fourth stream, for the priority table check    */
+    CHAIN4   = 0x24000u,   /* fifth stream, for the job list check           */
+    LISTS    = 0x25000u,   /* its three CellSpursJobLists, 16 bytes each     */
+    LIST_JOBS = 0x26000u,  /* the descriptors of the good one, 0x80 apart    */
     JC       = 0x30000u,   /* CellSpursJobChain handles                      */
     JC1      = 0x30100u,
     JC2      = 0x30200u,
     JC3      = 0x30300u,
+    JC4      = 0x30400u,
     GUARD    = 0x31000u,
     PRIO     = 0x32000u,   /* the priority table of the JC3 chain            */
     MARK     = 0x38,       /* descriptor offset holding the job's index      */
@@ -264,6 +269,41 @@ static void check_priority_pool(void)
     if (s_max_running < 2) FAIL("priority table chain never overlapped two jobs");
 }
 
+/* JOBLIST is the address of { u32 numJobs, u32 sizeOfJob, u64 eaJobList }. The
+ * chain is JOBLIST (jobs 0-3), SYNC, JOB 4, END, with an empty and a broken list
+ * in front, which it must pass over. The list's descriptors are 0x80 apart, not
+ * the chain's 0x100. No stand-in completion speaks for a list's jobs, but they
+ * count: the first completion announced is job 4's. */
+static void put_list(u32 at, u32 njobs, u32 size, u32 jobs)
+{
+    vm_write32(at, njobs); vm_write32(at + 4, size); put64(at + 8, jobs);
+}
+
+static void check_joblist(int parallel)
+{
+    for (u32 k = 0; k < 4; k++) memcpy(vm_base + LIST_JOBS + k * 0x80u, vm_base + JOBS + k * 0x100u, 0x80);
+    put_list(LISTS + 0x00, 0, 0, 0);                /* empty                              */
+    put_list(LISTS + 0x10, 4, 0x44, LIST_JOBS);     /* no descriptor has this size        */
+    put_list(LISTS + 0x20, 4, 0x80, LIST_JOBS);
+    u32 pc = CHAIN4;
+    for (u32 l = 0; l < 3; l++, pc += 8) put64(pc, (LISTS + l * 0x10u) | 6u);   /* JOBLIST */
+    put64(pc, 2);                       pc += 8;                                /* SYNC    */
+    put64(pc, JOBS + 4u * 0x100u);      pc += 8;                                /* JOB 4   */
+    put64(pc, 7u | (15u << 3));                                                 /* END     */
+    for (int k = 0; k < NJOBS; k++) s_dur_ms[k] = 40;
+    start_chain(JC4, CHAIN4, MAX_CONT);
+    finish_chain(JC4, NJOBS);
+    if (s_total != NJOBS) FAIL("job list: %ld of %d jobs ran", s_total, NJOBS);
+    if (!parallel && s_max_running != 1) FAIL("serial job list ran %ld jobs at once", s_max_running);
+    if (parallel && (s_max_running < 2 || s_max_running > MAX_CONT))
+        FAIL("parallel job list ran %ld jobs at once, maxContention is %d", s_max_running, MAX_CONT);
+    for (int k = 0; k < 4; k++)
+        if (s_start[4] < s_end[k]) FAIL("job 4 started before job %d of the list ended", k);
+    int first = -1;
+    for (long i = 0; i < s_npush && i < MAX_PUSHES && first < 0; i++) if (s_push[i].jc == JC4) first = s_push[i].job;
+    if (first != 4) FAIL("job list: the first completion announced is job %d's, expected job 4's", first);
+}
+
 /* Several threads notify one guard at once; every notify must count. */
 enum { NOTIFIERS = 4, NOTIFIES = 20000 };
 static DWORD WINAPI notifier(LPVOID p)
@@ -326,6 +366,7 @@ int main(int argc, char** argv)
         check_done_order(JC3, PRIO_JOBS);
     }
 
+    check_joblist(parallel);
     check_guard();
     printf("PASS %s (most jobs of the chain at once: %ld)\n", parallel ? "parallel" : "serial", most);
     return 0;
