@@ -27,9 +27,12 @@ from nid_database import compute_nid
 # COMPUTED from the name (the firmware-correct algorithm in nid_database.py),
 # not read from a /* NID */ comment -- computation matches the real imports far
 # better and needs no manual annotation.
-DEF_RE = re.compile(
-    r"^(?!static)([A-Za-z_][\w \t\*]*?)\b(_?(?:cell|sys|sce|_sys)\w+)\s*\(([^;]*?)\)\s*\{",
-    re.M)
+_DEF = r"^(?!static)([A-Za-z_][\w \t\*]*?)\b(%s)\s*\(([^;]*?)\)\s*\{"
+DEF_RE = re.compile(_DEF % r"_?(?:cell|sys|sce|_sys)\w+", re.M)
+# cellL10n exports its converters without a prefix. Not l10n_convert and
+# l10n_convert_str: ours take other arguments than the console's.
+_L10N = r"(?:UTF8|UTF16|UTF32|UCS2|SJIS)s?"
+L10N_RE = re.compile(_DEF % f"{_L10N}to{_L10N}", re.M)
 
 
 def _parse_fp_signature(ret_raw, params_raw):
@@ -87,7 +90,8 @@ def _parse_fp_signature(ret_raw, params_raw):
 def scan_with_sigs(c_path):
     txt = open(c_path, encoding="latin1").read()
     out = []
-    for m in DEF_RE.finditer(txt):
+    is_l10n = os.path.basename(c_path) == "cellL10n.c"
+    for m in (L10N_RE if is_l10n else DEF_RE).finditer(txt):
         ret_raw, name, params_raw = m.group(1), m.group(2), m.group(3)
         fp_sig = _parse_fp_signature(ret_raw, params_raw)
         out.append((compute_nid(name), name, fp_sig))

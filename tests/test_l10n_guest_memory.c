@@ -113,6 +113,20 @@ static void test_l10n(void)
     CHECK(UCS2toUTF8(0x3042u, (u8*)(uintptr_t)tmp_ea) == 3 &&
           s_guest_mem[tmp_ea] == 0xE3 && s_guest_mem[tmp_ea + 1] == 0x81 && s_guest_mem[tmp_ea + 2] == 0x82,
           "UCS2toUTF8(0x3042) returns 3 and writes E3 81 82");
+    CHECK(UTF32toUTF16(0x1F600u, (u16*)(uintptr_t)dst_ea) == 2 &&
+          vm_read16(dst_ea) == 0xD83Du && vm_read16(dst_ea + 2) == 0xDE00u,
+          "UTF32toUTF16(U+1F600) returns 2 and writes the surrogate pair");
+
+    /* What a title does with the on-screen keyboard's answer */
+    vm_write16(dst_ea, 'T'); vm_write16(dst_ea + 2, 'M'); vm_write16(dst_ea + 4, 0);
+    vm_write32(dlen_ea, 3);
+    vm_write32(tlen_ea, 16);
+    CHECK(UCS2stoUTF8s((const u16*)(uintptr_t)dst_ea, (u32*)(uintptr_t)dlen_ea,
+                       (u8*)(uintptr_t)tmp_ea, (u32*)(uintptr_t)tlen_ea) == CELL_L10N_CONVERSION_OK &&
+          vm_read32(tlen_ea) == 3u && memcmp(s_guest_mem + tmp_ea, "TM", 3) == 0,
+          "UCS2stoUTF8s converts the text with its terminator");
+
+    vm_write16(dst_ea, 0x3042u);
     CHECK(UTF8Len((const u8*)(uintptr_t)(src_ea + 1)) == 3, "UTF8Len(guest EA) == 3");
     CHECK(UTF16Len((const u16*)(uintptr_t)dst_ea) == 1, "UTF16Len(guest EA) == 1");
 

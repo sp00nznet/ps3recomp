@@ -30,6 +30,16 @@ def test_cellfont_registers_it():
         "libs/font/cellFont.c defines no cellFontInitializeWithRevision: the import is faked as CELL_OK"
 
 
+def test_l10n_converters_are_registered():
+    """cellL10n exports its converters without a cell prefix, and the scan missed
+    all of them: the text a player typed reached the title as an empty string."""
+    found = dict(gen_hle_nids.scan(os.path.join(ROOT, "libs/font/cellL10n.c")))
+    assert found.get(0x2AD091C6) == "UCS2stoUTF8s" and found.get(0xFDBF6AC5) == "UTF8stoUCS2s", found
+    assert found.get(0x33435818) == "SJISstoUTF8s", found
+    # Same names as the console's functions, other arguments: not exports.
+    assert not {"l10n_convert", "l10n_convert_str", "l10n_get_converter"} & set(found.values()), found
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

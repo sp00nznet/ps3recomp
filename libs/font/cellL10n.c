@@ -215,10 +215,9 @@ s32 UTF16toUTF32(const u16* utf16, u32* utf32)
     return (s32)consumed;
 }
 
-s32 UTF32toUTF16(u32 utf32, u16* utf16, u32* len)
+s32 UTF32toUTF16(u32 utf32, u16* utf16)
 {
     u32 dst_ea = (u32)(uintptr_t)utf16;
-    u32 len_ea = (u32)(uintptr_t)len;
     u16 units[2];
     int written = encode_utf16_units(utf32, units, 2);
     if (written == 0) return 0;
@@ -227,8 +226,6 @@ s32 UTF32toUTF16(u32 utf32, u16* utf16, u32* len)
         for (int i = 0; i < written; i++)
             vm_write16(dst_ea + (u32)(2 * i), units[i]);
     }
-    if (len_ea)
-        vm_write32(len_ea, (u32)written);
     return (s32)written;
 }
 
