@@ -3085,14 +3085,32 @@ static void sink_immediate_vertex(void* user, const rsx_dispatch* r)
     dc.n_immediate++;
 }
 
+/* One more range of the group. libgcm cuts a draw into packets of 256, and a
+ * mesh can take more of them than the table holds (Twisted Metal's Metro
+ * Square), so a packet that goes on where the last one ended extends it. */
+static void batch_add(eng_batch* b, u32* n, u32 first, u32 count)
+{
+    if (*n && b[*n - 1].first + b[*n - 1].count == first) {
+        b[*n - 1].count += count;
+        return;
+    }
+    if (*n >= ENG_MAX_BATCHES) {
+        static u32 logs;
+        if (PS3_LOG_FIRST(logs, 4))
+            fprintf(stderr, "[rsx engine] a draw of more than %d separate ranges: the rest is not drawn\n",
+                    ENG_MAX_BATCHES);
+        return;
+    }
+    b[*n].first = first;
+    b[*n].count = count;
+    (*n)++;
+}
+
 static void sink_draw_arrays(void* user, const rsx_dispatch* r, u32 first, u32 count)
 {
     (void)user; (void)r;
     dc.n_packets++;
-    if (dc.n_arr >= ENG_MAX_BATCHES) return;
-    dc.arr[dc.n_arr].first = first;
-    dc.arr[dc.n_arr].count = count;
-    dc.n_arr++;
+    batch_add(dc.arr, &dc.n_arr, first, count);
 }
 
 /* INLINE_ARRAY delivers one finished stream rather than a (first, count)
@@ -3109,20 +3127,14 @@ static void sink_inline_array(void* user, const rsx_dispatch* r,
     const u32 stride = rsx_vertex_inline_layout(r, NULL);
     if (!stride || bytes < stride) return;
     dc.n_packets++;
-    if (dc.n_arr >= ENG_MAX_BATCHES) return;
-    dc.arr[dc.n_arr].first = 0;
-    dc.arr[dc.n_arr].count = bytes / stride;
-    dc.n_arr++;
+    batch_add(dc.arr, &dc.n_arr, 0, bytes / stride);
 }
 
 static void sink_draw_index(void* user, const rsx_dispatch* r, u32 first, u32 count)
 {
     (void)user; (void)r;
     dc.n_packets++;
-    if (dc.n_idx >= ENG_MAX_BATCHES) return;
-    dc.idx[dc.n_idx].first = first;
-    dc.idx[dc.n_idx].count = count;
-    dc.n_idx++;
+    batch_add(dc.idx, &dc.n_idx, first, count);
 }
 
 /* Which texture units this draw binds, and from where: a unit naming a

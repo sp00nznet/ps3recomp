@@ -1255,6 +1255,33 @@ static void test_indexed_draws(void)
     CHECK(stub.draw_topology == RSX_TOPOLOGY_POINTS && stub.draw_vertices == 2,
           "so do points (%u verts)", stub.draw_vertices);
 
+    /* A group holds any number of packets, each of at most 256. The engine
+     * keeps 256 ranges, so the packets of one long draw have to become one. */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    for (u32 i = 0; i < 300u; i++) m(M_DRAW_ARRAYS, (i * 3u) | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 900u,
+          "300 packets of one draw are all drawn (%u of 900 verts)", stub.draw_vertices);
+
+    for (u32 i = 0; i < 900u; i++) {
+        vm_base[TEX_OFFSET + i * 2u]      = (u8)(i >> 8);
+        vm_base[TEX_OFFSET + i * 2u + 1u] = (u8)i;
+    }
+    m(0x181C, TEX_OFFSET);                                 /* index array offset */
+    m(0x1820, 1u | (1u << 4));                             /* main memory, 16-bit */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    for (u32 i = 0; i < 300u; i++) m(0x1824, (i * 3u) | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 900u,
+          "and so are 300 packets of indices (%u of 900 verts)", stub.draw_vertices);
+
+    /* Ranges with a gap between them stay apart. */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    m(M_DRAW_ARRAYS, 0u | (2u << 24));
+    m(M_DRAW_ARRAYS, 6u | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 6u, "two ranges with a gap draw six vertices (%u)", stub.draw_vertices);
+
     engine_down();
 }
 

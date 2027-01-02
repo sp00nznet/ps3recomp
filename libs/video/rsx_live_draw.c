@@ -8021,6 +8021,21 @@ static void sink_immediate_vertex(void* user,const rsx_dispatch* r)
     push_vert(&vertex);
     if(dc.fetch_ok) {dc.n_immediate++;g_ld_stats.packets_queued++;}
 }
+/* One more range of the group. libgcm cuts a draw into packets of 256, and a
+ * mesh can take more of them than the table holds (Twisted Metal's Metro
+ * Square), so a packet that goes on where the last one ended extends it. */
+static void batch_add(batch_t* b, u32* n, u32 first, u32 count)
+{
+    if (*n && b[*n - 1].first + b[*n - 1].count == first) {
+        b[*n - 1].count += count;
+    } else if (*n < 256) {
+        b[*n].first = first; b[*n].count = count; (*n)++;
+    } else {
+        g_ld_stats.packets_queue_full++;
+        return;
+    }
+    g_ld_stats.packets_queued++;
+}
 static void sink_draw_arrays(void* u, const rsx_dispatch* r, u32 first, u32 count)
 {
     (void)u; (void)r; g_ld_stats.packets_seen++;
@@ -8029,9 +8044,7 @@ static void sink_draw_arrays(void* u, const rsx_dispatch* r, u32 first, u32 coun
         return;
     }
     dc.n_packets++;
-    if (dc.n_arr >= 256) { g_ld_stats.packets_queue_full++; return; }
-    dc.arr[dc.n_arr].first = first; dc.arr[dc.n_arr].count = count; dc.n_arr++;
-    g_ld_stats.packets_queued++;
+    batch_add(dc.arr, &dc.n_arr, first, count);
 }
 /* INLINE_ARRAY arrives as one finished stream instead of a (first, count)
  * range, so plan the layout here -- offsets and stride come from the VTXFMT
@@ -8055,10 +8068,7 @@ static void sink_inline_array(void* u, const rsx_dispatch* r,
 
     dc.inl = data; dc.inl_bytes = bytes; dc.inl_stride = stride;
     dc.n_packets++;
-    if (dc.n_arr >= 256) { g_ld_stats.packets_queue_full++; return; }
-    dc.arr[dc.n_arr].first = 0; dc.arr[dc.n_arr].count = bytes / stride;
-    dc.n_arr++;
-    g_ld_stats.packets_queued++;
+    batch_add(dc.arr, &dc.n_arr, 0, bytes / stride);
 }
 
 static void sink_draw_index(void* u, const rsx_dispatch* r, u32 first, u32 count)
@@ -8069,9 +8079,7 @@ static void sink_draw_index(void* u, const rsx_dispatch* r, u32 first, u32 count
         return;
     }
     dc.n_packets++;
-    if (dc.n_idx >= 256) { g_ld_stats.packets_queue_full++; return; }
-    dc.idx[dc.n_idx].first = first; dc.idx[dc.n_idx].count = count; dc.n_idx++;
-    g_ld_stats.packets_queued++;
+    batch_add(dc.idx, &dc.n_idx, first, count);
 }
 
 void rsx_live_draw_set_a010_camera_matrix(const float* matrix16)
