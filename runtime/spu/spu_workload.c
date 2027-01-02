@@ -744,6 +744,13 @@ static void task2_notify_waiter(uint32_t ea, uint32_t kind,
             spu_taskset_signal_task(ts, target & 127u);
     }
 }
+/* State byte (+15) of a Taskset2 exit record: the low nibble is the state, 0x10
+ * says the task's creator is done with the record. cellSpursCreateTask2 on an
+ * SPU sets that bit only after it has published the task and by then accepts
+ * 0x01 and 0x12, nothing else (a heqi stops the SPU). So a task that has already
+ * ended leaves 0x12: with a bare 2, Twisted Metal's physics lost the creator,
+ * and with it, now and then, the lock it held. */
+enum { TASK2_RUNNING = 0x11, TASK2_EXITED = 0x12, TASK2_ABORTED = 0x13 };
 #if defined(PS3RECOMP_SPURS_TASK2) && PS3RECOMP_SPURS_TASK2
 void spu_taskset2_set_exit(uint32_t ea, uint32_t task, int exited, uint32_t code)
 {
@@ -754,11 +761,11 @@ void spu_taskset2_set_exit(uint32_t ea, uint32_t task, int exited, uint32_t code
         uint8_t* e = vm_base + rec;
         uint32_t waiter = 0, target = 0, kind = 0;
         spu_lockline_lock();
-        if (!exited) { memset(e, 0, 16); e[15] = 0x11; }
+        if (!exited) { memset(e, 0, 16); e[15] = TASK2_RUNNING; }
         else {
             e[8] = code >> 24; e[9] = code >> 16; e[10] = code >> 8; e[11] = code;
             kind = e[14]; waiter = rd_be32(e); target = rd_be32(e+4);
-            e[15] = exited > 0 ? 2 : 3; /* preserve the waiting joiner's claim */
+            e[15] = exited > 0 ? TASK2_EXITED : TASK2_ABORTED; /* preserve the waiting joiner's claim */
         }
         spu_coh_notify_write(rec);
         spu_lockline_unlock();
@@ -782,10 +789,27 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
     memset(e, 0, 16);
     if (exited) {
         e[8] = (uint8_t)(code >> 24); e[9] = (uint8_t)(code >> 16); e[10] = (uint8_t)(code >> 8); e[11] = (uint8_t)code;
-        e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
+        e[15] = TASK2_EXITED;   /* not yet joined; byte 14 must stay 0 or the join reports ESRCH */
     }
     spu_coh_notify_write(ea);
     spu_lockline_unlock();
+}
+/* cellSpursCreateTask2 on an SPU closes the exit record (state 1 -> 0x11) after
+ * it has published the task, and a short task has ended by then. Its id goes out
+ * again as soon as it ends here, not at the join: the next creator would get the
+ * same record, and one of the two would stop at a state it does not expect.
+ * So let the creator finish first.
+ * ponytail: 100 tries, and never again if that record stayed open. */
+static void legacy_wait_for_creator(uint32_t taskset_ea, uint32_t task)
+{
+    extern uint8_t* vm_base;
+    static volatile int gave_up;
+    if (task >= 128 || gave_up || !legacy_taskset2(taskset_ea)) return;
+    const volatile uint8_t* state = vm_base + taskset_ea + 0x1980 + 16u * task + 15;
+    for (int i = 0; *state == 1; i++) {
+        if (i == 100) { gave_up = 1; return; }
+        Sleep(1);
+    }
 }
 #endif
 /* The guest can consume and recycle a completed record before its old host
@@ -826,7 +850,7 @@ static void task2_finished(spu_async_job* j, uint32_t code)
             uint8_t* e = vm_base+ea+0x1980+16*task;
             e[8]=code>>24; e[9]=code>>16; e[10]=code>>8; e[11]=code;
             kind=e[14]; waiter=rd_be32(e); target=rd_be32(e+4);
-            e[15]=2;
+            e[15]=TASK2_EXITED;
         }
         s->running[task] = 0;
         spu_coh_notify_write(ea);
@@ -885,6 +909,9 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
     extern void spu_coh_notify_write(uint32_t);
     if (spu_taskset2_known(taskset_ea)) { task2_schedule(taskset_ea); return; }
+#if !defined(PS3RECOMP_SPURS_TASK2) || !PS3RECOMP_SPURS_TASK2
+    legacy_wait_for_creator(taskset_ea, done_task);   /* before ts_lock: the creator takes it too */
+#endif
     ts_lock(); s_ts_held = 1;
     uint8_t* ts = vm_base + taskset_ea;
     uint8_t* run = ts_running(taskset_ea);

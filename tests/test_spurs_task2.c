@@ -198,6 +198,7 @@ static void join_tests(void)
 
     /* Exit-before-Join and reservation notification on JOINED publication. */
     spu_taskset2_set_exit(0x1000, 7, 1, 0x76543210);
+    assert(vm_read8(0x1000 + 0x1980 + 7 * 16 + 15) == 0x12); /* what an SPU-side create accepts */
     spu_context* reserved = calloc(1, sizeof(*reserved)); assert(reserved);
     reserved->resv_ea = 0x1000 + 0x1980 + 7 * 16; reserved->resv_valid = 1;
     spu_lockline_lock(); spu_coh_reserve(reserved, reserved->resv_ea); spu_lockline_unlock();
@@ -341,6 +342,8 @@ static void lifecycle_tests(void)
     assert((u32)create_simple()==CELL_SPURS_TASK_ERROR_AGAIN);
     assert(vm_read32(0x9000)==0xDEAD1234);
     assert((u32)cellSpursDestroyTaskset2(0x1000)==CELL_SPURS_TASK_ERROR_BUSY);
+    while (spu_taskset2_busy(0x1000,0)) Sleep(1);
+    assert(vm_read8(0x298F)==0x12); /* the same from a worker that returned */
     for (unsigned i=0; i<128; ++i) {
         assert(cellSpursJoinTask2(0x1000,i,0x9300)==0);
         assert(vm_read32(0x9300)==0xABC00000u+i);
@@ -492,7 +495,8 @@ int main(int argc, char** argv)
     assert(cellSpursCreateTaskset2((CellSpurs*)0xB000, (CellSpursTaskset*)0x1000, 0) == 0);
     assert(!spu_taskset2_known(0x1000));
     spu_taskset2_set_exit(0x1000, 0, 1, 0x12345678);
-    assert(vm_read32(0x2988) == 0x12345678 && vm_base[0x298F] == 2);
+    /* 1 or 0x12: all that an SPU-side create accepts once the task is out. */
+    assert(vm_read32(0x2988) == 0x12345678 && vm_base[0x298F] == 0x12);
     assert((u32)cellSpursCreateTask2WithBinInfo(0x1000,0,0,0,0,0,0) == CELL_SPURS_TASK_ERROR_NOSYS);
     assert(cellSpursJoinTask2(0x1000,0,0) == CELL_OK);
     assert(cellSpursDestroyTaskset2(0x1000) == CELL_OK);
