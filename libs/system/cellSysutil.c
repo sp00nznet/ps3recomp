@@ -478,7 +478,9 @@ s32 cellSysutilGetSystemParamString(s32 id, u32 buf_ea, u32 bufsize)
         break;
     }
     case CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME: {
-        const char* s = "User";
+        /* In a LAN game the others see this name. */
+        const char* s = getenv("PS3_NP_ONLINE_ID");
+        if (!s || !*s) s = "User";
         u32 i;
         for (i = 0; s[i] && i < bufsize - 1; i++) vm_write8(buf_ea + i, (uint8_t)s[i]);
         vm_write8(buf_ea + i, 0);

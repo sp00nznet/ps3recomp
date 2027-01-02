@@ -68,14 +68,16 @@ void np_psnr_setup(const char* username, const char* server)
     }
     /* The first valid one of: --username, PS3_NP_ONLINE_ID, and -- online
      * only -- the OS login name. */
-    const char* named[2] = { username, getenv("PS3_NP_ONLINE_ID") };
     int found = 0;
     for (int i = 0; i < 2 && !found; i++) {
-        if (!named[i] || !*named[i]) continue;
-        found = clean_online_id(named[i], s_id);
+        const char* name = i ? getenv("PS3_NP_ONLINE_ID") : username;
+        if (!name || !*name) continue;
+        found = clean_online_id(name, s_id);
         if (!found)
             printf("[psnr] \"%s\" is not a valid online ID (3-16 letters, digits, - or _, "
-                   "starting with a letter)\n", named[i]);
+                   "starting with a letter)\n", name);
+        else if (!i)
+            set_env("PS3_NP_ONLINE_ID", s_id);   /* also the console user's name */
     }
     if (!found) {
         if (!np_psnr_enabled()) { s_id_state = 2; return; }   /* offline: "PS3Player" */

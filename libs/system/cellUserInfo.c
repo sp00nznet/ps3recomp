@@ -1,13 +1,15 @@
 /*
  * ps3recomp - cellUserInfo HLE implementation
  *
- * Reports a single default user (ID=00000001, name="User").
+ * Reports a single default user (ID=00000001, name="User", or the player's
+ * name when PS3_NP_ONLINE_ID or --username gives one).
  */
 
 #include "cellUserInfo.h"
 #include "cellSysutil.h"
 #include "ps3emu/endian.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, GUEST_PTR (guest mem) */
@@ -40,7 +42,8 @@ s32 cellUserInfoGetStat(u32 id, CellUserInfoUserStat* stat)
      * overflows the guest's stack buffer (see header comment). */
     memset(stat, 0, sizeof(CellUserInfoUserStat));
     stat->id = ps3_bswap32(EMU_USER_ID);
-    strncpy(stat->name, EMU_USER_NAME, CELL_USERINFO_USERNAME_SIZE - 1);
+    const char* name = getenv("PS3_NP_ONLINE_ID");
+    strncpy(stat->name, name && *name ? name : EMU_USER_NAME, CELL_USERINFO_USERNAME_SIZE - 1);
 
     return CELL_OK;
 }
