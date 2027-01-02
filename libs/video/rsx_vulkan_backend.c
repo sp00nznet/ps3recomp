@@ -110,6 +110,7 @@
     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
     X(vkCreateSampler) X(vkDestroySampler) \
     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+    X(vkCmdClearAttachments) \
     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
@@ -4199,7 +4200,7 @@ static void vk_eng_drop_framebuffers(void)
 static VkRenderPass vk_eng_render_pass(VkFormat cf, u32 n)
 {
     const int fi = vk_eng_rt_index(cf);
-    if (fi < 0 || n < 1 || n > RSX_BE_MAX_COLOR_TARGETS) return VK_NULL_HANDLE;
+    if (fi < 0 || n > RSX_BE_MAX_COLOR_TARGETS) return VK_NULL_HANDLE;
     if (s_e2.rp[fi][n]) return s_e2.rp[fi][n];
     VkAttachmentDescription att[RSX_BE_MAX_COLOR_TARGETS + 1];
     VkAttachmentReference   cref[RSX_BE_MAX_COLOR_TARGETS];
@@ -5329,6 +5330,57 @@ static u64 vk_eng_commit_serial(void* user, u64* completed)
     return s_vc.serial;
 }
 
+/* CLEAR_SURFACE under a scissor. vkCmdClear*Image take whole images, so this is
+ * a render pass that keeps the target and clears the rectangle in it. */
+static void vk_eng_clear_rect(VkRenderPass rp, VkFramebuffer fb, u32 w, u32 h,
+                              const VkClearAttachment* what, u32 x, u32 y, u32 cw, u32 ch)
+{
+    if (!rp || !fb || x >= w || y >= h) return;
+    const int batched = vk_eb_active();
+    if (batched ? (!s_eb_pending && vk_begin()) : vk_begin()) return;
+    vk_cmd_after_everything(s_vk.cmd);
+    const VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                                        .renderPass = rp, .framebuffer = fb,
+                                        .renderArea = { { 0, 0 }, { w, h } } };
+    const VkClearRect r = { { { (int32_t)x, (int32_t)y },
+                              { cw < w - x ? cw : w - x, ch < h - y ? ch : h - y } }, 0, 1 };
+    pvkCmdBeginRenderPass(s_vk.cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    pvkCmdClearAttachments(s_vk.cmd, 1, what, 1, &r);
+    pvkCmdEndRenderPass(s_vk.cmd);
+    if (batched) vk_eb_recorded();
+    else vk_submit_and_wait();
+}
+
+static void vk_eng_clear_color_rect(void* user, u32 surface, const float rgba[4],
+                                    u32 x, u32 y, u32 w, u32 h)
+{
+    (void)user;
+    vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+    if (!o) return;
+    VkImageView dview = vk_eng_scratch_depth(o->w, o->h);
+    VkRenderPass rp = vk_eng_render_pass(o->fmt, 1);
+    if (!dview || !rp) return;
+    VkClearAttachment a = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
+    memcpy(a.clearValue.color.float32, rgba, sizeof a.clearValue.color.float32);
+    vk_eng_clear_rect(rp, vk_eng_framebuffer(rp, &surface, 1, dview, 0xFFFFFFFFu, o->w, o->h),
+                      o->w, o->h, &a, x, y, w, h);
+}
+
+static void vk_eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float depth_value,
+                                            u8 stencil, u32 x, u32 y, u32 w, u32 h)
+{
+    (void)user;
+    vk_eng_obj* o = vk_eng_get(depth, VK_ENG_DEPTH);
+    VkClearAttachment a = { .clearValue.depthStencil = { depth_value, stencil } };
+    if (flags & RSX_BE_CLEAR_DEPTH) a.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (flags & RSX_BE_CLEAR_STENCIL) a.aspectMask |= s_vk.depth_aspect & VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (!o || !a.aspectMask) return;
+    VkRenderPass rp = vk_eng_render_pass(VK_FORMAT_R8G8B8A8_UNORM, 0);   /* the depth target alone */
+    if (!rp) return;
+    vk_eng_clear_rect(rp, vk_eng_framebuffer(rp, NULL, 0, o->im.view, depth, o->w, o->h),
+                      o->w, o->h, &a, x, y, w, h);
+}
+
 static const rsx_draw_backend s_vk_engine_backend = {
     .user                 = NULL,
     .init                 = vk_eng_init,
@@ -5369,6 +5421,8 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .commit_serial        = vk_eng_commit_serial,
     .clear_color          = vk_eng_clear_color,
     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
+    .clear_color_rect     = vk_eng_clear_color_rect,
+    .clear_depth_stencil_rect = vk_eng_clear_depth_stencil_rect,
     .present              = vk_eng_present,
     .readback             = vk_eng_readback,
     .depth_readback       = vk_eng_depth_readback,

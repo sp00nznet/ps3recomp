@@ -8798,6 +8798,45 @@ static void write_topology_indices(u32 prim, u32* indices)
     }
 }
 
+/* Guest scissor, intersected with the w x h surface. The nv40 reset value is a
+ * full-window 4096x4096; never-written regs read 0 here, so an unwritten
+ * scissor means "no scissor". A WRITTEN zero width or height is a real, empty
+ * scissor and must clip everything: GH3's gameplay venue sits under a
+ * ViewportElement whose clip window is off-screen (scissor x=1039 w=0), and
+ * drawing it full-screen painted its never-rendered texture over the whole
+ * scene. */
+static D3D12_RECT ld_scissor(const rsx_dsp_surface* sf, u32 w, u32 h)
+{
+    D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+    const u32 sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
+    const u32 sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
+    /* The scissor is in pixels too: scale it to the sample grid. */
+    const LONG ax = (LONG)sf->aa_sx, ay = (LONG)sf->aa_sy;
+    const LONG sx = (LONG)(sh & 0xFFFFu) * ax, sw = (LONG)(sh >> 16) * ax;
+    const LONG sy = (LONG)(sv & 0xFFFFu) * ay, svh = (LONG)(sv >> 16) * ay;
+    if (g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] || g.rsx.seen[M_SCISSOR_VERTICAL >> 2]) {
+        if (sx > sc.left)            sc.left   = sx;
+        if (sy > sc.top)             sc.top    = sy;
+        if (sx + sw  < sc.right)     sc.right  = sx + sw;
+        if (sy + svh < sc.bottom)    sc.bottom = sy + svh;
+        if (sc.right  < sc.left)     sc.right  = sc.left;
+        if (sc.bottom < sc.top)      sc.bottom = sc.top;
+    }
+    return sc;
+}
+
+/* What a CLEAR_SURFACE may write in a w x h target: 0 nothing, 1 all of it, 2
+ * the rectangle *rc. As eng_clear_rect (rsx_draw_engine.c) has it: only a
+ * scissor narrower than the surface clip makes a clear partial. */
+static int ld_clear_rect(const rsx_dsp_surface* sf, u32 w, u32 h, D3D12_RECT* rc)
+{
+    if (sf->clip_w && sf->clip_w < w) w = sf->clip_w;
+    if (sf->clip_h && sf->clip_h < h) h = sf->clip_h;
+    *rc = ld_scissor(sf, w, h);
+    if (rc->left >= rc->right || rc->top >= rc->bottom) return 0;
+    return rc->left || rc->top || rc->right < (LONG)w || rc->bottom < (LONG)h ? 2 : 1;
+}
+
 static void sink_end_impl(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
@@ -9597,36 +9636,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     g.cb_used += CB_BLOCK_ALIGNED;
 
     D3D12_VIEWPORT dvp = {0, 0, W, H, 0.0f, 1.0f};
-    D3D12_RECT sc = {
-        0, 0,
-        (LONG)(g.surfaces[target].w ? g.surfaces[target].w : g.width),
-        (LONG)(g.surfaces[target].h ? g.surfaces[target].h : g.height)
-    };
-    /* Guest scissor, intersected with the surface rect. The nv40 reset value
-     * is a full-window 4096x4096; never-written regs read 0 here, so an
-     * unwritten scissor means "no scissor". A WRITTEN zero width or height is
-     * a real, empty scissor and must clip everything: GH3's gameplay venue
-     * sits under a ViewportElement whose clip window is off-screen (scissor
-     * x=1039 w=0), and drawing it full-screen painted its never-rendered
-     * texture over the whole scene. */
-    {
-        const u32 sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL);
-        const u32 sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
-        /* The scissor is in pixels too: scale it to the sample grid. */
-        const LONG ax = (LONG)sf.aa_sx, ay = (LONG)sf.aa_sy;
-        const LONG sx = (LONG)(sh & 0xFFFFu) * ax, sw = (LONG)(sh >> 16) * ax;
-        const LONG sy = (LONG)(sv & 0xFFFFu) * ay, svh = (LONG)(sv >> 16) * ay;
-        const int written = g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] != 0 ||
-                            g.rsx.seen[M_SCISSOR_VERTICAL >> 2] != 0;
-        if (written) {
-            if (sx > sc.left)            sc.left   = sx;
-            if (sy > sc.top)             sc.top    = sy;
-            if (sx + sw  < sc.right)     sc.right  = sx + sw;
-            if (sy + svh < sc.bottom)    sc.bottom = sy + svh;
-            if (sc.right  < sc.left)     sc.right  = sc.left;
-            if (sc.bottom < sc.top)      sc.bottom = sc.top;
-        }
-    }
+    const D3D12_RECT sc = ld_scissor(
+        &sf, g.surfaces[target].w ? g.surfaces[target].w : g.width,
+        g.surfaces[target].h ? g.surfaces[target].h : g.height);
     g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
     g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
     /* Dynamic stencil reference (kept out of the PSO key on purpose). */
@@ -9854,6 +9866,9 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         fflush(s_csv_file);
     }
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + target);
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    D3D12_RECT rc;
     if (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) {
         const u32 c = rsx_dsp_clear_color(&g.rsx);
         float col[4] = { ((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f,
@@ -9869,12 +9884,20 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         { static int ct = -1;
           if (ct < 0) ct = getenv("LD_CLEAR_TEST") ? 1 : 0;
           if (ct) { col[0] = 1.0f; col[1] = 0.0f; col[2] = 1.0f; col[3] = 1.0f; } }
-        g.list->lpVtbl->ClearRenderTargetView(g.list, rtv, col, 0, NULL);
-        ld_surface_note_write(target, LD_SURFACE_WRITE_CLEAR);
+        /* Twisted Metal's split screen blanks the two corners no view covers,
+         * each under its scissor; cleared whole, both views were black. */
+        const int part = ld_clear_rect(&sf, g.surfaces[target].w ? g.surfaces[target].w : g.width,
+                                       g.surfaces[target].h ? g.surfaces[target].h : g.height, &rc);
+        if (part) {
+            g.list->lpVtbl->ClearRenderTargetView(g.list, rtv, col, part == 2 ? 1u : 0u,
+                                                  part == 2 ? &rc : NULL);
+            ld_surface_note_write(target, LD_SURFACE_WRITE_CLEAR);
+        }
     }
     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
-        rsx_dsp_surface sf;
-        rsx_dsp_get_surface(&g.rsx, &sf);
+        const int part = ld_clear_rect(&sf, sf.clip_w ? sf.clip_w : g.width,
+                                       sf.clip_h ? sf.clip_h : g.height, &rc);
+        if (!part) return;
         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
                                      sf.clip_w, sf.clip_h);
         D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
@@ -9897,14 +9920,15 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                            : z16 ? (float)(zs & 0xFFFFu) / 65535.0f
                                  : (float)(zs >> 8) / 16777215.0f;
             g.list->lpVtbl->ClearDepthStencilView(g.list, dsv,
-                clear_flags, cd, z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu), 0, NULL);
+                clear_flags, cd, z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu),
+                part == 2 ? 1u : 0u, part == 2 ? &rc : NULL);
         }
         if (zslot) {
             g.zdepths[zslot - 1].cleared = 1;
             g.zdepths[zslot - 1].write_gen++;
             g.zdepths[zslot - 1].pitch = sf.zeta_pitch;
             if (mask & RSX_CLEAR_DEPTH) {
-                g.zdepths[zslot - 1].had_write = 0;
+                if (part == 1) g.zdepths[zslot - 1].had_write = 0;
                 /* Each guest zeta owns a distinct live resource.  A clear
                  * invalidates its older published image; do not resolve it
                  * speculatively.  The first later texture consumer resolves

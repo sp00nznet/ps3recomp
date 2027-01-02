@@ -1169,7 +1169,8 @@ if(UNIX)
             set_target_properties(test_vulkan_vertex_cache PROPERTIES LINKER_LANGUAGE CXX)
             # Constants by row and shared descriptor sets; depth targets and
             # colour copies taken on the GPU inside a batch.
-            foreach(_vk_test test_vulkan_draw_cost test_vulkan_depth_as_color test_vulkan_volume)
+            foreach(_vk_test test_vulkan_draw_cost test_vulkan_depth_as_color test_vulkan_volume
+                             test_vulkan_rect_clears)
                 add_executable(${_vk_test}
                     libs/video/tests/${_vk_test}.c
                     libs/video/rsx_shader_spirv.cpp
