@@ -650,7 +650,7 @@ int main(void)
     }
 
     /* Per-source input precision modifiers: DWORD2 bits 19-21 (SRC0), 22-24
-     * (SRC1) and 25-27 (SRC2) clamp the operand after abs and before negate.
+     * (SRC1) and 25-27 (SRC2) clamp the operand before abs and negate.
      * 1 half, 2 fixed12, 3 fixed9, 4 saturate; 0 and 5-7 leave it alone. */
     {
         static const char* const range[8] = {
@@ -680,7 +680,7 @@ int main(void)
             }
         }
 
-        /* abs is applied first, then the clamp, then the negate:
+        /* The clamp is applied first, then abs, then the negate:
          * MUL r1, -|r0|, r0 with SRC0 fixed9. */
         u8 prog[16];
         put_word(prog + 0, OPC(0x02) | OUTMASK_ALL | OUTREG(1) | END);
@@ -689,7 +689,16 @@ int main(void)
         put_word(prog + 12, 0);
         rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
         check("prec_mod_abs_clamp_negate", hlsl,
-              "-(clamp(abs((r[0]).xyzw), -1.0, 1.0))");
+              "-(abs(clamp((r[0]).xyzw, -1.0, 1.0)))");
+
+        /* sqrt(saturate(x)) as Sony's compiler writes it: DIVSQ r1, |r0|, r0
+         * with both sources saturated. The numerator of a negative x is 0. */
+        put_word(prog + 0, OPC(0x3B) | OUTMASK_ALL | OUTREG(1) | END);
+        put_word(prog + 4, T_TEMP | REG(0) | SWZ_IDENT | EXEC_ALWAYS | (1u << 29));
+        put_word(prog + 8, T_TEMP | REG(0) | SWZ_IDENT | (4u << 19) | (4u << 22));
+        rsx_fp_decompile(prog, sizeof(prog), CTRL_32BIT, hlsl, sizeof(hlsl));
+        check("sqrt_of_saturate", hlsl,
+              "(abs(clamp((r[0]).xyzw, 0.0, 1.0))) / sqrt(abs((clamp((r[0]).xyzw, 0.0, 1.0)).x))");
     }
 
     /* Soft-particle fade through the whole decompile: a synthetic, hand-encoded
@@ -725,7 +734,7 @@ int main(void)
               "    { float4 _v = (float4)(rsx_tex[0].Sample(rsx_samp[0], ((input.tc0).xyzw).xy)); r[1].xyzw = _v.xyzw; }\n"
               "    { float4 _v = (float4)(rsx_tex[1].Sample(rsx_samp[1], ((input.tc1).xyzw).xy)); r[5].xyzw = _v.xyzw; }\n"
               "    { float4 _v = (float4)(((r[5]).xyzw) + (-((float4(0.25,0.25,0.25,0.25)).xyzw))); r[5].xyzw = _v.xyzw; }\n"
-              "    { float4 _v = (float4)(((r[1]).xyzw) * (clamp(abs((r[5]).xyzw), -1.0, 1.0))); r[0].xyzw = _v.xyzw; }\n");
+              "    { float4 _v = (float4)(((r[1]).xyzw) * (abs(clamp((r[5]).xyzw, -1.0, 1.0)))); r[0].xyzw = _v.xyzw; }\n");
         check("soft_particle_export", hlsl, "    float4 _o = r[0];\n");
 
         /* The same program with the modifier cleared keeps the raw operand. */

@@ -393,12 +393,16 @@ typedef struct {
 
 /* Each source operand carries a 3-bit input precision modifier in DWORD2:
  * bits 19-21 for SRC0, 22-24 for SRC1, 25-27 for SRC2. The hardware clamps the
- * operand to that precision's range after abs and before negate:
+ * operand to that precision's range, then takes abs, then negates:
  *   1 half    [-65504, 65504]
  *   2 fixed12 [-2, 2]
  *   3 fixed9  [-1, 1]
  *   4 saturate [0, 1]
- * 0 (and the values above 4) leave the operand as it is. A soft-particle
+ * 0 (and the values above 4) leave the operand as it is. Sony's compiler shows
+ * the order: abs(saturate(x)) becomes |x| with modifier 4, saturate(abs(x)) |x|
+ * with modifier 3, and sqrt(saturate(x)) DIVSQ |x|, x with 4 on both. Taking abs
+ * first, that root was |x| / 0 for every negative x: Twisted Metal's chrome came
+ * out at infinity wherever its normal points down. A soft-particle
  * program that fades with MUL r, tex, |depth difference| and marks that source
  * fixed9 relies on it: unclamped, the difference in metres saturates every
  * fade to full opacity. */
@@ -488,18 +492,14 @@ static void emit_src(const Src* s, u32 input_src, int persp, const float* k, int
             snprintf(base, sizeof(base), "float4(0,0,0,0)");
     }
 
-    char swz[160];
-    snprintf(swz, sizeof(swz), "(%s).%s", base, s->swz);
+    char swz[192];
+    const char* range = fp_src_prec_clamp(s->prec);
+    if (range) snprintf(swz, sizeof(swz), "clamp((%s).%s, %s)", base, s->swz, range);
+    else       snprintf(swz, sizeof(swz), "(%s).%s", base, s->swz);
 
     const char* pre = "";
     const char* post = "";
     if (s->abs)    { pre = "abs("; post = ")"; }
-    const char* range = fp_src_prec_clamp(s->prec);
-    if (range) {   /* abs, then the precision clamp, then negate */
-        snprintf(buf, bufsz, s->negate ? "-(clamp(%s%s%s, %s))" : "clamp(%s%s%s, %s)",
-                 pre, swz, post, range);
-        return;
-    }
     if (s->negate) snprintf(buf, bufsz, "-(%s%s%s)", pre, swz, post);
     else           snprintf(buf, bufsz, "%s%s%s", pre, swz, post);
 }
