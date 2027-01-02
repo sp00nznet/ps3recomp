@@ -1,15 +1,16 @@
 # Native on-screen keyboard (cellOskDialog)
 
-By default `cellOskDialog` is a stub that answers with an empty or configured
-string. A build can instead route the dialog to a native host, so that a user
-answers a real prompt and the title sees the normal lifecycle. Hosts are opt-in
-at configure time; without one nothing changes.
+`cellOskDialog` goes to a native host, so that a user answers a real prompt and
+the title sees the normal lifecycle. The Windows host is built by default, the
+others are opt-in at configure time. In a build without one a title's request
+for text fails, with a line in the log, unless the port's own code calls
+`cellOskDialogInit()` and `cellOskDialogSetDefaultResponse()` first.
 
 | CMake option | Platforms | Host |
 |---|---|---|
 | `PS3RECOMP_NATIVE_OSK_HEADLESS` | POSIX other than macOS | No window: the dialog opens with its initial text and is confirmed only through the control mailbox (below). |
 | `PS3RECOMP_NATIVE_OSK_MACOS` | macOS | An AppKit sheet on the Metal backend's game window (below). |
-| `PS3RECOMP_NATIVE_OSK_WINDOWS` | Windows | A small dialog owned by the game window of the null/live or D3D12 backend (below). |
+| `PS3RECOMP_NATIVE_OSK_WINDOWS` (on by default) | Windows | A small dialog owned by the game window (below). |
 
 ## Lifecycle
 
@@ -64,8 +65,8 @@ replaced. The host never activates the application.
 
 ## Windows host
 
-With `PS3RECOMP_NATIVE_OSK_WINDOWS=ON` the null/live and D3D12 backends
-register their game window, and a request shows as a small window owned by it:
+Each backend (null/live, D3D12, Vulkan) registers its game window, and a
+request shows as a small window owned by it:
 the prompt, an edit control with the initial text (masked for password panels,
 read-only for a zero limit), OK and Cancel. The dialog is created, fed and
 destroyed only on the thread that owns the game window, from that backend's
@@ -95,8 +96,8 @@ from the environment.
   typed keys reaching the sheet and not the game view, the control mailbox,
   the focus hand-back guards (another window, a follow-up sheet, a replaced
   window, another application, abort) and parent close.
-- `python tools/test_native_osk_windows.py --runtime-library <ps3recomp_runtime.lib>`
-  (Windows; a `/MT` runtime built with `PS3RECOMP_NATIVE_OSK_WINDOWS=ON`) drives
+- `python tools/test_native_osk_windows.py [--runtime-library <ps3recomp_runtime.lib>]`
+  (Windows; takes `build/ps3recomp_runtime.lib` by default) drives
   real NID dispatch and the real dialog controls over a real parent window on
   a private desktop: Unicode prompt, prefill and typed text, limits, secure
   Cancel, read-only zero limit, abort before and after opening, closes that

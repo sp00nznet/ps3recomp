@@ -61,6 +61,7 @@
 #include "rsx_draw_engine.h"
 #include "metal_frame_rate.h"   /* portable bounded present-rate statistics */
 #include "rsx_present_thread.h"
+#include "../misc/osk_native.h"
 #include "vulkan/rsx_vk_fallback_vert.spv.h"
 #include "vulkan/rsx_vk_fallback_frag.spv.h"
 
@@ -2049,6 +2050,9 @@ static void vk_window_drop(const char* why)
 #ifdef _WIN32
         if (s_vk.fullscreen) ShowCursor(TRUE);
         s_vk.fullscreen = 0;
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+        osk_native_win32_set_window(NULL);
+#endif
         DestroyWindow(s_vk.window);
 #else
         SDL_DestroyWindow(s_vk.window);
@@ -2158,6 +2162,9 @@ static void vk_window_open(const char* title)
     /* PS3RECOMP_FULLSCREEN=1 (--fullscreen), the same for every backend; PS3RECOMP_VK_FULLSCREEN is the older name. */
     if (vk_env_on("PS3RECOMP_FULLSCREEN") || vk_env_on("PS3RECOMP_VK_FULLSCREEN"))
         vk_window_set_fullscreen(1);
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+    osk_native_win32_set_window(s_vk.window);
+#endif
     s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
     s_vk.inst_exts[1] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
     s_vk.inst_ext_count = 2;
@@ -5663,10 +5670,16 @@ int rsx_vulkan_backend_pump_messages(void)
     if (!s_vk.windowed) return 0;
     MSG msg;
     int quit = 0;
-    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+    osk_native_win32_pump();   /* the on-screen keyboard's dialog lives on this thread */
+#endif
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) { quit = 1; continue; }
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+        if (osk_native_win32_handle_message(&msg)) continue;
+#endif
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
     }
     return (quit || s_vk.window_closed) ? -1 : 0;
 #else

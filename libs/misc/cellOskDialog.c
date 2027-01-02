@@ -133,8 +133,11 @@ s32 cellOskDialogLoadAsync(u32 container,
 #endif
     (void)container; (void)dialogParam;
 
-    if (!s_osk_initialized)
+    if (!s_osk_initialized) {
+        /* Sony's library has no Init: only a port's own code gets past this. */
+        printf("[cellOskDialog] LoadAsync refused: no on-screen keyboard in this build (docs/NATIVE_OSK.md)\n");
         return CELL_OSK_ERROR_NOT_INITIALIZED;
+    }
 
     if (s_osk_loaded)
         return CELL_OSK_ERROR_DIALOG_ALREADY_LOADED;

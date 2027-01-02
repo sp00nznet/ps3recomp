@@ -8,7 +8,7 @@
  * only the user interface: it receives a copied request and reports back with
  * host-owned data. No guest address crosses into a host.
  *
- * Hosts are opt-in at build time:
+ * Hosts are opt-in at build time, except the Windows one:
  *   PS3RECOMP_NATIVE_OSK_HEADLESS  POSIX without a toolkit dialog; a dialog is
  *                                  confirmed only through the control mailbox
  *                                  (osk_headless.c).
