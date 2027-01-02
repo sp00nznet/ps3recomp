@@ -578,7 +578,8 @@ Windows.*
   draw into part of a surface by naming an address inside it, or with a smaller
   clip, and then use the whole. Each was an image of its own: where two players of
   *Twisted Metal* choose their cars, one view came from an older picture and the
-  other covered the screen.
+  other covered the screen. A texture over part of a target shows that part, no
+  longer the whole squeezed into it: the camera of a remote bomb.
 - **A mesh of more than 65,536 indices is drawn whole.** libgcm cuts a draw into
   packets of 256, and the D3D12 live renderer and the shared draw engine (Vulkan,
   Metal) kept 256 of them and dropped the rest. *Twisted Metal*'s largest map has
