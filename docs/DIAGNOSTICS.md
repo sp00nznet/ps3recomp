@@ -443,7 +443,7 @@ not changed while a title runs.
 ## `LBP`
 
 - **`LBP_HLE_JOBDONE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3254`
+  `runtime/spu/spu_channels.c:3261`
 - **`LBP_NO_TASKSET`** — null base and DMAs EVERYTHING from EA 0 (observed on LBP's FMOD mixer: 105k GETs from ea=0x0, degenerate handler targets -> branch-to-0, and the PPU pump blocks forever on EventFlag 0x0100). Planting it makes the mixer read the real FMOD control block (0x0094F5xx) and the EventFlag handshake completes. Default ON; LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
   `runtime/spu/spu_workload.c:1176`
 - **`LBP_PERSIST_LS`** — _(no description in source)_
@@ -1506,7 +1506,7 @@ not changed while a title runs.
 - **`SPU_DMA_WATCH`** — SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers this guest address. A DMA landing in the loaded ELF image is always a bug, and it is invisible to the sampling traces -- YDKJ had an SPU job writing over the title's own OPD table at 0x00530D78, which turned every call through it into "code 0x00000000 not registered". */
   `runtime/spu/spu_dma.h:298`
 - **`SPU_DSPDESC`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3405`
+  `runtime/spu/spu_channels.c:3412`
 - **`SPU_DSP_IMAGE_EA`** — _(no description in source)_
   `runtime/spu/spu_dma.h:647`
 - **`SPU_DUMP_GET`** — _(no description in source)_
@@ -1534,7 +1534,7 @@ not changed while a title runs.
 - **`SPU_HOST_STACK_BIG`** — _(no description in source)_
   `runtime/syscalls/lv2_register.c:689`
 - **`SPU_IBCOV`** — SPU_IBCOV: image-3 (Bink SPU) PC-page coverage. Track which 0x1000-byte LS pages the task's indirect branches land in; dump the set periodically. If coverage stays in the kernel/wait region (~0x13xxx) the decode routine never runs; if it spans a wide high range, decode executes but doesn't output. */
-  `runtime/spu/spu_channels.c:2950`
+  `runtime/spu/spu_channels.c:2959`
 - **`SPU_IMAGE_DIAG`** — SPU_IMAGE_DIAG=1: r6 is a caller-supplied guest buffer that differs on every call, which this handler ignores -- it points the segments at the source image instead. Show the segments written and what the caller's buffer holds, to establish whether the caller expects it to be filled. */
   `runtime/ppu/ppu_sysprx.cpp:969`
 - **`SPU_IMG_DUMP`** — _(no description in source)_
@@ -1542,9 +1542,9 @@ not changed while a title runs.
 - **`SPU_INTERP_STATS`** — _(no description in source)_
   `runtime/spu/spu_interp.c:401`
 - **`SPU_INTERP_UNLIFTED`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3073`  _(+1 more sites)_
+  `runtime/spu/spu_channels.c:2840`
 - **`SPU_IRQTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:2849`  _(+3 more sites)_
+  `runtime/spu/spu_channels.c:2858`  _(+3 more sites)_
 - **`SPU_IRQWAIT_DIAG`** — _(no description in source)_
   `runtime/spu/spu_drain.c:392`
 - **`SPU_IRQWAIT_LS`** — _(no description in source)_
@@ -1552,13 +1552,13 @@ not changed while a title runs.
 - **`SPU_JOBDRAIN`** — _(no description in source)_
   `runtime/spu/spu_drain.c:89`  _(+1 more sites)_
 - **`SPU_JOBEXEC`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3275`
+  `runtime/spu/spu_channels.c:3282`
 - **`SPU_JOBEXEC_DUMP`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3286`
+  `runtime/spu/spu_channels.c:3293`
 - **`SPU_JOBPROF`** — _(no description in source)_
   `runtime/spu/spu_workload.c:1445`
 - **`SPU_JOBTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3205`
+  `runtime/spu/spu_channels.c:3212`
 - **`SPU_LLARWATCH`** — _(no description in source)_
   `runtime/spu/spu_channels.c:851`
 - **`SPU_LOCKGUARD`** — _(no description in source)_
@@ -1592,9 +1592,9 @@ not changed while a title runs.
 - **`SPU_MFC_TRACE`** — SPU_MFC_TRACE: attribute silent DMA-poll loops (a wedged task whose host thread samples "in ntdll" because VirtualQuery dominates). Prints every 64k-th transfer per thread: enough to see the loop's pc/ea. */
   `runtime/spu/spu_dma.h:434`  _(+1 more sites)_
 - **`SPU_MISS_DUMP_IMG`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3418`
+  `runtime/spu/spu_channels.c:3425`
 - **`SPU_MISS_DUMP_PCMIN`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3419`
+  `runtime/spu/spu_channels.c:3426`
 - **`SPU_MISS_FATAL`** — _(no description in source)_
   `runtime/spu/spu_workload.c:435`
 - **`SPU_NO_LS0_END`** — _(no description in source)_
@@ -1660,17 +1660,17 @@ not changed while a title runs.
 - **`SPU_TAILRET`** — _(no description in source)_
   `runtime/spu/spu_drain.c:517`
 - **`SPU_TRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3529`
+  `runtime/spu/spu_channels.c:3536`
 - **`SPU_TRACE_AT_WALL`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3509`
-- **`SPU_TRACE_FILE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3528`
-- **`SPU_TRACE_FLOWCTX`** — _(no description in source)_
   `runtime/spu/spu_channels.c:3516`
+- **`SPU_TRACE_FILE`** — _(no description in source)_
+  `runtime/spu/spu_channels.c:3535`
+- **`SPU_TRACE_FLOWCTX`** — _(no description in source)_
+  `runtime/spu/spu_channels.c:3523`
 - **`SPU_TRACE_IMG`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3522`
+  `runtime/spu/spu_channels.c:3529`
 - **`SPU_TRACE_MAX`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:3531`
+  `runtime/spu/spu_channels.c:3538`
 - **`SPU_VRAMPC`** — _(no description in source)_
   `runtime/spu/spu_dma.h:1266`
 - **`SPU_WATCHEA`** — _(no description in source)_
@@ -2012,7 +2012,7 @@ not changed while a title runs.
 - **`YDKJ_NO_CRI_CTX`** — task ELF directly, so LS 0x2700 is empty and the task branch-to-0's: cri func_00026DE0 reads syscallAddr@0x27C4 (=0) and branches there. Plant a minimal context so the task-API call lands on the HLE syscall trampoline (LS 0xA70, intercepted in spu_channels.c) + the task descriptor @0x2FB0. Adopted from JonathanDC64/ps3recomp (aaea4158). Gate: default on for image 22 unless YDKJ_NO_CRI_CTX. */
   `runtime/spu/spu_workload.c:1073`
 - **`YDKJ_NO_CRI_R4`** — YDKJ_CRI_R4: the taskset policy entry (LS 0xA00, image 23) writes r4 into SpursTasksetContext.taskset @LS 0x27B8 (per RPCS3 cellSpursSpu.cpp). Our kernel->policy handoff doesn't convey the taskset EA, so the policy DMAs the taskset from garbage -> waiting!=0 -> wrong resume path -> savedContextLr=0. Inject r4 = taskset EA (0x0F000000) at the policy entry dispatch (this is the exact point before the entry reads r4, after the kernel's arg setup). */
-  `runtime/spu/spu_channels.c:2930`  _(+1 more sites)_
+  `runtime/spu/spu_channels.c:2939`  _(+1 more sites)_
 - **`YDKJ_NO_PORTROUTE`** — _(no description in source)_
   `runtime/syscalls/sys_event.c:1281`
 - **`YDKJ_NO_REENTRY_ISO`** — results go via r3 / guest pointers, so isolating the frame is safe. */ Default ON: without isolation the libsre fn runs at the caller's r1 and its prologue `std r2,40(r1)` clobbers the caller's reserved TOC slot at 0x28(r1) -> caller reloads r2=0 -> null TOC -> func_002B03AC spin -> no draws. Isolating r1 to a fresh slice keeps the caller frame intact. Opt out with YDKJ_NO_REENTRY_ISO=1. */
@@ -2024,7 +2024,7 @@ not changed while a title runs.
 - **`YDKJ_PAD_DELAY`** — _(no description in source)_
   `libs/input/cellPad.c:1107`
 - **`YDKJ_POLTRACE`** — _(no description in source)_
-  `runtime/spu/spu_channels.c:2974`
+  `runtime/spu/spu_channels.c:2983`
 - **`YDKJ_Q23STACK`** — Diagnostic: main-thread per-frame poll on q=2/q=3 (timeout ~30us) never advances to content. Dump its guest call chain to identify the frame-loop function + the value it waits on. Fires a few times. YDKJ_Q23STACK. */
   `runtime/syscalls/sys_event.c:615`
 - **`YDKJ_RDY_D2`** — Match the observed real port_send(port=4) shape: data1=0, data2=1, data3=0. source is the port name; use a SPURS-ish tag. Env YDKJ_RDY_D2 overrides data2 for quick format experiments. */
@@ -2042,7 +2042,7 @@ not changed while a title runs.
 - **`YDKJ_SPUTASK`** — SPURS bring-up: when a PPU thread is about to block forever for SPU completion (libsre created the taskset correctly but never started its SPU kernel), drive the title's REAL lifted SPU task runtime (image 22 @guest 0x004F5F80) against the recorded SPURS context. It claims the ready task from libsre's taskset and runs the task body -- real recompiled SPU code, not a synthesized completion. Gated by YDKJ_SPUTASK; fire once. */
   `runtime/syscalls/sys_event.c:545`
 - **`YDKJ_SPU_LSDUMP`** — State-diff oracle: dump full LS + all GPRs at the branch-to-0 so it can be compared byte-for-byte against the RPCS3 savestate LS of the same (cri_mpv) task. Path from YDKJ_SPU_LSDUMP, else ./recomp_spu_ls.bin. */
-  `runtime/spu/spu_channels.c:3436`
+  `runtime/spu/spu_channels.c:3443`
 - **`YDKJ_SPU_TRACE`** — YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
   `runtime/spu/spu_interp.c:465`
 - **`YDKJ_STOP_HALT`** — _(no description in source)_

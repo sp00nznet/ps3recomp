@@ -2832,6 +2832,15 @@ void spu_indirect_branch(spu_context* ctx)
     SPU_TAIL(spu_indirect_branch_full(ctx));
 }
 
+/* Runs code no lift has (see its use below). A port may turn it on by default,
+ * so 0 has to turn it off. */
+static int interp_unlifted(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); on = e && *e && *e != '0'; }
+    return on;
+}
+
 static void spu_indirect_branch_full(spu_context* ctx)
 {
     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
@@ -3070,7 +3079,7 @@ static void spu_indirect_branch_full(spu_context* ctx)
             seen[n_seen++] = ctx->pc;
             fprintf(stderr, "[spu] img=%d branched into unlifted LS 0x%05X (lr=0x%05X)%s\n",
                     ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
-                    getenv("SPU_INTERP_UNLIFTED") ? "" :
+                    interp_unlifted() ? "" :
                     " -- ending the job. If the title loads this code itself (a firmware codec, a plugin), "
                     "SPU_INTERP_UNLIFTED=1 runs it in the interpreter");
             { fprintf(stderr, "      last dispatched PCs (oldest first):");
@@ -3104,9 +3113,7 @@ static void spu_indirect_branch_full(spu_context* ctx)
         { uint32_t p = ctx->pc & SPU_LS_MASK;
           uint32_t w0 = ((uint32_t)ctx->ls[p] << 24) | ((uint32_t)ctx->ls[p+1] << 16) |
                         ((uint32_t)ctx->ls[p+2] << 8) | ctx->ls[p+3];
-          static int s_iu = -1;
-          if (s_iu < 0) { const char* e = getenv("SPU_INTERP_UNLIFTED"); s_iu = e ? 1 : 0; }
-          if (s_iu && w0) {
+          if (w0 && interp_unlifted()) {
               static int _n = 0;
               if (PS3_LOG_FIRST(_n, 8))
                   fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
