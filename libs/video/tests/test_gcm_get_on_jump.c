@@ -11,6 +11,9 @@
  * get each time: in A it is where the pass started, in B it must already be
  * B's start. A self-JUMP (park) publishes nothing, and get ends at put.
  *
+ * Also here: the ring's two recycle paths, the callback's and the walker's own
+ * for a title that writes past `end`.
+ *
  * gcc -std=gnu17 -I include -I libs/video
  *   libs/video/tests/test_gcm_get_on_jump.c -ffunction-sections
  *   -fdata-sections -Wl,--gc-sections -pthread -o /tmp/test_gcm_get_on_jump
@@ -154,6 +157,32 @@ static void check_recycle(u32 ctrl, u32 start_get)
     check(s_fifo_back_jumps == jumps + 1 && vm_read32(ctrl) == 0, "empty recycle changes nothing");
 }
 
+/* The walker recycles the buffer of a title that wrote past `end`. It reads the
+ * context while the title may be moving it to the next block: an old `end` with
+ * the new `current` is not an overrun. */
+static void check_overrun(u32 ctx_out, u32 ctrl)
+{
+    const u32 ctx = host_alloc(16, 4), a = IO_ADDR + SEG_B, b = a + 0x1000u;
+    const u32 put = put_probe(SEG_B, 5);
+    gw32(ctx_out, ctx);
+    s_fifo_getoff = put;
+    vm_write32(ctrl + 4, put);
+    vm_write32(ctrl, put);
+
+    gw32(ctx, a); gw32(ctx + 4, b - 8); gw32(ctx + 8, b);           /* torn */
+    cellGcm_rsx_process_fifo();
+    check(vm_read32(ctx + 8) == b && s_fifo_getoff == put, "a half-switched context is left alone");
+    gw32(ctx, b); gw32(ctx + 4, b + 0x1000u - 8);                   /* the switch is done */
+    cellGcm_rsx_process_fifo();
+    check(vm_read32(ctx + 8) == b && s_fifo_getoff == put, "so is the next block");
+
+    gw32(ctx, a); gw32(ctx + 4, b - 8); gw32(ctx + 8, b + 0x40);    /* and stays */
+    cellGcm_rsx_process_fifo();
+    cellGcm_rsx_process_fifo();
+    check(vm_read32(ctx + 8) == a && vm_read32(ctrl) == SEG_B && s_fifo_getoff == SEG_B,
+          "a real overrun is recycled one pass later");
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -186,6 +215,7 @@ int main(void)
 
     check_recycle(ctrl, 0); /* publishing PUT=0 immediately would hide the tail */
     check_recycle(ctrl, 8); /* the first command was already consumed */
+    check_overrun(ctx_out, ctrl);
 
     printf("[gcm_get_on_jump] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     free(vm_base);

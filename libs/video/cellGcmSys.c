@@ -3711,8 +3711,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * overruns first, so the first overrun is recycled by the path above
          * and near-end recycling is enabled from then on. */
         static int s_title_overran = 0;
+        /* ...and seen twice. This thread reads the three words while the title
+         * may be moving its context to the next block: the old `end` with the
+         * new `current` looks overrun too. Recycling then runs the block
+         * again, NOTIFYs and labels included, and every later frame waits for
+         * a label one frame off (Twisted Metal, which chains 256 KB blocks).
+         * A real overrun is still there, on the same buffer, a pass later. */
+        static u32 s_over_begin = 0, s_over_end = 0;
+        const int over = begin && end > begin && cur > end;   /* `end` is the last word: cur == end is full, not overrun */
+        const int over_again = over && s_over_begin == begin && s_over_end == end;
+        s_over_begin = over ? begin : 0;
+        s_over_end   = over ? end : 0;
         if (s_fifo_recycle_waiting) head_consumed = 0;   /* its callback is recycling */
-        else if (begin && end > begin && cur > end) { head_consumed = 1; s_title_overran = 1; }   /* `end` is the last word: cur == end is full, not overrun */
+        else if (over && !over_again) head_consumed = 0;
+        else if (over) { head_consumed = 1; s_title_overran = 1; }
         if (begin && end > begin && cur >= begin && cur + GCM_RECYCLE_SLACK >= end
                 && head_consumed && s_title_overran) {
             u32 io_begin = gcm_ea2io(begin);
