@@ -930,7 +930,7 @@ not changed while a title runs.
 - **`PS3_NO_GUEST_PTR_TRAP`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:134`  _(+1 more sites)_
 - **`PS3_NO_JOBCHAIN`** — _(no description in source)_
-  `libs/spurs/cellSpurs.c:4093`
+  `libs/spurs/cellSpurs.c:4114`
 - **`PS3_NO_SAIL`** — PS3_NO_SAIL=1: report that the player cannot be created. On hardware this call spawns the SAIL player's own worker threads, and a title that then waits for one of them to signal readiness will wait forever against a stub that spawns nothing. Failing cleanly lets a title take its "no video" path instead of deadlocking during setup. */
   `libs/codec/cellSail.c:508`
 - **`PS3_NO_SPURS_PM`** — _(no description in source)_
@@ -1709,9 +1709,9 @@ not changed while a title runs.
 - **`SPURS_IDLE_PROBE`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:2477`
 - **`SPURS_JC_DELAY`** — TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and picks up jobs as the PPU appends them + fills their descriptors. Our walk is one-shot; if it reads descriptors before the PPU populates the I/O (n_dma=0, empty ioBuffer), deferring the walk should let real I/O appear. Confirms timing-vs-never before committing to the async rewrite. */
-  `libs/spurs/cellSpurs.c:4036`
+  `libs/spurs/cellSpurs.c:4057`
 - **`SPURS_JC_PARALLEL`** — _(no description in source)_
-  `libs/spurs/cellSpurs.c:3767`
+  `libs/spurs/cellSpurs.c:3766`
 - **`SPURS_JOB_DESCDUMP`** — _(no description in source)_
   `runtime/spu/spurs_job.c:346`  _(+1 more sites)_
 - **`SPURS_JOB_DUMP`** — _(no description in source)_
@@ -1737,9 +1737,9 @@ not changed while a title runs.
 - **`SPURS_PM_TRACE`** — _(no description in source)_
   `runtime/spu/spurs_policy.c:401`  _(+2 more sites)_
 - **`SPURS_QUEUE_PUSH`** — _(no description in source)_
-  `libs/spurs/cellSpurs.c:4318`
+  `libs/spurs/cellSpurs.c:4339`
 - **`SPURS_SHUTDOWN_MS`** — _(no description in source)_
-  `libs/spurs/cellSpurs.c:4571`
+  `libs/spurs/cellSpurs.c:4592`
 - **`SPURS_TASKATTR_DESC`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:1832`
 - **`SPURS_TASKATTR_LEGACY`** — _(no description in source)_
