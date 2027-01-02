@@ -158,8 +158,8 @@ Tracks which PS3 system modules are loaded. Games call `cellSysmoduleLoadModule(
 - `cellSysutilGetSystemParamString(id, buf, size)` — query string parameters (username, etc.)
 
 **Background Music:**
-- `cellSysutilEnableBGMPlayback()` / `cellSysutilDisableBGMPlayback()`
-- `cellSysutilGetBGMPlaybackStatus()` — returns disabled by default
+- `cellSysutilEnableBgmPlayback()` / `cellSysutilDisableBgmPlayback()`
+- `cellSysutilGetBgmPlaybackStatus()` / `…Status2()` — always "stopped": the user's own music from the console's menu does not exist here. FMOD asks, and mutes the title's `music` group while that music plays
 
 **System Cache:**
 - `cellSysutilGetSystemCacheDirectory(path)` — returns a temp cache path
