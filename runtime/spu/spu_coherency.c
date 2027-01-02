@@ -528,9 +528,9 @@ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 void spu_coh_notify_write_except(uint32_t ea, const void* self)
 {
     uint32_t line = ea & ~127u;
+    spu_coh_wake_watches(line);   /* first: one may clear the bit it waits for */
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
-    spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
     for (unsigned i = 0; i < s_coh_n; i++) {
@@ -549,9 +549,9 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
 void spu_coh_notify_write(uint32_t ea)
 {
     uint32_t line = ea & ~127u;
+    spu_coh_wake_watches(line);   /* first: one may clear the bit it waits for */
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
-    spu_coh_wake_watches(line);
     if (spu_coh_live_idle(line)) return;   /* no SPU can hold this line now */
     for (unsigned i = 0; i < SPU_COH_PREFETCH; i++) spu_coh_prefetch_holder(i);
     for (unsigned i = 0; i < s_coh_n; i++) {

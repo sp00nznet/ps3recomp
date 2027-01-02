@@ -84,6 +84,70 @@ jobs:
           [ "$rc" -eq 0 ]
           ! grep -qE 'VUID|SYNC-HAZARD|SKIP' point.log
 
+      # The same frame with and without the converted-vertex cache, batched
+      # and not.
+      - name: Converted-vertex cache through the engine
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_vertex_cache
+          rc=0; ./build/test_vulkan_vertex_cache > vcache.log 2>&1 || rc=$?
+          PS3RECOMP_VK_KICK=1 PS3RECOMP_VK_KICK_DRAWS=1 ./build/test_vulkan_vertex_cache >> vcache.log 2>&1 || rc=$?
+          cat vcache.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' vcache.log
+
+      # Constants by row and shared descriptor sets leave the picture alone.
+      # The second run hands the GPU every draw of a batch as it is recorded.
+      - name: Constants and descriptor sets of a draw
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_draw_cost
+          rc=0; ./build/test_vulkan_draw_cost > cost.log 2>&1 || rc=$?
+          PS3RECOMP_VK_KICK=1 PS3RECOMP_VK_KICK_DRAWS=1 ./build/test_vulkan_draw_cost >> cost.log 2>&1 || rc=$?
+          cat cost.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' cost.log
+
+      # Depth read as A8R8G8B8 or DEPTH16, and colour snapshots: what the
+      # store through guest memory gives, in command order inside a batch.
+      - name: Depth as colour on the GPU
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_depth_as_color
+          printf 'khronos_validation.validate_core = true\nkhronos_validation.validate_sync = true\n' > vk_layer_settings.txt
+          export VK_LAYER_SETTINGS_PATH=$PWD/vk_layer_settings.txt
+          rc=0; ./build/test_vulkan_depth_as_color > dac.log 2>&1 || rc=$?
+          cat dac.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' dac.log
+
+      # Every texel of a 3-D texture from its own slice and level.
+      - name: 3-D texture
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_volume
+          rc=0; ./build/test_vulkan_volume > volume.log 2>&1 || rc=$?
+          cat volume.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' volume.log
+
+      # A clear under a scissor leaves the rest of the target.
+      - name: Rectangle clears
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_rect_clears
+          printf 'khronos_validation.validate_core = true\nkhronos_validation.validate_sync = true\n' > vk_layer_settings.txt
+          export VK_LAYER_SETTINGS_PATH=$PWD/vk_layer_settings.txt
+          rc=0; ./build/test_vulkan_rect_clears > clears.log 2>&1 || rc=$?
+          cat clears.log
+          [ "$rc" -eq 0 ]
+          ! grep -qE 'VUID|SYNC-HAZARD|SKIP' clears.log
+
       # PS3RECOMP_VK_DIRECT_PRESENT: a direct engine present (no read-back, no
       # CPU wait) must leave the same frame a read-back present does, with
       # the validation layer's synchronization checks on, unbatched and
@@ -129,6 +193,27 @@ jobs:
             cmp "dump-$batch-readback.ppm" "dump-$batch-thread.ppm" || { echo "::error::batch=$batch: threaded and read-back dumps differ"; fail=1; }
           done
           cmp frame-0-0.bin frame-1-0.bin || { echo "::error::batched and unbatched frames differ"; fail=1; }
+          exit $fail
+
+      # PS3RECOMP_VK_POST_AA=fxaa smooths the shown picture and nothing else.
+      - name: Post-process anti-aliasing of the display image
+        env:
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_post_aa
+          fail=0
+          for aa in off fxaa; do
+            for mode in 0 1 thread; do
+              rc=0; direct=0; thread=0
+              [ "$mode" = 1 ] && direct=1
+              [ "$mode" = thread ] && thread=1
+              PS3RECOMP_VK_POST_AA=$aa PS3RECOMP_VK_DIRECT_PRESENT=$direct PS3RECOMP_RSX_PRESENT_THREAD=$thread \
+                ./build/test_vulkan_post_aa > run.log 2>&1 || rc=$?
+              echo "::group::aa=$aa mode=$mode -> exit $rc"; cat run.log; echo "::endgroup::"
+              [ "$rc" -eq 0 ] || { echo "::error::aa=$aa mode=$mode: exit $rc"; fail=1; }
+              if grep -qE "VUID|SYNC-HAZARD|SKIP" run.log; then echo "::error::aa=$aa mode=$mode: validation messages or skipped"; fail=1; fi
+            done
+          done
           exit $fail
 
       - name: Fixed-function path (no guest programs)

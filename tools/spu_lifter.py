@@ -511,6 +511,7 @@ def compute_link_returns(insns, bounds) -> set:
 
 _GPR = re.compile(r"ctx->gpr\[(\d+)\]")
 _GPR_SET = re.compile(r"ctx->gpr\[(\d+)\] = ")
+_GPR_LOW = re.compile(r"ctx->gpr\[(\d+)\]\._u(32|16)\[0\]")
 _GOTO = re.compile(r"goto (loc_[0-9A-F]+);")
 _LS_ACCESS = re.compile(r"\bspu_ls_(?:read|write)128\(ctx, ")
 _WAY_OUT = re.compile(r"\breturn;|\bSPU_(?:DIRECT|RET|RET_REG)\(")
@@ -562,7 +563,8 @@ def localize_registers(lines: list[str]) -> list[str]:
                 out.append(f"{name}_in:")
                 continue
             away = [t for t in _GOTO.findall(line) if not lo <= label_at.get(t, -1) < hi]
-            local = _GPR.sub(r"r\1", line)
+            local = _GPR.sub(r"r\1", _GPR_LOW.sub(      # the preferred word or its low half
+                lambda g: ("(uint16_t)" if g[2] == "16" else "") + f"spu_w0(r{g[1]})", line))
             if away or _WAY_OUT.search(line):
                 local = leave(local, store)
             out.append(_GOTO.sub(lambda g: g[0] if g[1] in away else f"goto {g[1]}_in;", local))
@@ -572,6 +574,20 @@ def localize_registers(lines: list[str]) -> list[str]:
         return lines
     return ["    u128 " + ", ".join(f"r{r}" for r in sorted(declared)) + ";"] + out + lines[done:]
 
+
+def constant_chunk_starts(insns, data, starts) -> set:
+    """Chunk starts whose address the image holds as a constant (an ila/il operand or an
+    aligned word): what a computed jump can reach. Return addresses are left out -- a jump
+    to one may be a return, and only the dispatcher can tell."""
+    held = {(i.raw >> 7) & 0x3FFFF for i in insns if i.mnemonic == "ila"}
+    held |= {(i.raw >> 7) & 0xFFFF for i in insns if i.mnemonic == "il"}
+    held |= {int.from_bytes(data[o:o + 4], "big") for o in range(0, len(data) - 3, 4)}
+    return (held & set(starts)) - {i.addr + 4 for i in insns if i.mnemonic in
+                                   ("brsl", "brasl", "bisl", "bisled")}
+
+
+# The switch a merged function's computed jumps go through: no SPU address, so no chunk's label.
+_JUMP = "loc_FFFFFFFF"
 
 # lv2 stop-and-signal syscalls that resume at the next instruction (the same
 # set as find_spu_functions.LV2_RESUMING_STOPS, which decides function extents).
@@ -587,6 +603,8 @@ class SPULifter:
         self.image_name = prefix.rstrip("_") or "image"   # names the image in fall-off warnings
         self.trace = trace
         self.local_regs = False             # --local-regs, see localize_registers()
+        self.jump_targets: set = set()      # see constant_chunk_starts()
+        self._jumps: list = []              # those of them inside the function being lifted
         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
         # Lets multiple lifted SPU images link into one binary without collisions
         # (every image otherwise exports spu_func_00000090 etc.). Empty = legacy.
@@ -638,6 +656,10 @@ class SPULifter:
         # for its interrupt handler (DMA-list stall-and-notify) never wakes. So
         # each merged chunk entry hands back to the drain when one is pending.
         merged_starts = {a for a in getattr(self, "func_starts", ()) if start < a < end}
+        # Fragments that hand over to one another by `bi $rN` (an entropy decoder) would
+        # leave a merged function at every one of them. Such a jump stays inside when its
+        # target is one of these; any other goes to the dispatcher as before.
+        self._jumps = [] if self.reloc else sorted(merged_starts & self.jump_targets)
         last_insn = None
         for insn in insns:
             if insn.addr < start or insn.addr >= end:
@@ -692,6 +714,14 @@ class SPULifter:
                     "    /* infinite no-op self-loop (SPU halt idiom) -> abort */",
                     "    spu_halt(ctx); return;",
                 ]
+
+        if any(f"goto {_JUMP};" in line for line in func.body_lines):
+            func.body_lines = ["    uint32_t _jt;"] + func.body_lines + [
+                f"{_JUMP}:",
+                "    switch (_jt & SPU_LS_MASK) {",
+                "    default: { ctx->pc = _jt; g_spu_trampoline_fn = spu_indirect_branch; return; }",
+                *(f"    case 0x{a:X}: {{ goto loc_{a:08X}; }}" for a in self._jumps),
+                "    }"]
 
         if self.local_regs:
             func.body_lines = localize_registers(func.body_lines)
@@ -1162,6 +1192,8 @@ class SPULifter:
                 if tgt_reg != "0":
                     return f"{_ied}SPU_RET_REG(ctx, {tgt_reg});"
                 return f"{_ied}SPU_RET(ctx);"
+            if self._jumps and not _ied:
+                return f"{{ _jt = {g(tgt_reg)}._u32[0]; goto {_JUMP}; }}"
             # Computed indirect tail: set pc + trampoline to the dispatcher, unwind.
             return (f"{_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return;")
@@ -1212,6 +1244,8 @@ class SPULifter:
                 if tgt_reg != "0":
                     return f"if ({cond}) {{ {_ied}SPU_RET_REG(ctx, {tgt_reg}); }}"
                 return f"if ({cond}) {{ {_ied}SPU_RET(ctx); }}"
+            if self._jumps and not _ied:
+                return f"if ({cond}) {{ _jt = {g(tgt_reg)}._u32[0]; goto {_JUMP}; }}"
             return (f"if ({cond}) {{ {_ied}ctx->pc = {g(tgt_reg)}._u32[0]; "
                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }}")
 
@@ -1547,6 +1581,7 @@ def main() -> None:
             seeds |= {int(x, 0) for x in args.extra_funcs.split(",") if x.strip()}
         groups = merge_chunk_groups(insns, bounds, args.max_group_insns,
                                     entry_points=seeds)
+        lifter.jump_targets = constant_chunk_starts(insns, data, lifter.func_starts)
         print(f"  {len(groups)} merged function group(s) "
               f"(--merge-chunks, max {args.max_group_insns} insns)")
     for s, e in bounds:

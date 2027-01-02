@@ -7,7 +7,8 @@
  * Modes:
  *   stub   AC3 AC3_2CH   AC3 5.1 frames give 1536 x 6 float of silence (36864 bytes in the PcmItem size, in
  *                        bsiInfo+0x14 and through cellAdecGetPcm), 2.0 frames 1536 x 2 (12288), codecType 5
- *                        the old 1024 x 2 (8192); AUDONE then PCMOUT for every AU.
+ *                        the old 1024 x 2 (8192); AUDONE then PCMOUT for every AU. Opened through cellAdecOpen
+ *                        and cellAdecOpenEx: the handle is never 0, and 0 or a closed one is refused.
  *   decode AC3 REF       every AU of a 5.1 AC3 stream through cellAdecDecodeAu; the PCM handed to the guest
  *                        (big-endian float, interleaved) must equal FFmpeg's own decode REF (f32le) sample
  *                        for sample. Negative controls: two channels swapped and one AU dropped must both
@@ -77,14 +78,16 @@ static u8* read_file(const char* path, size_t* len)
     return p;
 }
 
-static void open_adec(u32 codec)
+static void open_adec(u32 codec, int ex)
 {
     vm_write32(G_TYPE, codec);
     vm_write32(G_CB, CB_OPD);
     vm_write32(G_CB + 4, 0xC0FFEEu);
-    CHECK(cellAdecOpen((const CellAdecType*)(uintptr_t)G_TYPE, NULL,
+    vm_write32(G_HANDLE, 0);
+    CHECK((ex ? cellAdecOpenEx : cellAdecOpen)((const CellAdecType*)(uintptr_t)G_TYPE, NULL,
                        (const CellAdecCb*)(uintptr_t)G_CB, (CellAdecHandle*)(uintptr_t)G_HANDLE) == CELL_OK);
     s_handle = vm_read32(G_HANDLE);
+    CHECK(s_handle != 0);
     CHECK(cellAdecStartSeq(s_handle, NULL) == CELL_OK);
 }
 
@@ -103,6 +106,7 @@ static u32 decode_one(const u8* au, u32 size)
     u32 bytes = vm_read32(item + PCMITEM_SIZE);
     u32 bsi = vm_read32(item + PCMITEM_BSI_INFO);
     CHECK(bsi && vm_read32(bsi + 0x14) == bytes);
+    CHECK(vm_read32(item + PCMITEM_PCM_HANDLE) == s_handle);
     CHECK(vm_read32(item + PCMITEM_AU_START) == G_AU && vm_read32(item + PCMITEM_AU_SIZE) == size);
     memset(vm_base + G_OUT, 0x5A, bytes + 64);
     CHECK(cellAdecGetPcm(s_handle, (void*)(uintptr_t)G_OUT) == CELL_OK);
@@ -124,16 +128,20 @@ static int mode_stub(int argc, char** argv)
     u8* a2 = read_file(argv[3], &n2);
     CHECK(n6 >= AC3_FRAME && n2 >= AC3_FRAME && a6[0] == 0x0B && a6[1] == 0x77);
     CHECK(adec_ac3_channels(a6, AC3_FRAME) == 6 && adec_ac3_channels(a2, AC3_FRAME) == 2);
-    open_adec(CELL_ADEC_TYPE_AC3);
-    CHECK(s_adec[s_handle].ff == NULL);
+    open_adec(CELL_ADEC_TYPE_AC3, 1);
+    CHECK(s_adec[ADEC_SLOT_OF(s_handle)].ff == NULL);
     for (int i = 0; i < 3; i++) {
         u32 b = decode_one(a6 + (size_t)i * AC3_FRAME, AC3_FRAME);
         CHECK(b == 1536u * 6u * 4u && all_zero(G_OUT, b));
     }
     u32 b = decode_one(a2, AC3_FRAME);
     CHECK(b == 1536u * 2u * 4u && all_zero(G_OUT, b));
+    CHECK(cellAdecEndSeq(s_handle) == CELL_OK && s_msgs[s_nmsg - 1] == CELL_ADEC_MSG_TYPE_SEQDONE);
+    CHECK(cellAdecClose(0) == (s32)CELL_ADEC_ERROR_ARG);
     CHECK(cellAdecClose(s_handle) == CELL_OK);
-    open_adec(5);
+    CHECK(cellAdecClose(s_handle) == (s32)CELL_ADEC_ERROR_ARG);
+    CHECK(cellAdecStartSeq(s_handle, NULL) == (s32)CELL_ADEC_ERROR_ARG);
+    open_adec(5, 0);
     b = decode_one(a6, AC3_FRAME);
     CHECK(b == 1024u * 2u * 4u && all_zero(G_OUT, b));
     CHECK(cellAdecClose(s_handle) == CELL_OK);
@@ -145,8 +153,8 @@ static int mode_stub(int argc, char** argv)
 /* Decode the whole stream; compare against REF. swap: exchange channels 0 and 1 of the guest PCM; drop: skip AU 3. */
 static int run_decode(const u8* ac3, size_t n, const float* ref, size_t nref, int swap, int drop)
 {
-    open_adec(CELL_ADEC_TYPE_AC3);
-    CHECK(s_adec[s_handle].ff != NULL);
+    open_adec(CELL_ADEC_TYPE_AC3, 1);
+    CHECK(s_adec[ADEC_SLOT_OF(s_handle)].ff != NULL);
     size_t at = 0;
     int bad = 0;
     for (size_t off = 0, k = 0; off + AC3_FRAME <= n; off += AC3_FRAME, k++) {

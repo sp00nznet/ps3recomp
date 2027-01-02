@@ -44,6 +44,7 @@ Sint16 SDL_GameControllerGetAxis(SDL_GameController* gc,SDL_GameControllerAxis a
 {(void)gc;return a==SDL_CONTROLLER_AXIS_TRIGGERLEFT||a==SDL_CONTROLLER_AXIS_TRIGGERRIGHT?0:1;}
 
 static CellPadData* guest=(CellPadData*)(uintptr_t)0x100;
+static CellPadInfo2* info=(CellPadInfo2*)(uintptr_t)0x200;
 static void publish(const char* path,const char* text)
 {FILE* f=fopen(path,"w");assert(f);assert(fputs(text,f)>=0);assert(!fclose(f));}
 static off_t file_size(const char* path)
@@ -70,6 +71,8 @@ int main(int argc,char** argv)
     if(strcmp(mode,"other-inputs"))setenv("PAD_FILE",path,1);
     else{setenv("PAD_SCRIPT","0:0x0020",1);setenv("PAD_STICK","140,150,160,170",1);}
     if(!strcmp(mode,"always"))setenv("PAD_ALWAYS_CHANGE","1",1);
+    char path2[512];snprintf(path2,sizeof path2,"%s2",path);
+    if(!strcmp(mode,"second-pad"))setenv("PAD_FILE2",path2,1);
     vm_base=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
     assert(vm_base!=MAP_FAILED);ppu_vm_size=0x10000;
     publish(path,"");s_pad_initialized=1;s_max_connect=7;
@@ -104,6 +107,7 @@ int main(int argc,char** argv)
         s_pad_initialized=0;assert(cellPadGetData(0,guest)==(s32)CELL_PAD_ERROR_NOT_OPENED);
         s_pad_initialized=1;assert(file_size(path)>0);
         assert(read_pad(1)==0 && file_size(path)>0); /* disconnected nonzero port */
+        assert(cellPadGetInfo2(info)==CELL_OK && vm_read32(0x204)==1);
         assert(cellPadClearBuf(0)==CELL_OK);
         assert(cellPadClearBuf(7)==(s32)CELL_PAD_ERROR_NO_DEVICE);
         assert(cellPadClearBuf(CELL_MAX_PADS)==(s32)CELL_PAD_ERROR_INVALID_PARAMETER);
@@ -145,6 +149,18 @@ int main(int argc,char** argv)
         assert(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)==0);
         publish(path,"0 0 128 128 128 128\n");assert(read_pad(0)==0);
         next_report();assert(read_pad(0)>0 && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)==128);
+    }else if(!strcmp(mode,"second-pad")){
+        assert(cellPadGetInfo2(info)==CELL_OK && vm_read32(0x204)==2);
+        assert((vm_read32(0x20C)&1) && (vm_read32(0x210)&1) && !(vm_read32(0x214)&1));
+        publish(path,"0x4000 1\n");publish(path2,"0x8000 2 0 128 128 128\n");
+        next_report();
+        assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_CROSS && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)==128);
+        assert(read_pad(1)>0 && buttons()==CELL_PAD_CTRL_SQUARE && word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)==0);
+        assert(read_pad(2)==0 && !file_size(path) && !file_size(path2));
+        next_report();
+        assert(read_pad(0)>0 && !buttons());
+        assert(read_pad(1)>0 && buttons()==CELL_PAD_CTRL_SQUARE);
+        next_report();assert(read_pad(1)>0 && !buttons());
     }else if(!strcmp(mode,"other-inputs")){
         next_report();assert(read_pad(0)>0 && buttons()==CELL_PAD_CTRL_RIGHT);
         assert(word(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X)==140);

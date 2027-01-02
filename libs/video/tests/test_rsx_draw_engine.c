@@ -1255,6 +1255,33 @@ static void test_indexed_draws(void)
     CHECK(stub.draw_topology == RSX_TOPOLOGY_POINTS && stub.draw_vertices == 2,
           "so do points (%u verts)", stub.draw_vertices);
 
+    /* A group holds any number of packets, each of at most 256. The engine
+     * keeps 256 ranges, so the packets of one long draw have to become one. */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    for (u32 i = 0; i < 300u; i++) m(M_DRAW_ARRAYS, (i * 3u) | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 900u,
+          "300 packets of one draw are all drawn (%u of 900 verts)", stub.draw_vertices);
+
+    for (u32 i = 0; i < 900u; i++) {
+        vm_base[TEX_OFFSET + i * 2u]      = (u8)(i >> 8);
+        vm_base[TEX_OFFSET + i * 2u + 1u] = (u8)i;
+    }
+    m(0x181C, TEX_OFFSET);                                 /* index array offset */
+    m(0x1820, 1u | (1u << 4));                             /* main memory, 16-bit */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    for (u32 i = 0; i < 300u; i++) m(0x1824, (i * 3u) | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 900u,
+          "and so are 300 packets of indices (%u of 900 verts)", stub.draw_vertices);
+
+    /* Ranges with a gap between them stay apart. */
+    m(M_BEGIN_END, RSX_PRIMITIVE_TRIANGLES);
+    m(M_DRAW_ARRAYS, 0u | (2u << 24));
+    m(M_DRAW_ARRAYS, 6u | (2u << 24));
+    m(M_BEGIN_END, 0u);
+    CHECK(stub.draw_vertices == 6u, "two ranges with a gap draw six vertices (%u)", stub.draw_vertices);
+
     engine_down();
 }
 
@@ -3363,6 +3390,254 @@ static void test_shown_lines(void)
     rsx_draw_engine_set_video_mode(0, 0);
 }
 
+/* ---- a surface clip origin ----------------------------------------------- */
+
+/* A level of a blur pyramid: drawn into a part of a wide surface through the
+ * clip origin, then sampled at that part's own address. */
+static void test_clip_origin(void)
+{
+    printf("-- surface clip origin\n");
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);               /* A8R8G8B8, no zeta, linear */
+    m(M_COLOR_A_PITCH, 2048u);
+    draw_triangle();
+    const u32 whole = stub.bound_surface;
+    const int made = stub.n_color_create;
+
+    m(M_SURFACE_CLIP_H, (128u << 16) | 64u);
+    m(M_SURFACE_CLIP_V, (64u << 16) | 32u);
+    m(0x02B8, (32u << 16) | 64u);              /* SET_WINDOW_OFFSET: the same origin */
+    draw_triangle();
+    const u32 level = stub.bound_surface;
+    CHECK(level != whole && stub.alive[whole] && stub.n_color_create == made + 1 &&
+          stub.color_w == 128 && stub.color_h == 64,
+          "a clip origin draws into a target of its own (%ux%u)", stub.color_w, stub.color_h);
+
+    /* Back to another target, and sample the level where it lies. */
+    m(M_SURFACE_CLIP_H, 256u << 16); m(M_SURFACE_CLIP_V, 256u << 16); m(0x02B8, 0);
+    m(M_COLOR_A_OFFSET, 0xC0000u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u + 32u * 2048u + 64u * 4u);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | (0xA5u << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
+    m(0x1840, 2048u);
+    const int uploads = stub.n_texture_upload;
+    draw_triangle();
+    CHECK(stub.bound_tex[0] == level && stub.n_texture_upload == uploads,
+          "a texture at the clipped part's address is that target");
+    engine_down();
+
+    /* A window offset that says something else: the surface's own origin. */
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);
+    m(M_COLOR_A_PITCH, 2048u);
+    draw_triangle();
+    const u32 before = stub.bound_surface;
+    m(M_SURFACE_CLIP_H, (256u << 16) | 64u);
+    m(M_SURFACE_CLIP_V, (256u << 16) | 32u);
+    draw_triangle();
+    CHECK(stub.bound_surface == before, "another window offset keeps the surface's origin");
+    engine_down();
+}
+
+/* ---- a surface inside another, and a texture over part of one ------------- */
+
+static struct { int n; u32 dst, dx, dy, src, sx, sy, w, h; } g_copied;
+static void stub_color_copy(void* u, u32 dst, u32 dx, u32 dy, u32 src, u32 sx, u32 sy, u32 w, u32 h)
+{
+    (void)u;
+    g_copied.n++;
+    g_copied.dst = dst; g_copied.dx = dx; g_copied.dy = dy;
+    g_copied.src = src; g_copied.sx = sx; g_copied.sy = sy; g_copied.w = w; g_copied.h = h;
+}
+
+static void surface_at(u32 offset, u32 w, u32 h)
+{
+    m(M_COLOR_A_OFFSET, offset);
+    m(M_SURFACE_CLIP_H, w << 16);
+    m(M_SURFACE_CLIP_V, h << 16);
+}
+
+static void test_nested_surfaces(void)
+{
+    printf("-- a surface inside another\n");
+    const u32 whole_at = 0x40000u, part_at = whole_at + 128u * 2048u + 64u * 4u;
+    rsx_draw_backend be = g_stub_backend;
+    be.color_copy = stub_color_copy;
+    engine_up_with(&be);
+    memset(&g_copied, 0, sizeof g_copied);
+    m(M_SURFACE_FORMAT, 0x148u);               /* A8R8G8B8, no zeta, linear */
+    m(M_COLOR_A_PITCH, 2048u);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    const u32 whole = stub.bound_surface;
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    const u32 part = stub.bound_surface;
+    CHECK(part != whole && g_copied.n == 1 && g_copied.dst == part && g_copied.src == whole &&
+          !g_copied.dx && !g_copied.dy && g_copied.sx == 64 && g_copied.sy == 128 &&
+          g_copied.w == 128 && g_copied.h == 64,
+          "a view inside a surface starts with what is there (%d copies)", g_copied.n);
+    draw_triangle();
+    CHECK(g_copied.n == 1, "once a pass, not once a draw (%d)", g_copied.n);
+
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && g_copied.dst == whole && g_copied.src == part &&
+          g_copied.dx == 64 && g_copied.dy == 128 && !g_copied.sx && !g_copied.sy &&
+          g_copied.w == 128 && g_copied.h == 64,
+          "and the whole takes the view over at 64,128 before the next draw on it (%d)", g_copied.n);
+    surface_at(0x100000u, 256, 256);
+    draw_triangle();
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    CHECK(g_copied.n == 2, "but not what it has already (%d)", g_copied.n);
+
+    /* Sampled and shown, the whole is up to date too. */
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    bind_texture_unit(RSX_LOCATION_LOCAL, whole_at);
+    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+    m(0x1840, 2048u);
+    draw_triangle();
+    CHECK(g_copied.n == 4 && g_copied.dst == whole && stub.bound_tex[0] == whole,
+          "a texture over the whole sees the view (%d)", g_copied.n);
+    m(M_TEX_UNIT + 0x0C, 0);
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    rsx_draw_engine_set_display_buffer(0, 0, whole_at, 2048, 256, 256);
+    rsx_draw_engine_present_buffer(0);
+    CHECK(g_copied.n == 5 && g_copied.dst == whole && presented_surface == whole,
+          "and so does the screen (%d)", g_copied.n);
+
+    /* A transfer is a write too: the whole takes it over before the next draw,
+     * and nothing older comes back over it. A transfer out reads the whole. */
+    rsx_draw_engine_guest_wrote(0, part_at, 2048, 128, 64);
+    CHECK(g_copied.n == 5 && g_written.surface == part, "a transfer into the view (%d)", g_copied.n);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    CHECK(g_copied.n == 6 && g_copied.dst == whole && g_copied.src == part, "reaches the whole (%d)", g_copied.n);
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    CHECK(g_copied.n == 7 && g_copied.dst == part, "the view takes the draw on the whole (%d)", g_copied.n);
+    rsx_draw_engine_guest_read(0, whole_at, 2048, 256, 256);
+    CHECK(g_copied.n == 8 && g_copied.dst == whole, "a transfer out of the whole has the view (%d)", g_copied.n);
+
+    /* Rows that do not line up are other memory. */
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    const int before = g_copied.n;
+    m(M_COLOR_A_PITCH, 1024u);
+    surface_at(whole_at + 0x10000u, 64, 64);
+    draw_triangle();
+    CHECK(g_copied.n == before, "another pitch takes nothing over (%d)", g_copied.n - before);
+
+    /* A texture addressed 0..1 over part of a surface gets a copy of that part. */
+    m(M_COLOR_A_PITCH, 2048u);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    draw_triangle();
+    bind_texture_unit(RSX_LOCATION_LOCAL, whole_at);
+    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
+    m(0x1840, 2048u);
+    g_copied.n = 0;
+    draw_triangle();
+    const u32 win = stub.bound_tex[0];
+    CHECK(g_copied.n == 1 && g_copied.src == whole && g_copied.dst == win && win != whole &&
+          !(g_copied.dx | g_copied.dy | g_copied.sx | g_copied.sy) &&
+          g_copied.w == 128 && g_copied.h == 64 && stub.color_w == 128 && stub.color_h == 64,
+          "a 128x64 texture over a 256x256 surface is a copy of its top left (%d)", g_copied.n);
+    draw_triangle();
+    CHECK(g_copied.n == 1 && stub.bound_tex[0] == win, "taken once (%d)", g_copied.n);
+    m(M_TEX_UNIT + 0x0C, 0);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    m(M_TEX_UNIT + 0x0C, 0x80000000u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && stub.bound_tex[0] == win, "again after a draw on the surface (%d)", g_copied.n);
+    m(M_TEX_UNIT + 0x0C, 0);
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    g_copied.n = 0;
+    surface_at(0x100000u, 256, 256);
+    m(M_TEX_UNIT + 0x0C, 0x80000000u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && g_copied.dst == win && g_copied.src == whole,
+          "and after one on a view inside it (%d)", g_copied.n);
+    m(0x1840, 1024u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && stub.bound_tex[0] == whole, "rows of another pitch bind the surface (%d)", g_copied.n);
+    engine_down();
+
+    /* A texture smaller than the surface it names reads the top left of it:
+     * its texel coordinates count in the surface. */
+    engine_up();
+    be = g_stub_backend;
+    be.pipeline_create = wpos_capture_pipeline;
+    rsx_draw_engine_set_backend(&be);
+    u8 vp[16];
+    rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ_IDENT, 0, 1);
+    m(0x1E9C, 0);                                    /* TRANSFORM_PROGRAM_LOAD */
+    for (u32 i = 0; i < 4; i++) { u32 w; memcpy(&w, vp + i * 4, 4); m(0xB80 + i * 4, w); }
+    m(0x1EA0, 0);                                    /* TRANSFORM_PROGRAM_START */
+    rsx_test_fp_tex_r0_tc0(vm_base + WPOS_FP_OFFSET, 0);
+    m(M_FP_OFFSET, WPOS_FP_OFFSET | 2u);
+    m(0x1D60, 0x40u);                                /* SHADER_CONTROL: fp32 exports */
+    m(M_SURFACE_FORMAT, 0x148u);
+    m(M_COLOR_A_PITCH, 2048u);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    for (u32 k = 0; k < 2; k++) {
+        bind_texture_unit(RSX_LOCATION_LOCAL, k ? 0x180000u : whole_at);
+        m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | (0xE5u << 8) | (1u << 16));   /* A8R8G8B8, linear, texels */
+        m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
+        m(0x1840, 2048u);
+        draw_triangle();
+        CHECK(strstr(g_wpos_ps, k ? " * float2(0.0078125, 0.015625)" : " * float2(0.00390625, 0.00390625)"),
+              "a 128x64 texture %s", k ? "of its own is divided by its size"
+                                       : "over a 256x256 surface is divided by the surface's");
+    }
+    m(M_FP_OFFSET, 0);
+    engine_down();
+}
+
+/* ---- a depth-only pass over a real surface's address ---------------------- */
+
+static void test_depth_only_target(void)
+{
+    printf("-- depth-only target\n");
+    engine_up();
+    m(M_SURFACE_FORMAT, 0x148u);               /* A8R8G8B8, no zeta, linear */
+    m(M_COLOR_A_PITCH, 1024u);
+    draw_triangle();
+    const u32 real = stub.bound_surface;
+
+    m(M_COLOR_A_PITCH, 64u);                   /* 256 pixels do not fit in 64 bytes */
+    draw_triangle();
+    const u32 own = stub.bound_surface;
+    CHECK(own != real && stub.alive[real], "a pitch too small for the width draws into an image of its own");
+    draw_triangle();
+    CHECK(stub.bound_surface == own, "the next such draw keeps it");
+
+    m(M_COLOR_A_PITCH, 1024u);
+    m(M_COLOR_A_OFFSET, 0xC0000u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+    m(M_TEX_UNIT + 0x04, 1u | (2u << 4) | (0xA5u << 8) | (1u << 16));
+    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+    m(0x1840, 1024u);
+    draw_triangle();
+    CHECK(stub.bound_tex[0] == real, "a texture at that address is the real surface");
+
+    m(M_TEX_UNIT + 0x0C, 0);
+    m(M_COLOR_A_OFFSET, 0x40000u);
+    draw_triangle();
+    CHECK(stub.bound_surface == real, "and the real surface is drawn to again");
+    engine_down();
+}
+
 int main(int argc, char** argv)
 {
     vm_base = (u8*)calloc(1, GUEST_BYTES);
@@ -3382,6 +3657,9 @@ int main(int argc, char** argv)
         return g_failures ? 1 : 0;
     }
     test_surface_set();
+    test_clip_origin();
+    test_nested_surfaces();
+    test_depth_only_target();
     test_surface_aliasing();
     test_mrt_set();
     test_texture_cache();

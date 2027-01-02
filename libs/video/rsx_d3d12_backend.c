@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include "ps3emu/log_first.h"
 #include "rsx_d3d12_backend.h"
+#include "../misc/osk_native.h"
 #include "rsx_present_policy.h"
 #include "rsx_gpu_wait.h"
 #include "rsx_primitives.h"
@@ -3144,28 +3145,11 @@ static int vp_tex_unchanged(const VPTexSlot* c, const u8* guest, const rsx_tex_l
            vp_tex_hash(guest + c->off, tl, c->w) == c->csum;
 }
 
-/* The DXGI format a guest texture is uploaded as -- the DECODED image's, which
- * is not always the guest's: the packed 16-bit colour formats arrive unpacked
- * to RGBA8, and DEPTH24_D8 as a float. rsx_texture_layout.h says which class
- * each format byte lands in. The SRV over the upload must name the same one. */
 static DXGI_FORMAT vp_tex_dxgi(u32 fmt)
 {
     rsx_tex_layout tl;
     rsx_texture_layout(fmt, 4, 4, &tl);
-    switch (tl.fmt) {
-    case RSX_TEXFMT_R8G8B8A8:      return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case RSX_TEXFMT_R8G8:          return DXGI_FORMAT_R8G8_UNORM;
-    case RSX_TEXFMT_BC1:           return DXGI_FORMAT_BC1_UNORM;
-    case RSX_TEXFMT_BC2:           return DXGI_FORMAT_BC2_UNORM;
-    case RSX_TEXFMT_BC3:           return DXGI_FORMAT_BC3_UNORM;
-    case RSX_TEXFMT_R16:           return DXGI_FORMAT_R16_UNORM;
-    case RSX_TEXFMT_R16G16:        return DXGI_FORMAT_R16G16_UNORM;
-    case RSX_TEXFMT_R16G16F:       return DXGI_FORMAT_R16G16_FLOAT;
-    case RSX_TEXFMT_R16G16B16A16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    case RSX_TEXFMT_R32F:          return DXGI_FORMAT_R32_FLOAT;
-    case RSX_TEXFMT_R32G32B32A32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-    default:                       return DXGI_FORMAT_R8_UNORM;
-    }
+    return rsx_d3d12_texfmt(tl.fmt);
 }
 
 #include "rsx_d3d12_bc_heap.h"
@@ -8660,11 +8644,17 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d.last_fps_time = GetTickCount64();
 
     printf("[D3D12] Backend ready: %ux%u\n", width, height);
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+    osk_native_win32_set_window(s_d3d.hwnd);
+#endif
     return 0;
 }
 
 void rsx_d3d12_backend_shutdown(void)
 {
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+    osk_native_win32_set_window(NULL);
+#endif
     if (!s_d3d.initialized) return;
 
     wait_for_gpu();
@@ -8718,12 +8708,25 @@ void rsx_d3d12_backend_shutdown(void)
 
 int rsx_d3d12_backend_pump_messages(void)
 {
+#ifdef OSK_NATIVE_HAS_WIN32_HOST
+    /* The native OSK dialog lives on this thread: open, close or confirm what
+     * other threads queued, and route its keyboard messages (Unicode). */
+    osk_native_win32_pump();
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) return -1;
+        if (osk_native_win32_handle_message(&msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+#else
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) return -1;
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+#endif
     return s_d3d.window_closed ? -1 : 0;
 }
 

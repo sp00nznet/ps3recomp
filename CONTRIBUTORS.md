@@ -679,6 +679,10 @@ came from this work.
   `PS3RECOMP_METAL_DRAWABLE_BOUND_MS` tunes or disables the guard (#808).
 - **v0.22.0**: their guest `longjmp` proposal (#735) restores the runtime's
   indirect-call depth on a throw. The version that landed does too.
+- **v0.23.0, 1 PR.** The Windows host for the native OSK (#750): a dialog owned by
+  the game window, with a test that runs it on a desktop of its own. It is built by
+  default, so a title on Windows gets text from the player for the first time.
+  Their MFC lookup cache (#421) is on by default now as well.
 
 ### Noah Peterson — [@NoahBPeterson](https://github.com/NoahBPeterson)
 Runs the *inFAMOUS* port.
@@ -757,6 +761,9 @@ well:
   #845 and #846.
 - **v0.22.0**: the remaining part of their issue #664, lv2 syscall 352 and the
   page attributes a real libspurs_jq asks for.
+- **v0.23.0**: the scissored clear they gave the shared draw engine and Metal
+  (#560) is what Vulkan and the D3D12 live renderer do now, too. *Twisted Metal*'s
+  split screen was black without it.
 
 ### deucebucket — [@deucebucket](https://github.com/deucebucket)
 - Reported that `fw_spu/` was tracking decrypted firmware PRXs and lifted C,
@@ -876,6 +883,10 @@ capability in it.
   branched programs, and X16 and DDX/DDY are handled (#635). PPU: per-thread
   caches for HLE NID lookups, profiler breadcrumbs and indirect-call targets,
   and exact VMX converts (#634).
+- **v0.23.0: `SPU_FLOAT_RZ=1` on x86** (#632, taken in with #989). SPU single
+  precision runs as host instructions at round toward zero, with the results of
+  the exact path, as @tekulvw's #479 does it on ARM. Also their SSE4.1 quadword
+  shifts.
 
 ### MaChInEgUn3 — [@MaChInEgUn3](https://github.com/MaChInEgUn3)
 First release here, 5 PRs in **v0.18.0**.
@@ -1222,6 +1233,21 @@ while bringing *Tokyo Jungle* to the Steam Deck.
 - `vperm` lifts to two `pshufb` on SSSE3 hosts (#975).
 - `PS3_MODS_ROOT` reads replacement files from a mods folder (#980), and a port
   can hook trophy unlocks to draw its own pop-up (#976).
+- **v0.23.0, 5 PRs for the draw engine and Vulkan.** Converted vertices stay in a
+  block the GPU keeps (#985). A draw copies only the vertex constant rows its
+  program names, and draws with the same textures share a descriptor set (#986).
+  A render target honours the surface clip's origin (#987), and a depth-only pass
+  no longer claims the surface at a leftover colour address (#990). Optional FXAA
+  on the displayed picture (#988). Each comes with a test.
+  Three more commits come from #938 and #978: depth and shadow maps read as colour
+  are converted on the GPU, released images wait for the open batch instead of
+  ending it, and `PS3RECOMP_VK_KICK=1` submits without waiting.
+
+### Deftones565 — [@Deftones565](https://github.com/Deftones565)
+- **Vulkan, v0.23.0**: handing recorded draws to the GPU without waiting for them
+  is patch 0080 of their
+  [Tokyojunglevulkan](https://github.com/Deftones565/Tokyojunglevulkan) (MIT),
+  which *@kannibalk1w1* rewrote for the toolkit's backend.
 
 ### arithon-f — [@arithon-f](https://github.com/arithon-f)
 First release here, 3 PRs in **v0.22.0**.
@@ -1252,6 +1278,16 @@ First release here, 1 PR in **v0.22.0**.
 First release here, 1 PR in **v0.22.0**.
 - **A SPURS task is told which task it is by the dispatch that runs it**, not by
   globals that two dispatches could overwrite (#848).
+- **v0.23.0: *Twisted Metal* in game on Windows.** #870 and thirteen more commits
+  from their fork. A match now draws whole, correctly lit frames on the D3D12
+  live renderer.
+  - D3D12 live: the depth bounds test, shadow maps read from the depth buffer with
+    the hardware comparison, colour target selectors 0 and 2, packed reads of
+    depth and float surfaces, NV3089 copies that go through guest memory, and
+    fewer feedback copies.
+  - GCM: a semaphore acquire that waits in place, hooks that let a title hold the
+    walker or a copy until its SPU jobs are done (#870), and two ways to present
+    every flip.
 
 ### ksknsjekss-netizen — [@ksknsjekss-netizen](https://github.com/ksknsjekss-netizen)
 - **Issues #875 and #876**: a fixed memory size from lv2 syscall 352 and a wrong
@@ -1271,6 +1307,10 @@ First release here, 1 PR in **v0.22.0**.
 - **SMAA** (used by the Metal engine's `PS3_AA=smaa`) — Jorge Jimenez et al.'s
   [SMAA](https://github.com/iryoku/smaa), MIT. The AreaTex and SearchTex
   tables and the MSL generated from the reference shader.
+
+- **FXAA** (behind `PS3_AA=fxaa` on Metal and `PS3RECOMP_VK_POST_AA=fxaa` on
+  Vulkan) — Timothy Lottes's FXAA 3.11, NVIDIA, BSD-3-Clause. Both are compact
+  forms of it; the notice is in `third_party/fxaa/LICENSE.txt`.
 
 ---
 

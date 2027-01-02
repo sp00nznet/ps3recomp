@@ -72,13 +72,15 @@ typedef struct CellAdecType {
     u32 audioCodecType;
 } CellAdecType;
 
+/* The size comes FIRST here; CellVdecResource has the address first. A port that
+ * read this one the other way round cleared its "PCM buffer" at guest address
+ * 0x80000, the size, which is the title's own code segment. */
 typedef struct CellAdecResource {
-    u32 memAddr;
-    u32 memSize;
+    u32 totalMemSize;
+    u32 startAddr;
     u32 ppuThreadPrio;
+    u32 spuThreadPrio;       /* CellAdecResourceEx: the PPU stack size, then SPURS */
     u32 ppuThreadStackSize;
-    u32 spuThreadPrio;
-    u32 numOfSpus;
 } CellAdecResource;
 
 typedef struct CellAdecAuInfo {
@@ -123,6 +125,8 @@ typedef struct CellAdecCb {
 s32 cellAdecQueryAttr(const CellAdecType* type, void* attr);
 s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
                  const CellAdecCb* cb, CellAdecHandle* handle);
+s32 cellAdecOpenEx(const CellAdecType* type, const CellAdecResource* res,
+                   const CellAdecCb* cb, CellAdecHandle* handle);
 s32 cellAdecClose(CellAdecHandle handle);
 
 s32 cellAdecStartSeq(CellAdecHandle handle, void* param);

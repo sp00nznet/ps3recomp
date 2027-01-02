@@ -182,6 +182,10 @@ uint32_t sys_net_bnet_gethostbyname(const char* name);
 /* Guest address of the errno cell. */
 uint32_t sys_net_errno_loc(void);
 
+/* Address and netmask (network order) of the adapter the title is on: the one
+ * PS3_NET_IP names, or the one with the default route. 0 without a network. */
+int ps3_net_adapter(uint32_t* ip, uint32_t* mask);
+
 /* Register the host-socket handlers under libnet's real export NIDs. Called
  * from ppu_sysprx_register() when PS3_NET_ONLINE is set, BEFORE the offline
  * model registers -- the first registration of a NID wins. guest_alloc gives

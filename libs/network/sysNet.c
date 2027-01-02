@@ -31,6 +31,7 @@
     #include <netinet/in.h>
     #include <netinet/tcp.h>
     #include <netdb.h>
+    #include <ifaddrs.h>
     #include <arpa/inet.h>
     #include <unistd.h>
     #include <fcntl.h>
@@ -166,6 +167,55 @@ static void net_startup(void)
         s_sockets[i].in_use = 0;
     }
     s_net_initialized = 1;
+}
+
+/* A console has one network adapter; a PC often has more (VPNs, virtual
+ * machines). The title is on the one whose address PS3_NET_IP names, or the one
+ * with the default route: connecting a UDP socket asks the host for that route
+ * and sends nothing. */
+int ps3_net_adapter(uint32_t* ip, uint32_t* mask)
+{
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+    /* The address of the adapter to use; without it, the one with the default route. */
+    const char* name = getenv("PS3_NET_IP");
+    uint32_t first = 0, first_mask = 0;
+    net_startup();
+    host_socket_t s = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&a, 0, sizeof(a));
+    if (!name || inet_pton(AF_INET, name, &a.sin_addr) != 1) {
+        a.sin_family = AF_INET;
+        a.sin_port = htons(9);
+        a.sin_addr.s_addr = htonl(0xC0000201u);   /* 192.0.2.1: reserved, nobody has it */
+        if (connect(s, (struct sockaddr*)&a, sizeof(a)) || getsockname(s, (struct sockaddr*)&a, &len))
+            a.sin_addr.s_addr = 0;
+    }
+    *ip = a.sin_addr.s_addr;
+    *mask = htonl(0xFFFFFF00u);
+
+#define ADAPTER(adr, msk) do { const uint32_t i = (adr), m = (msk); \
+        if (*ip && !((i ^ *ip) & m)) *mask = m; \
+        if (!first && i != htonl(INADDR_LOOPBACK)) { first = i; first_mask = m; } } while (0)
+#ifdef _WIN32
+    INTERFACE_INFO list[64];
+    DWORD bytes = 0;
+    if (!WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0, list, sizeof(list), &bytes, NULL, NULL))
+        for (DWORD k = 0; k < bytes / sizeof(list[0]); k++)
+            ADAPTER(list[k].iiAddress.AddressIn.sin_addr.s_addr, list[k].iiNetmask.AddressIn.sin_addr.s_addr);
+#else
+    struct ifaddrs* list;
+    if (!getifaddrs(&list)) {
+        for (struct ifaddrs* p = list; p; p = p->ifa_next)
+            if (p->ifa_addr && p->ifa_netmask && p->ifa_addr->sa_family == AF_INET)
+                ADAPTER(((struct sockaddr_in*)p->ifa_addr)->sin_addr.s_addr,
+                        ((struct sockaddr_in*)p->ifa_netmask)->sin_addr.s_addr);
+        freeifaddrs(list);
+    }
+#endif
+#undef ADAPTER
+    host_closesocket(s);
+    if (!*ip) { *ip = first; *mask = first_mask; }   /* a network without a router */
+    return *ip != 0;
 }
 
 /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
@@ -415,6 +465,14 @@ int32_t sys_net_bnet_bind(int32_t s, const sys_net_sockaddr* addr, uint32_t addr
 #endif
         }
     }
+#ifdef _WIN32
+    /* Two copies on one PC, each with its own PS3_NET_IP, can use the same
+     * port. Not on POSIX, where such a socket would receive no broadcasts. */
+    else if (a.sin_addr.s_addr == htonl(INADDR_ANY) && getenv("PS3_NET_IP")) {
+        uint32_t ip, mask;
+        if (ps3_net_adapter(&ip, &mask)) a.sin_addr.s_addr = ip;
+    }
+#endif
     if (bind(s_sockets[s].host_fd, (struct sockaddr*)&a, sizeof(a)) == HOST_SOCKET_ERROR) {
         /* Last resort for a P2P stream socket that still can't share the
          * port: an ephemeral one. It connects, but titles that check the
@@ -626,6 +684,11 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
         if (r == -2) return host_fail();             /* the relayed send failed */
         if (r < 0) return fail(SYS_NET_EMSGSIZE);   /* too large for psnr's relay */
         if (r) return (int32_t)len;                 /* went through psnr's relay */
+    }
+    if (a.sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
+        /* Windows sends this on one adapter, another one each time. */
+        uint32_t ip, mask;
+        if (ps3_net_adapter(&ip, &mask)) a.sin_addr.s_addr = ip | ~mask;
     }
     if (would_block(s, flags, POLLOUT)) return fail(SYS_NET_EWOULDBLOCK);
     int n = sendto(s_sockets[s].host_fd, GUEST_PTR(EA(buf), const char*), (int)len, PS3_NET_HOST_SEND_FLAGS,
@@ -1105,6 +1168,9 @@ void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int size, unsign
     net_startup();
     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
         ps3_hle_register_ctx(ps3_compute_nid(tab[i].name), tab[i].name, tab[i].fn);
-    printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports)\n",
-           (unsigned)(sizeof(tab) / sizeof(tab[0])));
+    uint32_t ip, mask;
+    char text[16] = "no network";
+    if (ps3_net_adapter(&ip, &mask)) ip_str((const struct in_addr*)&ip, text);
+    printf("[sys_net] PS3_NET_ONLINE: host sockets registered (%u exports), on %s (PS3_NET_IP picks another adapter)\n",
+           (unsigned)(sizeof(tab) / sizeof(tab[0])), text);
 }

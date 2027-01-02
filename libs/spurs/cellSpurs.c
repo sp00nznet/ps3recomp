@@ -483,7 +483,7 @@ struct SpursPmSlot {
     struct SpursInst* instance;
     u32 spu_num, wid, ea, pm_size;
     spu_lifted_entry_fn fn;
-    int image_id, busy;
+    int image_id, host_priority, busy;
     const uint8_t* pm;
     u64 data;
     HANDLE thread;
@@ -2418,9 +2418,19 @@ s32 cellSpursWorkloadAttributeInitialize(CellSpursWorkloadAttribute* attr,
 typedef struct {
     spu_lifted_entry_fn fn;
     int                 image_id;
+    int                 host_priority;
     int                 resolved;   /* 0=not tried, 1=found, -1=missing */
 } WklPm;
 static WklPm s_wkl_pm[SPURS_MAX_WID];
+
+/* ponytail: one module; a table if a title has two with a deadline. */
+static uint64_t s_pm_priority_fp;
+static int s_pm_priority;
+void cellSpurs_set_module_priority(u64 fingerprint, int host_priority)
+{
+    s_pm_priority_fp = fingerprint;
+    s_pm_priority = host_priority;
+}
 
 static WklPm* spurs_resolve_pm(u32 wid)
 {
@@ -2430,6 +2440,7 @@ static WklPm* spurs_resolve_pm(u32 wid)
     uint64_t fp = spu_workload_fingerprint(vm_base + (uint32_t)(uintptr_t)w->pm,
                                            w->sizePm);
     r->fn = spu_workload_find_img(fp, &r->image_id);
+    r->host_priority = fp == s_pm_priority_fp ? s_pm_priority : THREAD_PRIORITY_NORMAL;
     r->resolved = r->fn ? 1 : -1;
     if (r->fn)
         printf("[cellSpurs] wid=%u PM resolved (fp=0x%016llX image=%d)\n",
@@ -2640,6 +2651,10 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     ef_w32(ea + SPURS_WKL_FLAG_WORD, 0xFFFFFFFFu);
                 ef_line_end(ea);
                 slot->fn = pm->fn; slot->image_id = pm->image_id;
+                /* Before the wake: a worker that raised itself would first wait
+                 * for a CPU at its old priority, which is most of the delay. */
+                if (slot->host_priority != pm->host_priority)
+                    SetThreadPriority(slot->thread, slot->host_priority = pm->host_priority);
                 slot->pm = vm_base + (u32)(uintptr_t)s_workloads[wid].pm;
                 slot->pm_size = s_workloads[wid].sizePm;
                 slot->data = vm_read64(ea + wkl_info_off(wid) + 8);

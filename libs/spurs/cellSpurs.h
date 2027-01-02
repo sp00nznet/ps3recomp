@@ -341,6 +341,13 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits);
 s32 cellSpursEventFlagGetDirection(CellSpursEventFlag* eventFlag,
                                    u32* direction);
 
+/* For a port, not a guest function: run the policy module with this fingerprint
+ * (the number in its lifted image's name) at a host thread priority, such as
+ * THREAD_PRIORITY_TIME_CRITICAL. A sound mixer has a deadline every few
+ * milliseconds; on the console it had an SPU to itself, here it competes with
+ * the job threads for a CPU. Call it before the workload first runs. */
+void cellSpurs_set_module_priority(u64 fingerprint, int host_priority);
+
 #ifdef __cplusplus
 }
 #endif

@@ -54,7 +54,7 @@ failure paths are validated by the native behavior tests below.
 | Context | 128-byte aligned for the current SDK path; at least 1024 bytes when present; saved-block capacity is min(122, (size-1024)/2048) |
 | LS pattern | Population must fit the saved-block capacity; the first six reserved blocks cannot be requested; absent context stores a zero pattern |
 | TaskInfo tags | ELF carries Task2 bit 4; context carries the allocated-block count in its low bits |
-| Exit record | 16 bytes at 0x1980 + 16*ID; code at +8, waiter kind at +14, state/ready flag at +15 |
+| Exit record | 16 bytes at 0x1980 + 16*ID; code at +8, waiter kind at +14, state at +15: 1 running, 2 exited, 3 aborted in the low nibble, 0x10 once its creator is done with it. CreateTask2 on an SPU sets that bit after publishing the task and accepts only 0x01 and 0x12 then, so an exit writes 0x12 |
 | Lifetime | IDs remain allocated after Task2 exit; consuming Join clears the record and task bits and decrements the unjoined count |
 | Destroy | Rejects running/unjoined tasks, closes the object, releases its two LV2 flags and host registration, invalidates WID to 32 |
 

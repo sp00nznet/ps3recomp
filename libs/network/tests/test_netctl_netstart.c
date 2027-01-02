@@ -23,6 +23,13 @@ void spu_coh_notify_write(uint32_t a) { (void)a; }
 void spu_lockline_lock(void) {}
 void spu_lockline_unlock(void) {}
 
+int ps3_net_adapter(uint32_t* ip, uint32_t* mask)   /* sysNet.c; 10.1.2.3/16 */
+{
+    *ip = ps3_bswap32(0x0A010203u);
+    *mask = ps3_bswap32(0xFFFF0000u);
+    return 1;
+}
+
 static int s_unloaded;
 void cellSysutilQueueEvent(int slot, u32 status, u32 param)
 {
@@ -50,5 +57,12 @@ int main(void)
     else        assert(be32_at(ea + 4) == 0x80130190u);   /* CELL_NET_CTL_ERROR_DIALOG_CANCELED */
     assert(s_unloaded == CELL_SYSUTIL_MAX_CALLBACKS);
     printf("%s: result 0x%08X\n", online ? "PS3_NET_ONLINE=1" : "offline", be32_at(ea + 4));
+
+    /* The address and netmask a title reads are its adapter's. */
+    assert(cellNetCtlInit() == CELL_OK);
+    assert(cellNetCtlGetInfo(CELL_NET_CTL_INFO_IP_ADDRESS, (CellNetCtlInfo*)(uintptr_t)ea) == CELL_OK);
+    assert(!strcmp((const char*)mem + ea, "10.1.2.3"));
+    assert(cellNetCtlGetInfo(CELL_NET_CTL_INFO_NETMASK, (CellNetCtlInfo*)(uintptr_t)ea) == CELL_OK);
+    assert(!strcmp((const char*)mem + ea, "255.255.0.0"));
     return 0;
 }

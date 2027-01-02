@@ -24,7 +24,8 @@ def function(name):
 
 functions = '\n'.join(function(name) for name in
                       ['rd_be16', 'rd_be32', 'spu_elf_image_size', 'ts_running',
-                       'ts_lock', 'ts_unlock', 'spu_taskset_task_exited'])
+                       'ts_lock', 'ts_unlock', 'legacy_wait_for_creator',
+                       'spu_taskset_task_exited'])
 tables = source[source.index('#define TS_TRACK '):
                 source.index('static uint8_t* ts_running(')]
 fixture = (root / 'runtime/spu/tests/test_spu_taskset_elf_flags.c').read_text()

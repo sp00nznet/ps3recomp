@@ -819,6 +819,19 @@ static inline uint32_t spu_preferred_u32(const u128* reg)
     return reg->_u32[0];
 }
 
+/* The same, out of a whole-vector read, for registers in C locals (spu_lifter.py --local-regs).
+ * Read as ._u32[0], clang keeps word 0 of a local apart from the other three and puts the
+ * vector together again (pshufd, pinsrd) at every use. */
+static inline uint32_t spu_w0(u128 r)
+{
+#if SPU_LS_VEC
+    __m128i v; memcpy(&v, &r, 16);
+    return (uint32_t)_mm_cvtsi128_si32(v);
+#else
+    return r._u32[0];
+#endif
+}
+
 static inline int32_t spu_preferred_s32(const u128* reg)
 {
     return reg->_s32[0];

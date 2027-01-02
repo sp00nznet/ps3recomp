@@ -540,6 +540,14 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
 extern spu_drain_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa);
 
 
+#if defined(_MSC_VER)
+static __declspec(noinline) void spu_drain_call_loop(spu_context* ctx, uint32_t return_pc);
+#else
+static __attribute__((noinline)) void spu_drain_call_loop(spu_context* ctx, uint32_t return_pc);
+#endif
+
+/* Every lifted call ends here, and most have returned already: the loop, with
+ * the interrupt frame it needs, is a function of its own. */
 void spu_drain_call(spu_context* ctx, uint32_t return_pc)
 {
     /* Fast return path: normal SPU_RET (or indirect return matching return_pc)
@@ -556,6 +564,11 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
             return;
         }
     }
+    spu_drain_call_loop(ctx, return_pc);
+}
+
+static void spu_drain_call_loop(spu_context* ctx, uint32_t return_pc)
+{
     if (__builtin_expect(g_spu_direct < 0, 0)) spu_direct_init();
     spu_depth_guard_check(ctx);
     /* On the way out, the enclosing drain's return pc is the innermost one

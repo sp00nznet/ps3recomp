@@ -10,6 +10,7 @@
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
 #include "ps3emu/endian.h" /* ps3_bswap32 -- CellNetCtlInfo/NatInfo integer fields are guest big-endian */
 #include "np_psnr.h"      /* np_psnr_identity -- the player name the MAC derives from */
+#include "sysNet.h"       /* ps3_net_adapter */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,17 +19,6 @@
 /* The generic HLE adapter passes GUEST addresses for pointer args; translate to
  * a host pointer (struct out-params) or write scalars big-endian via vm_write32. */
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib")
-#else
-#include <sys/socket.h>
-#include <netdb.h>
-#include <unistd.h>
-#include <ifaddrs.h>
-#endif
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -60,69 +50,10 @@ typedef struct {
 
 static NetCtlHandlerSlot s_handlers[CELL_NET_CTL_HANDLER_MAX];
 
-/* Try to get the host machine's IP address */
-static int netctl_get_host_ip(char* buf, size_t buflen)
+static void netctl_ip_text(char* buf, size_t buflen, uint32_t ip)   /* network order */
 {
-#ifdef _WIN32
-    WSADATA wsa;
-    char hostname[256];
-    struct addrinfo hints, *res;
-    int ret;
-
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
-        goto fallback;
-
-    if (gethostname(hostname, sizeof(hostname)) != 0) {
-        WSACleanup();
-        goto fallback;
-    }
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    ret = getaddrinfo(hostname, NULL, &hints, &res);
-    if (ret != 0 || !res) {
-        WSACleanup();
-        goto fallback;
-    }
-
-    {
-        struct sockaddr_in* addr = (struct sockaddr_in*)res->ai_addr;
-        u8* ip = (u8*)&addr->sin_addr;
-        snprintf(buf, buflen, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-    }
-    freeaddrinfo(res);
-    /* Don't WSACleanup here -- we may need it later */
-    return 1;
-#else
-    char hostname[256];
-    struct addrinfo hints, *res;
-    int ret;
-
-    if (gethostname(hostname, sizeof(hostname)) != 0)
-        goto fallback;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-
-    ret = getaddrinfo(hostname, NULL, &hints, &res);
-    if (ret != 0 || !res)
-        goto fallback;
-
-    {
-        struct sockaddr_in* addr = (struct sockaddr_in*)res->ai_addr;
-        u8* ip = (u8*)&addr->sin_addr;
-        snprintf(buf, buflen, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
-    }
-    freeaddrinfo(res);
-    return 1;
-#endif
-
-fallback:
-    snprintf(buf, buflen, "192.168.1.100");
-    return 0;
+    const u8* b = (const u8*)&ip;
+    snprintf(buf, buflen, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
 }
 
 /* ---------------------------------------------------------------------------
@@ -225,12 +156,15 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
         break;
 
     case CELL_NET_CTL_INFO_IP_ADDRESS:
-        netctl_get_host_ip(info->ip_address, sizeof(info->ip_address));
+    case CELL_NET_CTL_INFO_NETMASK: {
+        uint32_t ip, mask;
+        const int found = ps3_net_adapter(&ip, &mask);
+        if (code == CELL_NET_CTL_INFO_IP_ADDRESS)
+            netctl_ip_text(info->ip_address, sizeof(info->ip_address), found ? ip : ps3_bswap32(0xC0A80164u));   /* 192.168.1.100 */
+        else
+            netctl_ip_text(info->netmask, sizeof(info->netmask), found ? mask : ps3_bswap32(0xFFFFFF00u));
         break;
-
-    case CELL_NET_CTL_INFO_NETMASK:
-        strncpy(info->netmask, "255.255.255.0", sizeof(info->netmask) - 1);
-        break;
+    }
 
     case CELL_NET_CTL_INFO_DEFAULT_ROUTE:
         strncpy(info->default_route, "192.168.1.1",

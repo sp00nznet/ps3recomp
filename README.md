@@ -330,7 +330,7 @@ See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full walkthrough.
 
 ## Game Ports Using ps3recomp
 
-*Status as of 2027-01-01. Each port's own README carries the live detail and the run recipe.*
+*Status as of 2027-01-02. Each port's own README carries the live detail and the run recipe.*
 
 ### In game
 
@@ -338,6 +338,7 @@ See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full walkthrough.
 |------|----------|--------|------|
 | **The Simpsons Arcade Game** (Konami) | NPUB30563 | **Playable, and playable online.** Boots through the Konami intro and character select into Stage 1, Downtown Springfield, with its ATRAC3plus music (#186) and correct flashes and glyphs (#185). **Two players meet over [psnr](https://github.com/sp00nznet/psnr)** and play a match together: lobby, character select, the host's game setup, then Stage 1 in sync on both machines with each player's input moving their character on both screens — including with one player behind a NAT, through psnr's relay (#200, see [docs/ONLINE.md](docs/ONLINE.md)). A Konami arcade *emulator* EBOOT: the 1991 coin-op ROM lives in `SIMPSONS.SR` and the binary emulates the hardware around it | [sp00nznet/simpsonsarcade-ps3](https://github.com/sp00nznet/simpsonsarcade-ps3) |
 | **Tornado Outbreak** (Loose Cannon / Konami) | BLUS30371 | **In game, and the first level can be finished**, at the game's own 30 fps on Vulkan: intro, menus, the farmers' market, the dinosaur park, the world map, saving and loading. The second level loads and plays. The runtime fixes it needed are shared: raw-SPU proxy DMA, vertex-program flow control and GPU resolve copies (#189), and the job chain, flip and batching fixes of v0.22.0 | [sp00nznet/tornado](https://github.com/sp00nznet/tornado) |
+| **Twisted Metal** (Eat Sleep Play) | BCUS98106 | **In game on Windows**: the training level, Challenge matches against six opponents on all eight maps, one after the other, and Story mode from its opening movie into its first event. Two players can play in split screen or over a LAN (see [docs/ONLINE.md](docs/ONLINE.md)). 12 to 17 fps in a match on a six-core Ryzen 5 7600X, held back by the SPU jobs' CPU load. [@Kurtisone](https://github.com/Kurtisone) took it through the menus and into a match on Linux, and [@pclapida](https://github.com/pclapida) got the match's picture right on Windows | [sp00nznet/twistedmetal](https://github.com/sp00nznet/twistedmetal) |
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/sp00nznet/simpsonsarcade-ps3/main/docs/media/06-stage1.png" alt="The Simpsons Arcade Game, Stage 1" width="48%">
@@ -354,7 +355,6 @@ proven, and several stay in the [regression gate](docs/REGRESSION_GATE.md).
 | **Virtua Fighter 5** (Sega AM2) | BLUS30020 | Renders its NOW LOADING, CRIWARE and AM2 screens; zero SPURS and zero PSN imports | [sp00nznet/vf5](https://github.com/sp00nznet/vf5) |
 | **Tokyo Jungle** (Crispy's/SCE Japan) | NPUA80523 | Data install, SPURS jobs, title screen and the main menus | [sp00nznet/tokyojungle](https://github.com/sp00nznet/tokyojungle) |
 | **You Don't Know Jack** (Jellyvision/THQ) | BLUS30569 | Menus and answerable quiz questions; movie-backed screens still draw noise | [sp00nznet/youdontknowjack](https://github.com/sp00nznet/youdontknowjack) |
-| **Twisted Metal** (Eat Sleep Play) | BCUS98106 | Drove the live NV4097 engine (#113); boots real game code and its asset install | [sp00nznet/twistedmetal](https://github.com/sp00nznet/twistedmetal) |
 | **flOw** (thatgamecompany) | NPUA80001 | First draws with the real `libsre.prx`; assets load | [sp00nznet/flow](https://github.com/sp00nznet/flow) |
 | **Rubber Ducky** (Sony E3 2006 demo) | NPEA00003 | A debug build with full symbols — the lifter's ground truth, not a game target | [sp00nznet/rubberducky](https://github.com/sp00nznet/rubberducky) |
 
@@ -450,6 +450,180 @@ licence requires.
 
 
 ## Changelog
+
+### v0.23.0 — *"Sixteen"* (January 2027)
+
+*Sixteen pull requests, thirteen commits that had only been in
+[@pclapida](https://github.com/pclapida)'s fork, and three that
+[@kannibalk1w1](https://github.com/kannibalk1w1) had in larger pull requests.
+With them, our Twisted Metal port plays matches from start to finish on
+Windows.*
+
+**Default-behaviour changes**
+- **D3D12 live renderer** (*[@pclapida](https://github.com/pclapida)*, from their
+  fork; `=0` on a switch goes back):
+  - the depth bounds test (`LD_DEPTH_BOUNDS`), and shadow maps read from the
+    depth buffer with the hardware comparison (`LD_SHADOW_DEPTH16`);
+  - colour target selectors 0 and 2, so a depth-only pass writes no colour
+    (`LD_CT_SELECT`);
+  - a depth buffer read as packed bytes (`LD_ZETA_AS_ARGB`), and a float read
+    from an RGBA8 surface (`LD_X32_SURFACE`);
+  - NV3089 copies between main and local memory go through guest memory, so SPU
+    jobs see the pixels and what they write is shown (`LD_NV3089_GUEST`);
+  - a feedback copy is reused until its surface is written again
+    (`LD_FEEDBACK_GEN`), and a display buffer of another size fills the window
+    (`LD_PRESENT_STRETCH`).
+- **D3D12 live renderer, colours.** 1-D textures are read; they were bound as
+  white, which turned *Twisted Metal*'s sky teal and its flames cream. Half-float
+  textures keep values past 1.0. Texture gamma, the expansion to -1..1 and the
+  sRGB framebuffer write work as in the shared draw engine
+  (`LD_COLOR_CONVERT=0`).
+- **3-D textures on D3D12 (live renderer) and Vulkan**, as Metal had them, with the
+  slice code of *[@erikomis](https://github.com/erikomis)* and
+  *[@n0madic](https://github.com/n0madic)*. Read as white, or as their first slice,
+  they drew *Twisted Metal*'s explosions as bright squares.
+- **Draw engine** (*@kannibalk1w1*): a render
+  target starts at the surface clip's origin, which puts right *Tokyo Jungle*'s
+  blur (#987, `PS3RECOMP_ENG_CLIP_ORIGIN=0`). A depth-only pass no longer claims
+  the surface at a leftover colour address (#990, `PS3RECOMP_ENG_DEPTH_ONLY=0`).
+- **Vulkan** (*@kannibalk1w1*): converted vertices stay in a block the GPU keeps,
+  as on Metal (#985, `PS3RECOMP_ENG_VCACHE=0`). A draw copies only the vertex
+  constant rows its program names, and draws with the same textures share a
+  descriptor set (#986, `PS3RECOMP_VK_VS_ROWS=0`, `PS3RECOMP_VK_SETS=0`). A depth
+  buffer or shadow map read as a colour texture is converted on the GPU (from
+  #938, `PS3RECOMP_VK_DEPTH_AS_COLOR=0`), and released images wait for the open
+  batch instead of ending it (from #978, `PS3RECOMP_VK_DEFER_DESTROY=0`).
+- **Windows mixes one sound block every 5.33 ms**, on the clock, with the pacer
+  *[@mmkzer0](https://github.com/mmkzer0)* wrote for the other hosts (#826). It
+  followed the sound device, which takes 10 ms at a time, so a game's audio
+  events came in pairs. A game that mixes at each event, as Sony's libmixer does,
+  left every second block empty: the movies of *Twisted Metal* crackled.
+- **A port keeps its speed when another window is in front.** Windows 11 slows such
+  a program down and makes its short waits up to 15 ms long. In a *Twisted Metal*
+  match that meant 13.3 fps instead of 16.5, and a fifth of the sound was missing.
+  *[@canersaka](https://github.com/canersaka)*'s runner had opted out of this already;
+  now the runtime does it for every port.
+- **Windows has an on-screen keyboard** (*[@tekulvw](https://github.com/tekulvw)*,
+  #750). A game that asks the player for text gets a small dialog on its window,
+  with any renderer. A default build used to turn every request down, so no game
+  ever got a word from the player (`-DPS3RECOMP_NATIVE_OSK_WINDOWS=OFF`).
+- **LAN games work** with `PS3_NET_ONLINE=1`. A game is on one network adapter: the
+  one with the route to the internet, or the one `PS3_NET_IP` names. cellNetCtl
+  reported the first address of the host name, often a VPN's, and Windows sends a
+  broadcast on one adapter, a different one each time, so players in one network
+  could not find each other. Two copies of *Twisted Metal* have played a match.
+- **The player's name** (`--username`, `PS3_NP_ONLINE_ID`) is the console user's name
+  too, so the players of a LAN game are not all called "User".
+- **The MFC lookup cache is on** (*@tekulvw*, an
+  option since #421). Every DMA register access walked a list under a lock that
+  all SPU threads share. In a *Twisted Metal* match: 13.0 fps instead of 11.7
+  (`SPU_MFC_LOOKUP_CACHE=0`).
+
+**New**
+- **Every SPURS job is found before the first run** (#992). A job sits in an
+  executable without an ELF header, so `extract_spu_images.py` missed it, and the
+  game waited forever for a job with no lifted code. It now carves them too: 30
+  in *Twisted Metal*, five each in *Tokyo Jungle*, *Saints Row 2* and *Afrika*.
+- **`SPU_FLOAT_RZ=1` works on x86** (*[@rigaz29](https://github.com/rigaz29)*'s
+  #632, extended in #989). SPU single precision runs as host instructions at
+  round toward zero, with the results of the exact path: about 0.6 ns an
+  operation instead of 3.9 on a Zen 4 with AVX2 and FMA. Off by default.
+- **Faster SPU loops** (#997). `--local-regs` keeps the registers of a loop in C
+  locals, and `-DPS3RECOMP_SPU_RZ_FIRST=1` inlines only the native float form, for
+  a port that always runs with `SPU_FLOAT_RZ=1`. In a *Twisted Metal* level: 16.0
+  fps instead of 13.7. Results stay the same, bit for bit.
+- **Lifted SPU code compiles to less on x86.** On Windows every float operation
+  went through memory for its result, and clang took the pointers of a loop apart
+  at each use. In a *Twisted Metal* match: 16.6 fps instead of 14.9.
+- **Decoders that jump through registers run faster.** A repeated computed jump
+  takes a short way through *@tekulvw*'s dispatch cache, and with
+  `--merge-chunks` it does not leave the function at all. *Twisted Metal*'s MP3
+  decoder gets a quarter more done.
+- **`cellSpurs_set_module_priority()`** lets a port run its sound mixer ahead of
+  the job threads. In a *Twisted Metal* match on a busy PC, half a percent of the
+  sound was silence with it and five percent without.
+- **For titles whose SPU jobs work on the frame** (*@pclapida*):
+  `GCM_SEMA_ACQUIRE=2` waits for a semaphore in place. A title can hold the
+  walker at a park (#870) or delay a copy until its jobs are done, and present
+  every flip.
+- **More SPU code is lifted instead of interpreted** (#994): functions reached
+  only through a C++ vtable of one or two entries, and the cases of a switch past
+  the 32nd. Jobs that take interrupts can be lifted with `--return-entries` under
+  `build_spu_workloads.py --images`, too. *Twisted Metal* interpreted up to 2.8
+  million SPU steps a second in a level, which broke up its sound; now none.
+- **The lifter says when `--code-end` drops real calls** (#991). Nine were missing
+  from our *Twisted Metal* port without a word, and a match froze on one of them.
+- `PS3RECOMP_VK_KICK=1` hands recorded draws to the GPU without waiting for them
+  (*@kannibalk1w1*, from #978, after a patch by
+  *[@Deftones565](https://github.com/Deftones565)*).
+- `PS3RECOMP_VK_POST_AA=fxaa` smooths the displayed picture (*@kannibalk1w1*,
+  #988).
+- The D3D12 live renderer fetches a draw's vertices in one vectorised call
+  (#996), 17 percent of the command walker's time in *Twisted Metal* instead of
+  27. Textures of 16- and 32-bit components decode several times faster in every
+  renderer that shares the decoder.
+- **Scripted pads for players two to four**: `PAD_FILE2`, `PAD_FILE3` and
+  `PAD_FILE4` do for their port what `PAD_FILE` does for the first. The port counts
+  as connected, so split screen can be tried without a second controller.
+
+**Fixed**
+- **Fragment programs: a source is clamped before its absolute value is taken**, not
+  after. `sqrt(saturate(x))` came out infinite for a negative x, on every renderer,
+  and *Twisted Metal*'s chrome glowed white.
+- **Split screen shows every view.** A clear under a scissor clears only that part,
+  on Vulkan and the D3D12 live renderer too; *[@erikomis](https://github.com/erikomis)*
+  did it for the shared draw engine and Metal in v0.18.0 (#560). *Twisted Metal*
+  blanks the corners that its two views leave free, and both views went with them.
+- **Targets that share memory share their pixels** (Vulkan, D3D12 live). A title can
+  draw into part of a surface by naming an address inside it, or with a smaller
+  clip, and then use the whole. Each was an image of its own: where two players of
+  *Twisted Metal* choose their cars, one view came from an older picture and the
+  other covered the screen. A texture over part of a target shows that part, no
+  longer the whole squeezed into it: the camera of a remote bomb.
+- **A mesh of more than 65,536 indices is drawn whole.** libgcm cuts a draw into
+  packets of 256, and the D3D12 live renderer and the shared draw engine (Vulkan,
+  Metal) kept 256 of them and dropped the rest. *Twisted Metal*'s largest map has
+  such meshes.
+- **A SPURS task that ended while an SPU was still creating it stopped its creator.**
+  It left a state in its exit record that the SPU task library does not accept.
+  *Twisted Metal*'s physics tasks create each other: now and then one was stopped
+  while it held a lock, and the match froze.
+- **A signal to a SPURS task is no longer lost when the task was woken a moment
+  before.** Its bit was cleared only once the task's host thread ran again, and a
+  second signal sent until then went down with the first. *Twisted Metal* stood
+  still in a menu after some thousand frames.
+- **A command ring is no longer taken for overrun while the title moves to its next
+  block.** The rescue for a ring written past its end read the title's context
+  halfway through the change, and ran a whole block again. *Twisted Metal* then
+  stood still for 20 seconds up to a minute, in two of five runs.
+- **`cellGcmAddressToOffset` refuses a host pointer.** HLE functions take guest
+  addresses. A port's own code that passes `&variable` got no result and had a word
+  written into the title's memory, somewhere else in every run; in *Twisted Metal* it
+  landed in a draw list once. The porting guide, `NID_SYSTEM.md` and
+  `CUSTOM_MODULES.md` showed such a call as the pattern to follow, and show the right
+  one now.
+- **The text conversions of `cellL10n` are found.** The table generator knows an
+  export by its `cell` prefix, and these twenty have none, so a game was told "done"
+  and kept an empty buffer. *Twisted Metal* lost the name typed for a LAN game.
+- **`cellAdecOpenEx` exists, and no decoder has handle 0**, which a game takes for
+  "not open". `CellAdecResource` has its fields in the console's order: the size
+  first, then the address.
+- A stalled SPU list raises one interrupt, not a second empty one (#995).
+- `GCM_SEMA_ACQUIRE_MS` bounds each wait, not all of them together (#984). A
+  semaphore wait that is passed over is logged once per label: a title can need one
+  without a sign of it until much later. *Twisted Metal* hung at the end of any movie
+  that was not skipped.
+- `build_spu_workloads.py --images --merge-chunks` no longer stops with an error
+  (#993).
+- Windows builds pass `-ffp-contract=off` in the form clang-cl reads; the plain one
+  was ignored. No result changed in the SPU programs compared.
+
+**To pick this up**: lift the SPU images again, with `--merge-chunks --local-regs`,
+make the table of HLE functions again (`gen_hle_nids.py --all`), and rebuild the
+port. If `extract_spu_images.py` lists `[job]` lines, register them with
+`build_spu_workloads.py --images`, and if the PPU lifter warns about `--code-end`,
+lift again with the value it names. "Speed" in the
+[porting guide](docs/GAME_PORTING_GUIDE.md) has the compiler settings worth trying.
 
 ### v0.22.0 — *"Sixty-Seven"* (January 2027)
 

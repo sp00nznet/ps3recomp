@@ -40,12 +40,14 @@ int main(void)
     assert(strcmp(resolve(NULL, NULL), "marge") == 0);
     assert(strcmp(resolve("homer", NULL), "homer") == 0);
     assert(strcmp(np_psnr_online_id(), "homer") == 0);
+    assert(strcmp(getenv("PS3_NP_ONLINE_ID"), "homer") == 0);   /* cellSysutil, cellUserInfo */
 
     /* PSN's rules: disallowed characters dropped, 16 at most, and a name that
      * is still not an ID (too short, or not starting with a letter) is
      * ignored -- here falling back to the variable. */
     assert(strcmp(resolve("Bart Simpson!", NULL), "BartSimpson") == 0);
     assert(strcmp(resolve("abcdefghijklmnopqrstuvwxyz", NULL), "abcdefghijklmnop") == 0);
+    set_env("PS3_NP_ONLINE_ID", "marge");
     assert(strcmp(resolve("x!", NULL), "marge") == 0);
     assert(strcmp(resolve("1abc", NULL), "marge") == 0);
 

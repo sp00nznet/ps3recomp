@@ -1147,6 +1147,21 @@ static int s_report_hold_pass = 0;    /* this drain stopped on a held GET_REPORT
  * since when it has stood with that put: the jump-park grace in the walker. */
 static u32 park_off, park_put;
 static unsigned long long park_since;
+/* A title whose SPU jobs fill command-buffer holes (Edge geometry reserves a
+ * hole as a self-JUMP until the job writes its CALL) sets this hook. While it
+ * returns non-zero the walker keeps waiting on the park, as the RSX does,
+ * instead of following `put` and dropping the holes still to be filled -- their
+ * ring-segment releases with them, after which every geometry job of the frame
+ * polled a label nobody would write again. GCM_PARK_HOLD_MAX_MS caps the wait
+ * (default 10 s) so a park nobody patches still resyncs. */
+int (*g_gcm_park_hold_hook)(u32 park_io, u32 put) = NULL;
+static unsigned long long park_first;   /* when this park was first seen */
+static unsigned long long gcm_park_hold_max_ms(void)
+{
+    static long long ms = -1;
+    if (ms < 0) { const char* e = getenv("GCM_PARK_HOLD_MAX_MS"); ms = e ? atoll(e) : 10000; }
+    return (unsigned long long)ms;
+}
 /* Backlog past which the drain stops honouring one-flip-per-tick and
  * catches up instead. Sized well above a frame's command list so a
  * title that keeps up never sees this path. */
@@ -1301,24 +1316,114 @@ static inline u64 nv3089_origin(u32 p) { return (u64)p << 16; }
  * with NV3089 is not in guest memory, and what it copies in never reaches the
  * engine's surfaces. Around the guest-memory copy below: write the source
  * rectangle back from any engine surface first, and push the written
- * rectangle into any engine surface after. 32-bit pixels only. */
+ * rectangle into any engine surface after. 32-bit pixels only.
+ *
+ * The live renderer has the same gap and takes the same two calls
+ * (rsx_live_draw_guest_read / _wrote, LD_NV3089_GUEST); it also wants the
+ * other end of the copy, because it keeps local -> local copies on the GPU. */
+/* GCM_BLIT_WAIT_JOBS_MS=<ms> (default 0 = off): before a main-memory -> local
+ * copy, wait up to that long for the title's SPU jobs to finish.
+ *
+ * An experiment for Twisted Metal. Its final image is composed by jobs that
+ * work on main-memory copies of the frame's layers, and the result comes back
+ * with an NV3089 copy from main memory into a local surface. Nothing in the
+ * command stream orders that copy after the jobs: on the console the RSX gets
+ * there late enough. Here the picture is right only while the walker is slow
+ * -- every change that let it reach the copy sooner (present at each flip,
+ * flip snapshots, early GPU submits) showed half-composed frames. The title
+ * already tells the walker whether jobs are queued or running
+ * (g_gcm_park_hold_hook, set for the Edge holes); this waits on that same
+ * answer, bounded, so a job that itself waits on the RSX cannot deadlock. */
+/* The precise form of that wait, when the title provides it: non-zero while a
+ * job that writes the main-memory range [src_ea, src_ea + bytes) is queued or
+ * running. Waiting on every job (the hook above) restored the picture and
+ * gave back the speed: it also waits for the next frame's geometry jobs.
+ * GCM_BLIT_WAIT_MS bounds it (default 50, 0 = off). GCM_BLIT_WAIT_JOBS_MS, when
+ * set, selects the wait on every job instead. */
+int (*g_gcm_blit_wait_hook)(u32 src_ea, u32 bytes) = NULL;
+
+static void nv3089_wait_jobs(u32 src_ea, u32 bytes)
+{
+    static long long all_ms = -1, max_ms = -1;
+    static unsigned long long n_waits, n_timeouts, total_ms;
+    if (max_ms < 0) {
+        const char* ea = getenv("GCM_BLIT_WAIT_JOBS_MS");
+        const char* em = getenv("GCM_BLIT_WAIT_MS");
+        all_ms = ea ? atoll(ea) : 0;
+        if (all_ms < 0) all_ms = 0;
+        max_ms = em ? atoll(em) : 50;
+        if (max_ms < 0) max_ms = 0;
+        fprintf(stderr, "[blit-wait] main -> local NV3089 copies: GCM_BLIT_WAIT_JOBS_MS=%lld "
+                        "(wait for every SPU job), GCM_BLIT_WAIT_MS=%lld (wait for the jobs "
+                        "that write the source, when the title reports them: %s)\n",
+                all_ms, max_ms, g_gcm_blit_wait_hook ? "yes" : "no");
+    }
+    const int precise = !all_ms && g_gcm_blit_wait_hook != NULL;
+    const unsigned long long limit = (unsigned long long)(precise ? max_ms : all_ms);
+    if (!limit) return;
+    if (!precise && !g_gcm_park_hold_hook) return;
+#define NV3089_JOBS_BUSY() (precise ? g_gcm_blit_wait_hook(src_ea, bytes) : g_gcm_park_hold_hook(0, 0))
+    if (!NV3089_JOBS_BUSY()) return;
+    const unsigned long long t0 = ps3_ms_now();
+    unsigned long long now = t0;
+    int busy = 1;
+    while ((busy = NV3089_JOBS_BUSY()) != 0 && (now = ps3_ms_now()) - t0 < limit) {
+#ifdef _WIN32
+        Sleep(0);
+#else
+        sched_yield();
+#endif
+    }
+#undef NV3089_JOBS_BUSY
+    n_waits++;
+    total_ms += now - t0;
+    if (busy) n_timeouts++;
+    if (n_waits == 1ull || (n_waits % 512ull) == 0)
+        fprintf(stderr, "[blit-wait] %llu waits (%s), %llu timed out, %.2f ms each\n",
+                n_waits, precise ? "jobs writing the source" : "every job", n_timeouts,
+                (double)total_ms / (double)n_waits);
+}
+
 static void nv3089_engine_read(u32 in_pitch, u32 out_w, u32 out_h)
 {
-    if (!rsx_draw_engine_enabled() || !out_w || !out_h) return;
+    const int live = !rsx_draw_engine_enabled() && rsx_live_draw_enabled();
+    /* Source in main memory, destination local: the bytes about to be copied
+     * are the title's own (see nv3089_wait_jobs). */
+    if (live && s_nv3089.src_dma == 0xFEED0001u && s_gcm2d.dst_dma != 0xFEED0001u) {
+        const u32 rows = (s_nv3089.in_sz >> 16) ? (s_nv3089.in_sz >> 16) : out_h;
+        nv3089_wait_jobs(cellGcmResolveLocated(0, s_nv3089.in_off), in_pitch * rows);
+    }
+    if ((!rsx_draw_engine_enabled() && !live) || !out_w || !out_h) return;
     const u32 u0 = s_nv3089.in_uv & 0xFFFF, v0 = s_nv3089.in_uv >> 16;   /* 12.4 */
     const u32 sx0 = (u32)(nv3089_origin(u0) >> 20), sy0 = (u32)(nv3089_origin(v0) >> 20);
     const u32 sx1 = (u32)((nv3089_origin(u0) + (u64)(out_w - 1) * s_nv3089.ds_dx) >> 20);
     const u32 sy1 = (u32)((nv3089_origin(v0) + (u64)(out_h - 1) * s_nv3089.dt_dy) >> 20);
     if (sx1 < sx0 || sy1 < sy0) return;
     const u32 loc = (s_nv3089.src_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+    if (live) {
+        /* A swizzled (NV309E) destination is written by the guest copy only,
+         * so it counts as main memory: the source must be read back. */
+        const u32 dloc = (!s_nv309e.active && s_gcm2d.dst_dma != 0xFEED0001u)
+                             ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+        rsx_live_draw_guest_read(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
+                                 sx1 - sx0 + 1u, sy1 - sy0 + 1u, dloc);
+        return;
+    }
     rsx_draw_engine_guest_read(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
                                sx1 - sx0 + 1u, sy1 - sy0 + 1u);
 }
 
 static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
 {
-    if (!rsx_draw_engine_enabled() || x1 <= x0 || y1 <= y0) return;
+    const int live = !rsx_draw_engine_enabled() && rsx_live_draw_enabled();
+    if ((!rsx_draw_engine_enabled() && !live) || x1 <= x0 || y1 <= y0) return;
     const u32 loc = (s_gcm2d.dst_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+    if (live) {
+        const u32 sloc = (s_nv3089.src_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
+        rsx_live_draw_guest_wrote(loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u, dst_pitch,
+                                  x1 - x0, y1 - y0, sloc);
+        return;
+    }
     rsx_draw_engine_guest_wrote(loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u, dst_pitch,
                                 x1 - x0, y1 - y0);
 }
@@ -1839,6 +1944,119 @@ int cellGcm_take_flip_pending_synced(void)
     return 1;
 }
 
+/* Present every executed flip (cellGcm_set_present_each_flip, off unless the
+ * host turns it on).
+ *
+ * The gate above shows a frame only when the drain has caught up with put.
+ * Twisted Metal never lets it: its main thread keeps writing the next scene
+ * while this one is drained, a scene is far more than GCM_FIFO_CATCHUP_BYTES,
+ * so the walker runs through flip after flip and three to five finished
+ * scenes are drawn for each one that reaches the screen (~11 rendered per
+ * second, ~3 presented).
+ *
+ * With the mode on, the walker stops AT each in-FIFO flip, whatever the
+ * backlog, and holds there: everything the title queued before the flip has
+ * been executed and nothing after it has. The host's present loop takes the
+ * flip with cellGcm_take_flip_pending_each() and presents; that releases the
+ * walker. Flip status, counters and handlers are untouched -- they are driven
+ * from the flip word and the vblank tick as before; only when the picture is
+ * shown changes.
+ *
+ * A host that does not come for the flip (hidden window, backend lost) must
+ * not stall the title: the hold gives up after GCM_FLIP_HOLD_MAX_MS and the
+ * frame is dropped, as every such frame was before. */
+#define GCM_FLIP_HOLD_MAX_MS 250u
+static volatile int s_flip_each = 0;
+static volatile int s_flip_hold = 0;
+static unsigned long long s_flip_hold_since_ms;
+static unsigned long long s_flip_each_presented, s_flip_each_coalesced;
+static u32 s_flip_each_last_request;
+
+/* Flip snapshots (off unless the host turns it on): the walker keeps its
+ * pacing and its get == put present gate untouched, and at each flip it has
+ * the live renderer record a copy of the flipped buffer
+ * (rsx_live_draw_flip_snapshot). The host presents the newest copy with
+ * rsx_live_draw_present_snapshot() instead of the gated present. This is the
+ * replacement for stopping the walker at each flip, which showed every frame
+ * and broke Twisted Metal's main-memory composite. */
+static volatile int s_flip_snapshot = 0;
+void cellGcm_set_present_snapshot(int on)
+{
+    s_flip_snapshot = on ? 1 : 0;
+    fprintf(stderr, "[flip-present] flip snapshots: %s\n",
+            on ? "ON (a copy of the display buffer at each flip; the walker is not stopped)"
+               : "OFF");
+    /* Presents now come up to once per flip, between drains: do not park the
+     * walker thread on a vblank for each. (LD_PRESENT_INTERVAL overrides.) */
+    if (on) rsx_live_draw_set_present_interval(0);
+}
+static void gcm_flip_snapshot(void)
+{
+    if (s_flip_snapshot && rsx_live_draw_enabled())
+        rsx_live_draw_flip_snapshot(s_current_display_buffer_id);
+}
+
+void cellGcm_set_present_each_flip(int on)
+{
+    s_flip_each = on ? 1 : 0;
+    s_flip_hold = 0;
+    /* The walker is parked at the flip until the frame is presented, with
+     * the title's next commands already queued behind it. A vsynced Present
+     * made that park a whole refresh, ten times a second, while the title
+     * waited on get/ref for those commands: run82/83 showed geometry read
+     * from buffers the title had already reused, and loading took half as
+     * long again. Present at once in this mode, so the park lasts only the
+     * flush. (LD_PRESENT_INTERVAL still overrides.) */
+    if (on) rsx_live_draw_set_present_interval(0);
+    fprintf(stderr, "[flip-present] present each executed flip: %s\n",
+            on ? "ON (the walker stops at every flip until it is presented)"
+               : "OFF (present only when the FIFO is drained to put)");
+}
+
+static void gcm_flip_each_count(int presented)
+{
+    /* Flips the title requested since the last one shown, beyond this one. */
+    const u32 req = s_flip_request_count;
+    const u32 d = req - s_flip_each_last_request;
+    s_flip_each_last_request = req;
+    if (presented) s_flip_each_presented++;
+    if (d > (presented ? 1u : 0u)) s_flip_each_coalesced += d - (presented ? 1u : 0u);
+    if (presented && (s_flip_each_presented == 1ull || (s_flip_each_presented % 600ull) == 0))
+        fprintf(stderr, "[flip-present] %llu flips presented, %llu coalesced\n",
+                s_flip_each_presented, s_flip_each_coalesced);
+}
+
+/* The host's present gate in that mode: 1 = present now. */
+int cellGcm_take_flip_pending_each(void)
+{
+    if (!s_flip_each) return cellGcm_take_flip_pending_synced();
+    if (s_flip_hold) {
+        s_flip_pending = 0;
+        s_flip_hold = 0;         /* releases the walker */
+        gcm_flip_each_count(1);
+        return 1;
+    }
+    /* A flip that did not come through the FIFO (immediate SetFlip): the old
+     * rule still decides. */
+    if (cellGcm_take_flip_pending_synced()) { gcm_flip_each_count(1); return 1; }
+    return 0;
+}
+
+/* 1 while the walker must stay parked at a flip. */
+static int gcm_flip_each_holding(void)
+{
+    if (!s_flip_hold) return 0;
+    const unsigned long long now = ps3_ms_now();
+    if (now - s_flip_hold_since_ms < GCM_FLIP_HOLD_MAX_MS) return 1;
+    { static u32 n;
+      if (PS3_LOG_FIRST(n, 8))
+          fprintf(stderr, "[flip-present] flip not presented within %u ms; walker released\n",
+                  GCM_FLIP_HOLD_MAX_MS); }
+    s_flip_hold = 0;
+    gcm_flip_each_count(0);
+    return 0;
+}
+
 /* ---- fence (SET_REFERENCE) observability ---------------------------------
  * cellGcmFinish waits for ctrl->ref with EQUALITY. On hardware every fence
  * value persists in the register for the RSX-time until the next fence
@@ -2276,6 +2494,18 @@ static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began wait
 static uint64_t s_tr_sema_t0;          /* PS3RECOMP_TRACE: the same */
 static unsigned long long s_sema_bound_t0;   /* GCM_SEMA_ACQUIRE_MS: the same, 0 = not waiting */
 
+/* Where the walker is in the title's own command stream: its fetch offset, or,
+ * inside a CALL, the offset it returns to. The published `get` cannot answer
+ * that: it is written at a JUMP and at the end of a pass, and a pass that ends
+ * inside a called list (an Edge geometry segment in main memory, parked on a
+ * hole) leaves it there. A title-side wait that must know which of its
+ * segments the RSX is still in reads this. Racy by nature, like `get`. */
+u32 cellGcm_fifo_walker_offset(void)
+{
+    const u32 c = s_fifo_calloff;
+    return c ? c : s_fifo_getoff;
+}
+
 /* RSX_WALKER_PROF=<file>: an in-process sampling profile of the FIFO walker
  * thread, for hosts where an external sampler cannot attach. Once
  * RSX_WALKER_PROF_TRIGGER=<file> exists (immediately when unset), a sampler
@@ -2422,6 +2652,10 @@ static void gcm_tr_pass(uint64_t t0, u32 get0)
 
 void cellGcm_rsx_process_fifo(void)
 {
+    /* Parked at a flip the host has not presented yet (present-each-flip):
+     * executing on would start the next scene over the picture about to be
+     * shown. */
+    if (s_flip_each && gcm_flip_each_holding()) return;
     wprof_note_walker();
     g_gcm_drain_tid = GetCurrentThreadId();
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
@@ -2857,6 +3091,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
             }
+            /* Everything before the flip has been executed and nothing after
+             * it: the moment the flipped buffer is the finished frame. */
+            gcm_flip_snapshot();
             /* ...unless the FIFO is badly backlogged. One flip per drain is
              * right while `get` is keeping up with `put`; when it is megabytes
              * behind it is a deadlock, because the title's ring can only be
@@ -2871,6 +3108,16 @@ static void gcm_rsx_process_fifo_unlocked(void)
              * 3 MB ring at boot, wraps, and a walker stopping at every flip
              * then crawled ~1 KB a tick while the title wrote over the
              * commands ahead of it. */
+            /* Present-each-flip: stop here whatever the backlog and wait for
+             * the host to show this frame (cellGcm_take_flip_pending_each).
+             * The catch-up below exists because a walker limited to one flip
+             * per tick starves a title that is ahead; this hold lasts one
+             * present, not one tick. */
+            if (s_flip_each && s_flip_pending) {
+                s_flip_hold_since_ms = ps3_ms_now();
+                s_flip_hold = 1;
+                why = "flip"; break;
+            }
             if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
                 { why = "flip"; break; }
             continue;
@@ -2913,7 +3160,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                       int hole = !s_hole_expired;
                       for (unsigned i = 0; i < 8; i++) hole &= s_put_seen[i] != s_fifo_getoff;
                       if (park_off != s_fifo_getoff || park_put != put) {
+                          if (park_off != s_fifo_getoff) park_first = now;
                           park_off = s_fifo_getoff; park_put = put; park_since = now;
+                      } else if (now - park_since >= gcm_park_grace_ms(hole) &&
+                                 g_gcm_park_hold_hook &&
+                                 now - park_first < gcm_park_hold_max_ms() &&
+                                 g_gcm_park_hold_hook(s_fifo_getoff, put)) {
+                          park_since = now;   /* a job can still fill this hole: keep waiting */
                       } else if (now - park_since >= gcm_park_grace_ms(hole) &&
                                  /* Read the park again before giving up on it.
                                   * An SPU job that fills a command-buffer hole
@@ -3044,6 +3297,73 @@ static void gcm_rsx_process_fifo_unlocked(void)
             static int blk = -1; static unsigned blk_ms;
             if (blk < 0) { const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 0;
                            const char* t = getenv("GCM_SEMA_ACQUIRE_MS"); blk_ms = t ? (unsigned)atoi(t) : 0; }
+            /* GCM_SEMA_ACQUIRE=2: wait HERE instead of ending the pass. Mode 1
+             * gives the drain back to its caller on every acquire that is not
+             * met yet and looks again on the next pass, a millisecond or a
+             * whole tick later: a title that acquires every frame crawls
+             * (Twisted Metal: menus at 9 fps, the match never starts). Here
+             * the walker stays on the acquire until the label has the value or
+             * GCM_SEMA_ACQUIRE_MS (default 20 in this mode) has passed, then
+             * goes on either way -- the producer is another thread (an SPU
+             * job, the PPU), so it can write while this one waits.
+             *
+             * GCM_SEMA_ACQUIRE_OFFS=<hex>[,<hex>...] limits mode 2 to the
+             * acquires at those label offsets; every other one is skipped as
+             * in mode 0. Twisted Metal acquires 0x420, the label its SpuPostFX
+             * thread writes when the frame's composite is in main memory,
+             * right before the copy back to the surface it is scaled from:
+             * honouring that one acquire is what shows whole frames. */
+            static int offs_n = -1; static u32 offs[8];
+            if (offs_n < 0) { offs_n = 0; const char* e = getenv("GCM_SEMA_ACQUIRE_OFFS");
+                              for (const char* q = e; q && *q && offs_n < 8; ) {
+                                  char* end; offs[offs_n++] = (u32)strtoul(q, &end, 16);
+                                  if (end == q) { offs_n--; break; }
+                                  q = end; while (*q == ',' || *q == ' ') q++; } }
+            int offs_ok = offs_n == 0;
+            for (int i = 0; i < offs_n; i++) if (offs[i] == s_sema_offset) offs_ok = 1;
+            if (!blk || (blk == 2 && !offs_ok)) {
+                /* Off, or not one of the listed offsets: passed. Said once per
+                 * label, because a title can rely on one without a hang to show
+                 * for it: Twisted Metal's movie player hands each picture to the
+                 * RSX through label 0x450, and only its last one got stuck. */
+                static u32 seen[16]; static int seen_n;
+                int k = 0;
+                while (k < seen_n && seen[k] != s_sema_offset) k++;
+                if (k == seen_n && seen_n < 16) {
+                    seen[seen_n++] = s_sema_offset;
+                    fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X passed without waiting (label 0x%08X); "
+                                    "GCM_SEMA_ACQUIRE makes it wait\n", s_sema_offset, v, vm_read32(la));
+                }
+            } else
+            if (blk == 2) {
+                static unsigned long long n_wait, n_timeout, total_ms;
+                extern unsigned long long ps3_ms_now(void);
+                const unsigned long long limit = blk_ms ? blk_ms : 20u;
+                const unsigned long long t0 = ps3_ms_now();
+                unsigned long long now = t0;
+                while (vm_read32(la) != v && (now = ps3_ms_now()) - t0 < limit) {
+                    /* Yield for the first two milliseconds, then sleep: the
+                     * producer may need this core, and a wait that long does
+                     * not notice a millisecond more. */
+#ifdef _WIN32
+                    Sleep(now - t0 < 2 ? 0 : 1);
+#else
+                    if (now - t0 < 2) sched_yield(); else usleep(500);
+#endif
+                }
+                n_wait++; total_ms += now - t0;
+                if (vm_read32(la) != v) {
+                    n_timeout++;
+                    { static int tn; if (PS3_LOG_FIRST(tn, 12))
+                        fprintf(stderr, "[SEMA] acquire off=0x%X == 0x%08X gave up after %llu ms (label 0x%08X, %llu of %llu)\n",
+                                s_sema_offset, v, now - t0, vm_read32(la), n_timeout, n_wait); }
+                }
+                if (n_wait == 1ull || (n_wait % 4096ull) == 0)
+                    fprintf(stderr, "[SEMA] mode 2: %llu acquires waited in place, %llu timed out "
+                                    "(%llu ms limit), %.2f ms each; last off=0x%X want=0x%08X\n",
+                            n_wait, n_timeout, limit, (double)total_ms / (double)n_wait,
+                            s_sema_offset, v);
+            } else
             if (blk) {
                 /* GCM_SEMA_ACQUIRE_MS=<ms>: a bounded wait. The hardware waits
                  * for ever; an emulated producer that never comes (a boot-time
@@ -3391,8 +3711,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * overruns first, so the first overrun is recycled by the path above
          * and near-end recycling is enabled from then on. */
         static int s_title_overran = 0;
+        /* ...and seen twice. This thread reads the three words while the title
+         * may be moving its context to the next block: the old `end` with the
+         * new `current` looks overrun too. Recycling then runs the block
+         * again, NOTIFYs and labels included, and every later frame waits for
+         * a label one frame off (Twisted Metal, which chains 256 KB blocks).
+         * A real overrun is still there, on the same buffer, a pass later. */
+        static u32 s_over_begin = 0, s_over_end = 0;
+        const int over = begin && end > begin && cur > end;   /* `end` is the last word: cur == end is full, not overrun */
+        const int over_again = over && s_over_begin == begin && s_over_end == end;
+        s_over_begin = over ? begin : 0;
+        s_over_end   = over ? end : 0;
         if (s_fifo_recycle_waiting) head_consumed = 0;   /* its callback is recycling */
-        else if (begin && end > begin && cur > end) { head_consumed = 1; s_title_overran = 1; }   /* `end` is the last word: cur == end is full, not overrun */
+        else if (over && !over_again) head_consumed = 0;
+        else if (over) { head_consumed = 1; s_title_overran = 1; }
         if (begin && end > begin && cur >= begin && cur + GCM_RECYCLE_SLACK >= end
                 && head_consumed && s_title_overran) {
             u32 io_begin = gcm_ea2io(begin);
@@ -3965,7 +4297,16 @@ static u32 gcm_io_alloc(u32 size);   /* defined below */
 
 s32 cellGcmAddressToOffset(u32 address, u32* offset)
 {
-    /* `offset` is a GUEST address; write big-endian via vm_write32. */
+    /* `offset` is a GUEST address; write big-endian via vm_write32. A port's
+     * own code that passes &variable would have the offset written into the
+     * title's memory, at the low half of that address, and never see it:
+     * Twisted Metal's port did, and one run had the word land in a draw list. */
+    if ((uintptr_t)offset > 0xFFFFFFFFu) {
+        static int n = 0;
+        if (PS3_LOG_FIRST(n, 4))
+            printf("[cellGcmSys] AddressToOffset REFUSED: out-param %p is a host pointer, not a guest address\n", (void*)offset);
+        return CELL_GCM_ERROR_INVALID_VALUE;
+    }
     uint32_t off_ea = (uint32_t)(uintptr_t)offset;
     if (!off_ea)
         return CELL_GCM_ERROR_INVALID_VALUE;

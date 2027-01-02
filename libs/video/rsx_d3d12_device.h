@@ -1,4 +1,5 @@
-/* D3D12 device creation shared by the D3D12 backend and the live renderer.
+/* D3D12 device creation (and the texture format table) shared by the D3D12
+ * backend and the live renderer.
  *
  * Order: the hardware adapters in EnumAdapterByGpuPreference order (high
  * performance first, so a hybrid laptop gets its discrete GPU), skipping
@@ -73,6 +74,29 @@ static inline int rsx_pick_device(int mode, const rsx_adapter_info* a, int n,
 #ifdef _WIN32
 #include <stdlib.h>
 #include <dxgi1_6.h>
+#include "rsx_texture_layout.h"
+
+/* The DXGI format a guest texture is uploaded as -- the DECODED image's, which
+ * is not always the guest's: the packed 16-bit colour formats arrive unpacked
+ * to RGBA8, and DEPTH24_D8 as a float. rsx_texture_layout.h says which class
+ * each format byte lands in. The SRV over the upload must name the same one. */
+static inline DXGI_FORMAT rsx_d3d12_texfmt(rsx_texfmt fmt)
+{
+    switch (fmt) {
+    case RSX_TEXFMT_R8G8B8A8:      return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case RSX_TEXFMT_R8G8:          return DXGI_FORMAT_R8G8_UNORM;
+    case RSX_TEXFMT_BC1:           return DXGI_FORMAT_BC1_UNORM;
+    case RSX_TEXFMT_BC2:           return DXGI_FORMAT_BC2_UNORM;
+    case RSX_TEXFMT_BC3:           return DXGI_FORMAT_BC3_UNORM;
+    case RSX_TEXFMT_R16:           return DXGI_FORMAT_R16_UNORM;
+    case RSX_TEXFMT_R16G16:        return DXGI_FORMAT_R16G16_UNORM;
+    case RSX_TEXFMT_R16G16F:       return DXGI_FORMAT_R16G16_FLOAT;
+    case RSX_TEXFMT_R16G16B16A16F: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case RSX_TEXFMT_R32F:          return DXGI_FORMAT_R32_FLOAT;
+    case RSX_TEXFMT_R32G32B32A32F: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    default:                       return DXGI_FORMAT_R8_UNORM;
+    }
+}
 
 #define RSX_MAX_ADAPTERS 16
 

@@ -371,6 +371,39 @@ int main(void)
     assert(C1("socketclose", in) == 0 && C1("socketclose", out) == 0);
     assert(C1("socketclose", l2) == 0 && C1("socketclose", l1) == 0);
 
+    /* The title is on one adapter, and its broadcasts go out there. PS3_NET_IP
+     * picks loopback, and every packet has to arrive there: Windows sends one
+     * for 255.255.255.255 on another adapter each time. */
+#ifdef _WIN32
+    _putenv("PS3_NET_IP=127.0.0.2");
+#else
+    setenv("PS3_NET_IP", "127.0.0.2", 1);
+#endif
+    uint32_t ip = 0, mask = 0;
+    assert(ps3_net_adapter(&ip, &mask) && ntohl(ip) == 0x7F000002u && ntohl(mask) == 0xFF000000u);
+#ifndef __APPLE__   /* its loopback has no broadcast address */
+    int32_t rx = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+    int32_t tx = C3("socket", SYS_NET_AF_INET, SYS_NET_SOCK_DGRAM, 0);
+    put_sockaddr(ADDR_A, 0, 0);
+    assert(C3("bind", rx, ADDR_A, 16) == 0);
+    vm_write32(LEN, 16);
+    assert(C3("getsockname", rx, ADDR_A, LEN) == 0);
+    put_sockaddr(ADDR_A, 0xFFFFFFFFu, vm_read16(ADDR_A + 2));
+    vm_write32(OPT, 1);
+    assert(C5("setsockopt", tx, SYS_NET_SOL_SOCKET, SYS_NET_SO_BROADCAST, OPT, 4) == 0);
+    memcpy(vm_base + BUF, "lan", 3);
+    for (int i = 0; i < 4; i++) {
+        assert(call("sendto", tx, BUF, 3, 0, ADDR_A, 16) == 3);   /* never bound: the host picks its address */
+        vm_write32(POLLFD, (uint32_t)rx);
+        vm_write16(POLLFD + 4, SYS_NET_POLLIN);
+        assert(C3("socketpoll", POLLFD, 1, 1000) == 1);
+        vm_write32(LEN, 16);
+        assert(call("recvfrom", rx, BUF, 64, 0, ADDR_B, LEN) == 3);
+        assert(vm_read32(ADDR_B + 4) >> 24 == 127);
+    }
+    assert(C1("socketclose", rx) == 0 && C1("socketclose", tx) == 0);
+#endif
+
     /* A bad fd is EBADF (9), and closing works. */
     assert((uint32_t)C1("socketclose", 99) == 0x80010209u && errno_cell() == SYS_NET_EBADF);
     assert(C1("socketclose", a) == 0 && C1("socketclose", b) == 0);

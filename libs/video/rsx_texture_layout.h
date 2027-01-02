@@ -175,6 +175,21 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
                         const u8* src, u32 w, u32 h,
                         const rsx_tex_layout* tl, int argb_as_rgba);
 
+/* --- 3-D textures --------------------------------------------------------
+ *
+ * Each level of a volume is `depth` slices, halving with the level, of one
+ * face_bytes each: consecutive for a linear image, one Morton block for a
+ * swizzled one, NVIDIA's VTC order for a compressed one. */
+
+/* Guest bytes of the whole mip chain; 0 when there is none. */
+u32 rsx_texture_volume_span(u32 rsx_fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch);
+
+/* rsx_texture_decode() for slice z of a level `d` slices deep, whose guest
+ * bytes start at `level`. `scratch` holds lv->tl.face_bytes bytes. */
+void rsx_texture_decode_slice(void* dst, u32 dst_pitch, const u8* level,
+                              const rsx_tex_level* lv, u32 d, u32 z,
+                              u8* scratch, int argb_as_rgba);
+
 /* Per-final-RGBA-lane gamma flags from TEXTURE_ADDRESS bits 20..23.
  * Float/depth/non-gamma formats return zero; source signed flags take
  * precedence after the existing crossbar. No texture bytes are converted. */

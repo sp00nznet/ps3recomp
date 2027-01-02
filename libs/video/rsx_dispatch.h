@@ -197,6 +197,18 @@ typedef struct rsx_dsp_surface {
 } rsx_dsp_surface;
 void rsx_dsp_get_surface(const rsx_dispatch* rsx, rsx_dsp_surface* out);
 
+/* Guest bytes per pixel of a SET_SURFACE_FORMAT colour format. */
+static inline u32 rsx_dsp_color_bytes(u32 color_format)
+{
+    switch (color_format) {
+    case 1: case 2: case 3: case 10: return 2u;   /* X1R5G5B5 x2, R5G6B5, G8B8 */
+    case 9: return 1u;                            /* B8 */
+    case 0xB: return 8u;                          /* FP16 RGBA */
+    case 0xC: return 16u;                         /* FP32 RGBA */
+    default: return 4u;                           /* 32-bit formats, X32 */
+    }
+}
+
 /* Viewport: offset/size in window coords + scale/translate transform */
 typedef struct rsx_dsp_viewport {
     u32 x, y, w, h;

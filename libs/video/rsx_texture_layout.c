@@ -189,6 +189,18 @@ static void swap_components(u8* d, const u8* s, u32 n, u32 width)
             d[c * width + b] = s[c * width + (width - 1u - b)];
 }
 
+/* The component width when a texel is only such components, else 0. */
+static u32 swapped_component(const rsx_tex_layout* tl)
+{
+    if (tl->base_format == 0x90u) return 0;             /* DEPTH24_D8: converted to a float */
+    switch (tl->fmt) {
+    case RSX_TEXFMT_R16: case RSX_TEXFMT_R16G16: case RSX_TEXFMT_R16G16F:
+    case RSX_TEXFMT_R16G16B16A16F:                     return 2;
+    case RSX_TEXFMT_R32F: case RSX_TEXFMT_R32G32B32A32F: return 4;
+    default:                                           return 0;
+    }
+}
+
 /* One source texel at `s` to one host texel at `d`, which receives
  * tl->dst_bytes_per_texel bytes. */
 static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
@@ -322,6 +334,32 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
         return;
     }
 #endif
+
+    /* Linear texels that are nothing but big-endian half-words or words swap a
+     * row at a time, which the compiler vectorizes as well: shadow maps and
+     * floating-point targets read back as textures, and lookup tables a title
+     * rewrites every frame. Same bytes as decode_texel. */
+    const u32 cw = tl->swizzled ? 0u : swapped_component(tl);
+    if (cw) {
+        const size_t n = (size_t)w * sbpp / cw;
+        for (u32 y = 0; y < h; y++) {
+            const u8* srow = src + (size_t)y * tl->row_bytes;
+            u8* drow = d + (size_t)y * dst_pitch;
+            if (cw == 2u) for (size_t i = 0; i < n; i++) {
+                u16 v;
+                memcpy(&v, srow + i * 2u, 2);
+                v = (u16)(v >> 8 | v << 8);
+                memcpy(drow + i * 2u, &v, 2);
+            }
+            else for (size_t i = 0; i < n; i++) {
+                u32 v;
+                memcpy(&v, srow + i * 4u, 4);
+                v = v >> 24 | (v >> 8 & 0xFF00u) | (v & 0xFF00u) << 8 | v << 24;
+                memcpy(drow + i * 4u, &v, 4);
+            }
+        }
+        return;
+    }
 
     /* Morton order interleaves the low bits of x and y, so a swizzled image
      * has to be walked texel by texel; so does anything the host cannot take
@@ -460,4 +498,52 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
     /* Bit 4: 16-bit channels (X16, Y16_X16) re-centre on 32768/32767. */
     if (mask && ((format & 0x9Fu) == 0x94u || (format & 0x9Fu) == 0x95u)) mask |= 0x10u;
     return mask;
+}
+
+u32 rsx_texture_volume_span(u32 rsx_fmt, u32 w, u32 h, u32 depth, u32 levels, u32 pitch)
+{
+    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
+    const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
+    u32 total = 0, d = depth ? depth : 1u;
+    for (u32 m = 0; m < n; m++) { total += lv[m].tl.face_bytes * d; if (d > 1) d >>= 1; }
+    return total;
+}
+
+/* A compressed volume is stored in NVIDIA's VTC layout
+ * (https://registry.khronos.org/OpenGL/extensions/NV/NV_texture_compression_vtc.txt)
+ * when its width and height are powers of two; any other is slice after slice.
+ * Slices go in groups of four, and each 4x4x4 block is four consecutive 4x4
+ * blocks, one per layer; the d % 4 slices left over form a last group of
+ * 4x4x1, 4x4x2 or 4x4x3 blocks. So block i of slice z is at
+ * (4 * floor(z / 4) * blocks + i * n + z % 4) * block_bytes, n the layer count
+ * of z's group. For full groups that is the spec's blockIndex; for the last
+ * group the spec's formula stores the slices one after another, which
+ * contradicts its prose for d % 4 >= 2, and the prose is followed. */
+void rsx_texture_decode_slice(void* dst, u32 dst_pitch, const u8* level,
+                              const rsx_tex_level* lv, u32 d, u32 z,
+                              u8* scratch, int argb_as_rgba)
+{
+    rsx_tex_layout tl = lv->tl;
+    const u32 w = lv->w, h = lv->h;
+    const u8* src = level + (size_t)z * tl.face_bytes;
+    if (tl.compressed && !(w & (w - 1u)) && !(h & (h - 1u))) {
+        const u32 blocks = tl.face_bytes / tl.block_bytes, group = z & ~3u;
+        const u32 n = group + 4 <= d ? 4 : d - group;
+        src = level + (size_t)group * blocks * tl.block_bytes;
+        for (u32 i = 0; i < blocks; i++)
+            memcpy(scratch + (size_t)i * tl.block_bytes,
+                   src + ((size_t)i * n + (z & 3)) * tl.block_bytes, tl.block_bytes);
+        src = scratch;
+    } else if (tl.swizzled) {
+        /* Row-major rows of this slice, which the 2D decode converts as linear. */
+        const u32 lw = rsx_log2_ceil(w), lh = rsx_log2_ceil(h), ld = rsx_log2_ceil(d);
+        const u32 bpp = tl.bytes_per_texel;
+        for (u32 y = 0; y < h; y++)
+            for (u32 x = 0; x < w; x++)
+                memcpy(scratch + ((size_t)y * w + x) * bpp,
+                       level + (size_t)rsx_swizzle_offset_3d(x, y, z, lw, lh, ld) * bpp, bpp);
+        tl.swizzled = 0;
+        src = scratch;
+    }
+    rsx_texture_decode(dst, dst_pitch, src, w, h, &tl, argb_as_rgba);
 }

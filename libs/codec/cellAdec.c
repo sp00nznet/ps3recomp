@@ -97,6 +97,13 @@ typedef struct {
 
 static AdecSlot s_adec[MAX_ADEC];
 
+/* The guest's handle is slot + 1, never 0, as in cellVdec: titles treat a 0
+ * handle as "no decoder open". Twisted Metal's movie player closes its audio
+ * decoder only while the handle is not 0. ADEC_SLOT_OF maps 0 and anything else
+ * out of range to MAX_ADEC, which every entry point rejects. */
+#define ADEC_HANDLE_OF(slot) ((CellAdecHandle)((u32)(slot) + 1u))
+#define ADEC_SLOT_OF(h)      (((u32)(h) - 1u) < MAX_ADEC ? (u32)(h) - 1u : (u32)MAX_ADEC)
+
 /* ---------------------------------------------------------------------------
  * AC3 frame header: the frame's channel count (A/52 5.4.2), for the size of
  * the silent block when there is no decoder. 0 when it is not an AC3 frame.
@@ -273,17 +280,17 @@ static u32   adec_ff_decode(void* p, const u8* au, u32 size, u32 dst, u32* chann
  * decoder thread as lv2 does. The ceiling is a guest callback that blocks
  * waiting on the thread that called DecodeAu -- give this its own thread if a
  * title ever deadlocks here. */
-static void adec_notify(CellAdecHandle handle, u32 msg_type, s32 msg_data)
+static void adec_notify(u32 slot, u32 msg_type, s32 msg_data)
 {
-    if (handle >= MAX_ADEC || !s_adec[handle].in_use) return;
-    const AdecSlot* a = &s_adec[handle];
+    if (slot >= MAX_ADEC || !s_adec[slot].in_use) return;
+    const AdecSlot* a = &s_adec[slot];
     { static int _n = 0;
       if (PS3_LOG_FIRST(_n, 4))
           printf("[cellAdec] notify h=%u msg=%u data=0x%X cb=0x%08X arg=0x%08X caller=%d\n",
-                 handle, msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,
+                 ADEC_HANDLE_OF(slot), msg_type, (unsigned)msg_data, a->cbFunc, a->cbArg,
                  g_ps3_guest_caller ? 1 : 0); }
     if (!a->cbFunc || !g_ps3_guest_caller) return;
-    g_ps3_guest_caller(a->cbFunc, (u64)handle, (u64)msg_type,
+    g_ps3_guest_caller(a->cbFunc, (u64)ADEC_HANDLE_OF(slot), (u64)msg_type,
                        (u64)(s64)msg_data, (u64)a->cbArg, 0, 0, 0, 0);
 }
 
@@ -345,9 +352,9 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
             s_adec[i].itemEa = ADEC_ITEM_EA(i);
             s_adec[i].pcmEa  = ADEC_PCM_EA(i);
             s_adec[i].ff     = adec_ff_open(codec_type);
-            vm_write32(handle_ea, (u32)i);
+            vm_write32(handle_ea, ADEC_HANDLE_OF(i));
             printf("[cellAdec] Open -> handle=%u item=0x%08X pcm=0x%08X%s\n",
-                   i, s_adec[i].itemEa, s_adec[i].pcmEa,
+                   ADEC_HANDLE_OF(i), s_adec[i].itemEa, s_adec[i].pcmEa,
                    s_adec[i].ff ? " (decoding with libavcodec)" : "");
             return CELL_OK;
         }
@@ -355,9 +362,19 @@ s32 cellAdecOpen(const CellAdecType* type, const CellAdecResource* res,
     return (s32)CELL_ADEC_ERROR_BUSY;
 }
 
+/* CellAdecResourceEx names a SPURS instance where CellAdecResource has its SPU
+ * threads; nothing of either is read. Twisted Metal's movie player calls only
+ * this one. */
+s32 cellAdecOpenEx(const CellAdecType* type, const CellAdecResource* res,
+                   const CellAdecCb* cb, CellAdecHandle* handle)
+{
+    return cellAdecOpen(type, res, cb, handle);
+}
+
 s32 cellAdecClose(CellAdecHandle handle)
 {
     printf("[cellAdec] Close(handle=%u)\n", handle);
+    handle = ADEC_SLOT_OF(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -375,6 +392,7 @@ s32 cellAdecStartSeq(CellAdecHandle handle, void* param)
 {
     (void)param;
     printf("[cellAdec] StartSeq(handle=%u)\n", handle);
+    handle = ADEC_SLOT_OF(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -402,6 +420,7 @@ s32 cellAdecEndSeq(CellAdecHandle handle)
                  g_active_ctx ? (u32)g_active_ctx->lr : 0u,
                  g_active_ctx ? (unsigned long long)g_active_ctx->thread_id : 0ull); } }
     printf("[cellAdec] EndSeq(handle=%u)\n", handle);
+    handle = ADEC_SLOT_OF(handle);
 
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
@@ -415,6 +434,7 @@ s32 cellAdecEndSeq(CellAdecHandle handle)
 
 s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
 {
+    handle = ADEC_SLOT_OF(handle);
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
     if (!auInfo)
@@ -428,8 +448,9 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
     const u32 au_w[4] = { vm_read32(au + 0x08), vm_read32(au + 0x0C),
                           vm_read32(au + 0x10), vm_read32(au + 0x14) };
 
-    printf("[cellAdec] DecodeAu(handle=%u, addr=0x%X, size=%u)\n",
-           handle, au_addr, au_size);
+    { static int _n = 0; if (PS3_LOG_FIRST(_n, 6))      /* one a frame and track otherwise */
+        printf("[cellAdec] DecodeAu(handle=%u, addr=0x%X, size=%u)\n",
+               ADEC_HANDLE_OF(handle), au_addr, au_size); }
 
     /* The AC3 bytes are copied out first, too: AUDONE hands their buffer back
      * to the title's demuxer, which may refill it at once. */
@@ -469,7 +490,7 @@ s32 cellAdecDecodeAu(CellAdecHandle handle, const CellAdecAuInfo* auInfo)
         }
         a->pcmBytes = bytes;
 
-        vm_write32(it + PCMITEM_PCM_HANDLE, (u32)handle);
+        vm_write32(it + PCMITEM_PCM_HANDLE, ADEC_HANDLE_OF(handle));
         vm_write32(it + PCMITEM_STATUS,     0);              /* CELL_OK */
         vm_write32(it + PCMITEM_START_ADDR, a->pcmEa);
         vm_write32(it + PCMITEM_SIZE,       bytes);
@@ -506,6 +527,7 @@ s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 6))
         printf("[cellAdec] GetPcm(handle=%u out=0x%08X)\n",
                handle, GUEST_EA(outBuffer)); }
+    handle = ADEC_SLOT_OF(handle);
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;
 
@@ -526,9 +548,10 @@ s32 cellAdecGetPcm(CellAdecHandle handle, void* outBuffer)
 
 s32 cellAdecGetPcmItem(CellAdecHandle handle, const CellAdecPcmItem** pcmItem)
 {
+    handle = ADEC_SLOT_OF(handle);
     { static int _n = 0; if (PS3_LOG_FIRST(_n, 6))
         printf("[cellAdec] GetPcmItem(handle=%u out=0x%08X hasPcm=%d)\n",
-               handle, GUEST_EA(pcmItem),
+               ADEC_HANDLE_OF(handle), GUEST_EA(pcmItem),
                handle < MAX_ADEC ? s_adec[handle].hasPcm : -1); }
     if (handle >= MAX_ADEC || !s_adec[handle].in_use)
         return (s32)CELL_ADEC_ERROR_ARG;

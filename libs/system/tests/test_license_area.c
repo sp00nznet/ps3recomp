@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 
 uint8_t* vm_base;
 uint32_t ppu_vm_size;
@@ -47,7 +48,13 @@ int main(void)
     CHECK(licence_area() == CELL_SYSUTIL_LICENSE_AREA_J);
     setenv("PS3_LICENSE_AREA", "", 1);                      /* empty = unset */
     CHECK(licence_area() == CELL_SYSUTIL_LICENSE_AREA_A);
+    unsetenv("PS3_NP_ONLINE_ID");
+    CHECK(cellSysutilGetSystemParamString(CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME, 0x200, 64) == CELL_OK);
+    CHECK(strcmp((char*)vm_base + 0x200, "User") == 0);
+    setenv("PS3_NP_ONLINE_ID", "marge", 1);
+    CHECK(cellSysutilGetSystemParamString(CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME, 0x200, 64) == CELL_OK);
+    CHECK(strcmp((char*)vm_base + 0x200, "marge") == 0);
     if (failures) return 1;
-    puts("PASS: licence area default and PS3_LICENSE_AREA override");
+    puts("PASS: licence area default and PS3_LICENSE_AREA override, the user's name");
     return 0;
 }

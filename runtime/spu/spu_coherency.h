@@ -89,7 +89,9 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self);
 /* Scoped host waiters for real writes to a guest 128-byte line. Add, remove,
  * and callbacks all run under the lock-line lock. A watch remains caller-owned
  * until remove returns; callbacks must not re-enter coherence or alter watches.
- * They may wake a host waiter, but must not manufacture guest state. */
+ * They run before the write's reservations are broken, so they may clear the
+ * bit their host waiter waits for, and wake it; they must not manufacture any
+ * other guest state. */
 typedef struct spu_coh_watch {
     uint32_t line;
     void (*wake)(void* opaque);

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # 2026 while the project shipped 0.6.x through 0.8.0, so every build printed
 # "ps3recomp runtime v0.3.0" and was believed. v0.9.0 is the first TAGGED one.
 project(ps3recomp_runtime
-    VERSION 0.22.0
+    VERSION 0.23.0
     LANGUAGES C CXX
     DESCRIPTION "ps3recomp - Static recompilation runtime for PS3 games"
 )
@@ -282,7 +282,7 @@ if(PS3RECOMP_FFMPEG_RUNTIME)
 endif()
 
 # Native on-screen keyboard hosts for cellOskDialog (libs/misc/osk_native.h).
-# All are off by default; without one the legacy cellOskDialog stub is used.
+# Opt-in, except on Windows. Without one a title's request for text fails.
 if(NOT WIN32 AND NOT APPLE)
     # No toolkit dialog: a dialog opens with its initial text and is confirmed
     # only through OSK_NATIVE_CONTROL_FILE (libs/misc/osk_headless.c).
@@ -301,6 +301,15 @@ if(APPLE)
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
         target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_NATIVE_OSK_MACOS=1)
         message(STATUS "  OSK:          macOS AppKit native host")
+    endif()
+endif()
+if(WIN32)
+    # A small Win32 dialog owned by the game window, run on the thread that
+    # pumps it (libs/misc/osk_win32.c).
+    option(PS3RECOMP_NATIVE_OSK_WINDOWS "Build the Windows native OSK host" ON)
+    if(PS3RECOMP_NATIVE_OSK_WINDOWS)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_NATIVE_OSK_WINDOWS=1)
+        message(STATUS "  OSK:          Windows native host")
     endif()
 endif()
 
@@ -440,8 +449,9 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # without -mfma has nothing to contract into, so every validated
         # result came from separate multiplies and adds; arm64 has FMA in
         # the base ISA and Clang fuses by default there. A PPC fmadd is
-        # spelt as one where the lifter means one.
-        -ffp-contract=off
+        # spelt as one where the lifter means one. clang-cl ignores the plain
+        # spelling, and with /arch:AVX2 it has FMA to contract into.
+        $<IF:$<BOOL:${MSVC}>,/clang:-ffp-contract=off,-ffp-contract=off>
         # Explicit, because the per-config defaults cannot be trusted: this
         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
@@ -1061,6 +1071,39 @@ if(UNIX)
                     glslang::glslang-default-resource-limits)
             endif()
             set_target_properties(test_vulkan_direct_present PROPERTIES LINKER_LANGUAGE CXX)
+            # Anti-aliasing of the display image, the same way.
+            add_executable(test_vulkan_post_aa
+                libs/video/tests/test_vulkan_post_aa.c
+                libs/video/rsx_shader_spirv.cpp
+                libs/video/rsx_draw_engine.c
+                libs/video/rsx_dispatch.c
+                libs/video/rsx_vertex_compact.c
+                libs/video/rsx_vertex_fetch.c
+                libs/video/rsx_texture_layout.c
+                libs/video/rsx_vp_decompiler.c
+                libs/video/rsx_fp_decompiler.c
+                libs/video/rsx_tiling.c
+            )
+            set_source_files_properties(
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_post_aa.c"
+                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
+            target_include_directories(test_vulkan_post_aa PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            )
+            if(TARGET SDL2::SDL2)
+                target_link_libraries(test_vulkan_post_aa PRIVATE SDL2::SDL2)
+            else()
+                target_include_directories(test_vulkan_post_aa PRIVATE ${SDL2_INCLUDE_DIRS})
+                target_link_libraries(test_vulkan_post_aa PRIVATE ${SDL2_LIBRARIES})
+            endif()
+            target_link_libraries(test_vulkan_post_aa PRIVATE
+                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+            if(TARGET glslang::glslang-default-resource-limits)
+                target_link_libraries(test_vulkan_post_aa PRIVATE
+                    glslang::glslang-default-resource-limits)
+            endif()
+            set_target_properties(test_vulkan_post_aa PROPERTIES LINKER_LANGUAGE CXX)
             add_executable(test_vulkan_point_sprite
                 libs/video/tests/test_vulkan_point_sprite.c
                 libs/video/rsx_shader_spirv.cpp
@@ -1092,6 +1135,74 @@ if(UNIX)
                     glslang::glslang-default-resource-limits)
             endif()
             set_target_properties(test_vulkan_point_sprite PROPERTIES LINKER_LANGUAGE CXX)
+            # The converted-vertex cache through the same engine and device.
+            add_executable(test_vulkan_vertex_cache
+                libs/video/tests/test_vulkan_vertex_cache.c
+                libs/video/rsx_shader_spirv.cpp
+                libs/video/rsx_dispatch.c
+                libs/video/rsx_vertex_compact.c
+                libs/video/rsx_vertex_fetch.c
+                libs/video/rsx_texture_layout.c
+                libs/video/rsx_vp_decompiler.c
+                libs/video/rsx_fp_decompiler.c
+                libs/video/rsx_tiling.c
+            )
+            set_source_files_properties(
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/test_vulkan_vertex_cache.c"
+                PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
+            target_include_directories(test_vulkan_vertex_cache PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            )
+            if(TARGET SDL2::SDL2)
+                target_link_libraries(test_vulkan_vertex_cache PRIVATE SDL2::SDL2)
+            else()
+                target_include_directories(test_vulkan_vertex_cache PRIVATE ${SDL2_INCLUDE_DIRS})
+                target_link_libraries(test_vulkan_vertex_cache PRIVATE ${SDL2_LIBRARIES})
+            endif()
+            target_link_libraries(test_vulkan_vertex_cache PRIVATE
+                glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+            if(TARGET glslang::glslang-default-resource-limits)
+                target_link_libraries(test_vulkan_vertex_cache PRIVATE
+                    glslang::glslang-default-resource-limits)
+            endif()
+            set_target_properties(test_vulkan_vertex_cache PROPERTIES LINKER_LANGUAGE CXX)
+            # Constants by row and shared descriptor sets; depth targets and
+            # colour copies taken on the GPU inside a batch.
+            foreach(_vk_test test_vulkan_draw_cost test_vulkan_depth_as_color test_vulkan_volume
+                             test_vulkan_rect_clears)
+                add_executable(${_vk_test}
+                    libs/video/tests/${_vk_test}.c
+                    libs/video/rsx_shader_spirv.cpp
+                    libs/video/rsx_dispatch.c
+                    libs/video/rsx_vertex_compact.c
+                    libs/video/rsx_vertex_fetch.c
+                    libs/video/rsx_texture_layout.c
+                    libs/video/rsx_vp_decompiler.c
+                    libs/video/rsx_fp_decompiler.c
+                    libs/video/rsx_tiling.c
+                )
+                set_source_files_properties(
+                    "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests/${_vk_test}.c"
+                    PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_RSX_VULKAN=1)
+                target_include_directories(${_vk_test} PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                )
+                if(TARGET SDL2::SDL2)
+                    target_link_libraries(${_vk_test} PRIVATE SDL2::SDL2)
+                else()
+                    target_include_directories(${_vk_test} PRIVATE ${SDL2_INCLUDE_DIRS})
+                    target_link_libraries(${_vk_test} PRIVATE ${SDL2_LIBRARIES})
+                endif()
+                target_link_libraries(${_vk_test} PRIVATE
+                    glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
+                if(TARGET glslang::glslang-default-resource-limits)
+                    target_link_libraries(${_vk_test} PRIVATE
+                        glslang::glslang-default-resource-limits)
+                endif()
+                set_target_properties(${_vk_test} PROPERTIES LINKER_LANGUAGE CXX)
+            endforeach()
         endif()
     endif()
 endif()

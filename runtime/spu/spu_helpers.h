@@ -1190,6 +1190,9 @@ return spu__x8_pack_rz(_mm512_fmadd_round_pd(spu__x8_expand_rz(a, negp), spu__x8
 #endif
 }
 
+/* Each op joins its fast result and the corrected one (spu__x8_*_fix, and spu__x4_/spu__xr_ below)
+ * as a vector and makes the u128 of that. Joined as u128s, clang builds both in the memory the
+ * correction returns through (Win64), and every op pays a store and a load. */
 SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
     const __m128i x = spu__x8_ld(a), y = _mm_xor_si128(spu__x8_ld(b), _mm_set1_epi32((int)negb));
     /* the exponent-gap limit applies only between two nonzero terms */
@@ -1199,7 +1202,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
     __m128i ok, zm;
     const __m128i r = spu__x8_trunc0(_mm256_add_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
     ok = _mm_and_si128(ok, pre);
-    return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
+    return spu__x8_st(spu__x8_all4(ok) ? r : spu__x8_ld(spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb)));
 }
 #if defined(PS3RECOMP_SPU_NATIVE_RZ) && defined(PS3RECOMP_SPU_WIDE_REPAIR) && defined(__AVX512F__) && defined(__AVX512VL__)
 /* Use explicit round-toward-zero only when the ordinary single-precision
@@ -1218,11 +1221,11 @@ SPU__X8_INLINE u128 spu__x8_binary_rz(u128 a, u128 b, uint32_t negb, int multipl
     __mmask8 ok = _mm_cmplt_epu32_mask(_mm_slli_epi32(r, 1), _mm_set1_epi32(0xfefffffeu)) &
                   _mm_cmplt_epu32_mask(_mm_max_epu32(_mm_slli_epi32(x, 1), _mm_slli_epi32(y, 1)),
                                        _mm_set1_epi32(0xff000000u));
-    u128 v = spu__x8_st(spu__x8_flush_zero(r));
-    if (ok == 15)
-        return v;
-    return multiply ? spu__x8_fm_fix(v, _mm_maskz_set1_epi32(ok, -1), a, b)
-                    : spu__x8_fa_fix(v, _mm_maskz_set1_epi32(ok, -1), a, b, negb);
+    r = spu__x8_flush_zero(r);
+    if (ok != 15)
+        r = spu__x8_ld(multiply ? spu__x8_fm_fix(spu__x8_st(r), _mm_maskz_set1_epi32(ok, -1), a, b)
+                                : spu__x8_fa_fix(spu__x8_st(r), _mm_maskz_set1_epi32(ok, -1), a, b, negb));
+    return spu__x8_st(r);
 }
 #define SPU__X86_FA(a, b, negb) spu__x8_binary_rz(a, b, negb, 0)
 #define SPU__X86_FM(a, b)       spu__x8_binary_rz(a, b, 0, 1)
@@ -1244,8 +1247,8 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const __mmask8 ok = _mm_cmplt_epu32_mask(top, _mm_set1_epi32(0xff000000u)) &
                         _mm_cmplt_epu32_mask(_mm_slli_epi32(r, 1), _mm_set1_epi32(0xfefffffeu));
     r = _mm_maskz_mov_epi32(_mm_test_epi32_mask(r, _mm_set1_epi32(0x7f800000)), r);
-    return ok == 15 ? spu__x8_st(r)
-                    : spu__x8_fma_fix(spu__x8_st(r), _mm_maskz_set1_epi32(ok, -1), a, b, c, negp, negc);
+    return spu__x8_st(ok == 15 ? r : spu__x8_ld(spu__x8_fma_fix(spu__x8_st(r), _mm_maskz_set1_epi32(ok, -1),
+                                                                a, b, c, negp, negc)));
 }
 #else
 SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
@@ -1253,7 +1256,7 @@ SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
     __m128i ok, zm;
     const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)));
-    return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fm_fix(spu__x8_st(r), ok, a, b);
+    return spu__x8_st(spu__x8_all4(ok) ? r : spu__x8_ld(spu__x8_fm_fix(spu__x8_st(r), ok, a, b)));
 }
 /* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
 #if defined(__AVX512F__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
@@ -1298,12 +1301,12 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     r = _mm_mask_add_epi32(r, decrement, r, _mm_set1_epi32(-1));
     /* Flush the predecessor of the minimum normal and both signed zeros. */
     r = _mm_maskz_mov_epi32(_mm_test_epi32_mask(r, _mm_set1_epi32(0x7f800000)), r);
-    return ok == 15 ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), _mm_movm_epi32(ok), a, b, c, negp, negc);
+    return spu__x8_st(ok == 15 ? r : spu__x8_ld(spu__x8_fma_fix(spu__x8_st(r), _mm_movm_epi32(ok), a, b, c, negp, negc)));
 #else
     __m128i ok, zm;
     const __m128i r = spu__x8_trunc0(sum, &ok, &zm, &err);
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x8_plain0(x), spu__x8_plain0(y)), spu__x8_plain0(z)));
-    return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+    return spu__x8_st(spu__x8_all4(ok) ? r : spu__x8_ld(spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc)));
 #endif
 }
 #define SPU__X86_FA spu__x8_fa
@@ -1393,7 +1396,7 @@ SPU__X4_INLINE u128 spu__x4_fa(u128 a, u128 b, uint32_t negb) {
     __m128i ok, zm;
     const __m128i r = spu__x4_trunc0(_mm_add_pd(xl, yl), _mm_add_pd(xh, yh), &ok, &zm, NULL, NULL);
     ok = _mm_and_si128(ok, pre);
-    return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fa_fix(spu__x4_st(r), ok, a, b, negb);
+    return spu__x4_st(spu__x4_all4(ok) ? r : spu__x4_ld(spu__x4_fa_fix(spu__x4_st(r), ok, a, b, negb)));
 }
 SPU__X4_INLINE u128 spu__x4_fm(u128 a, u128 b) {
     const __m128i x = spu__x4_ld(a), y = spu__x4_ld(b);
@@ -1401,7 +1404,7 @@ SPU__X4_INLINE u128 spu__x4_fm(u128 a, u128 b) {
     __m128i ok, zm;
     const __m128i r = spu__x4_trunc0(_mm_mul_pd(xl, yl), _mm_mul_pd(xh, yh), &ok, &zm, NULL, NULL);
     ok = _mm_and_si128(ok, _mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)));
-    return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fm_fix(spu__x4_st(r), ok, a, b);
+    return spu__x4_st(spu__x4_all4(ok) ? r : spu__x4_ld(spu__x4_fm_fix(spu__x4_st(r), ok, a, b)));
 }
 /* (+-a*b) + (+-c): the product is exact in double; TwoSum gives the add's exact rounding error. */
 SPU__X4_INLINE void spu__x4_twosum(__m128d p, __m128d zz, __m128d* sum, __m128d* err) {
@@ -1419,7 +1422,7 @@ SPU__X4_INLINE u128 spu__x4_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     __m128i ok, zm;
     const __m128i r = spu__x4_trunc0(sl, sh, &ok, &zm, &el, &eh);
     ok = _mm_and_si128(ok, _mm_and_si128(_mm_and_si128(spu__x4_plain0(x), spu__x4_plain0(y)), spu__x4_plain0(z)));
-    return spu__x4_all4(ok) ? spu__x4_st(r) : spu__x4_fma_fix(spu__x4_st(r), ok, a, b, c, negp, negc);
+    return spu__x4_st(spu__x4_all4(ok) ? r : spu__x4_ld(spu__x4_fma_fix(spu__x4_st(r), ok, a, b, c, negp, negc)));
 }
 #define SPU__X86_FA  spu__x4_fa
 #define SPU__X86_FM  spu__x4_fm
@@ -1489,7 +1492,8 @@ SPU__XR_INLINE __m128 spu__xr_msub(__m128 x, __m128 y, __m128 z)  { return spu__
 SPU__XR_INLINE __m128 spu__xr_nmadd(__m128 x, __m128 y, __m128 z) { return spu__xr_madd(_mm_xor_ps(x, _mm_set1_ps(-0.0f)), y, z); }
 #endif
 SPU__XR_INLINE __m128 spu__xr_ld(u128 a) { __m128 v; memcpy(&v, &a, 16); return v; }
-SPU__XR_INLINE u128 spu__xr_st(__m128 r) { u128 o; r = _mm_add_ps(r, _mm_setzero_ps()); memcpy(&o, &r, 16); return o; }   /* -0 -> +0 */
+SPU__XR_INLINE u128 spu__xr_st(__m128 r) { u128 o; memcpy(&o, &r, 16); return o; }
+SPU__XR_INLINE __m128 spu__xr_pos(__m128 r) { return _mm_add_ps(r, _mm_setzero_ps()); }     /* -0 -> +0 */
 /* lanes to redo: |r| at or above the largest single; every lane with the mode off */
 SPU__XR_INLINE int spu__xr_redo(__m128 r) {
 #if defined(PS3RECOMP_SPU_RZ_FIRST)
@@ -1502,19 +1506,19 @@ SPU__XR_INLINE int spu__xr_redo(__m128 r) {
 }
 SPU__XR_SLOW u128 spu__xr_fa_fix(__m128 r, int m, u128 a, u128 b, uint32_t negb) {
     if (!g_spu_float_rz) return SPU__X86_FA(a, b, negb);
-    u128 v = spu__xr_st(r);
+    u128 v = spu__xr_st(spu__xr_pos(r));
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fa_any(a._u32[i], b._u32[i] ^ negb);
     return v;
 }
 SPU__XR_SLOW u128 spu__xr_fm_fix(__m128 r, int m, u128 a, u128 b) {
     if (!g_spu_float_rz) return SPU__X86_FM(a, b);
-    u128 v = spu__xr_st(r);
+    u128 v = spu__xr_st(spu__xr_pos(r));
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fm_any(a._u32[i], b._u32[i]);
     return v;
 }
 SPU__XR_SLOW u128 spu__xr_fma_fix(__m128 r, int m, u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     if (!g_spu_float_rz) return SPU__X86_FMA(a, b, c, negp, negc);
-    u128 v = spu__xr_st(r);
+    u128 v = spu__xr_st(spu__xr_pos(r));
     for (int i = 0; i < 4; i++) if (m >> i & 1) v._u32[i] = spu__fma_any(a._u32[i], b._u32[i], c._u32[i], negp, negc);
     return v;
 }
@@ -1546,18 +1550,21 @@ static __attribute__((noinline, cold, unused)) u128 spu__xr_check(u128 got, int 
 SPU__XR_INLINE u128 spu__xr_fa(u128 a, u128 b, uint32_t negb) {
     const __m128 x = spu__xr_ld(a), y = spu__xr_ld(b), r = negb ? spu__xr_sub(x, y) : spu__xr_add(x, y);
     const int m = spu__xr_redo(r);
-    return spu__xr_check(__builtin_expect(m, 0) ? spu__xr_fa_fix(r, m, a, b, negb) : spu__xr_st(r), 0, a, b, b, 0, negb);
+    return spu__xr_check(spu__xr_st(__builtin_expect(m, 0) ? spu__xr_ld(spu__xr_fa_fix(r, m, a, b, negb)) : spu__xr_pos(r)),
+                         0, a, b, b, 0, negb);
 }
 SPU__XR_INLINE u128 spu__xr_fm(u128 a, u128 b) {
     const __m128 r = spu__xr_mul(spu__xr_ld(a), spu__xr_ld(b));
     const int m = spu__xr_redo(r);
-    return spu__xr_check(__builtin_expect(m, 0) ? spu__xr_fm_fix(r, m, a, b) : spu__xr_st(r), 1, a, b, b, 0, 0);
+    return spu__xr_check(spu__xr_st(__builtin_expect(m, 0) ? spu__xr_ld(spu__xr_fm_fix(r, m, a, b)) : spu__xr_pos(r)),
+                         1, a, b, b, 0, 0);
 }
 SPU__XR_INLINE u128 spu__xr_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
     const __m128 x = spu__xr_ld(a), y = spu__xr_ld(b), z = spu__xr_ld(c);
     const __m128 r = negp ? spu__xr_nmadd(x, y, z) : negc ? spu__xr_msub(x, y, z) : spu__xr_madd(x, y, z);
     const int m = spu__xr_redo(r);
-    return spu__xr_check(__builtin_expect(m, 0) ? spu__xr_fma_fix(r, m, a, b, c, negp, negc) : spu__xr_st(r), 2, a, b, c, negp, negc);
+    return spu__xr_check(spu__xr_st(__builtin_expect(m, 0) ? spu__xr_ld(spu__xr_fma_fix(r, m, a, b, c, negp, negc))
+                                                      : spu__xr_pos(r)), 2, a, b, c, negp, negc);
 }
 #if defined(PS3RECOMP_SPU_RZ_FIRST)
 #define SPU__X86_SEL(rz, exact) (rz)

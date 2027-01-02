@@ -33,7 +33,8 @@ int fixture_unbounded_dispatch(const uint8_t* pm, uint32_t size, uint32_t data)
 #define SPURS_EA 0x1000u
 #define JOBS_PER_KICK 3u
 
-static atomic_uint runs, held, peak, gate;
+static atomic_uint runs, held, peak, gate, held_runs;
+static atomic_int drain_priority, held_priority;
 
 static void exit_to_kernel(spu_context* c) { c->pc = SPURS_PM_EXIT_TO_KERNEL_LS; spu_indirect_branch(c); }
 
@@ -42,6 +43,7 @@ static void exit_to_kernel(spu_context* c) { c->pc = SPURS_PM_EXIT_TO_KERNEL_LS;
 static void drain_policy(spu_context* c)
 {
     u32 ea = spu_ls_read32(c, 0x1C4), wid = spu_ls_read32(c, 0x1DC);
+    atomic_store(&drain_priority, GetThreadPriority(GetCurrentThread()));
     if (atomic_fetch_add(&runs, 1) + 1 == JOBS_PER_KICK) {
         spu_lockline_lock();
         vm_base[ea + wkl_ready_off(wid)] = 0;
@@ -54,11 +56,13 @@ static void drain_policy(spu_context* c)
 static void held_policy(spu_context* c)
 {
     unsigned n = atomic_fetch_add(&held, 1) + 1, p = atomic_load(&peak);
+    atomic_store(&held_priority, GetThreadPriority(GetCurrentThread()));
     while (p < n && !atomic_compare_exchange_weak(&peak, &p, n)) {}
     while (!atomic_load(&gate)) Sleep(1);
     atomic_fetch_sub(&held, 1);
     u32 ea = spu_ls_read32(c, 0x1C4), wid = spu_ls_read32(c, 0x1DC);
     vm_write8(ea + 0x80 + wid, 3);   /* leaves the runnable set */
+    atomic_fetch_add(&held_runs, 1);
     exit_to_kernel(c);
 }
 
@@ -93,6 +97,7 @@ int main(void)
     assert(vm_base);
     register_pm(0x9000, 0x11, drain_policy, 90);
     register_pm(0x9100, 0x22, held_policy, 91);
+    cellSpurs_set_module_priority(spu_workload_fingerprint(vm_base + 0x9100, 16), THREAD_PRIORITY_HIGHEST);
 
     /* No ready count, no signal: never admitted. */
     assert(cellSpursInitialize(SPURS, 1, 0, 0, 0) == 0);
@@ -125,6 +130,22 @@ int main(void)
     atomic_store(&gate, 1);
     finalize();
     puts("SPURS ready count bounds the SPUs a workload gets PASS");
+
+    /* One worker, the module with a host priority first: the next module runs at the normal one. */
+    atomic_store(&runs, 0);
+    atomic_store(&held_runs, 0);
+    assert(cellSpursInitialize(SPURS, 1, 0, 0, 0) == 0);
+    assert(cellSpursAddWorkload(SPURS, (u32*)0x8000, (void*)0x9100, 16, 0, NULL, 1, 1) == 0);
+    assert(cellSpursAddWorkload(SPURS, (u32*)0x8004, (void*)0x9000, 16, 0, NULL, 1, 1) == 0);
+    assert(cellSpursReadyCountStore(SPURS, 0, 1) == 0);
+    wait_for(&held_runs, 1, "the module with a priority");
+    assert(atomic_load(&held_priority) == THREAD_PRIORITY_HIGHEST);
+    assert(cellSpursReadyCountStore(SPURS, 1, 1) == 0);
+    wait_for(&runs, JOBS_PER_KICK, "the module without one");
+    assert(atomic_load(&drain_priority) == THREAD_PRIORITY_NORMAL);
+    vm_write8(SPURS_EA + 0x81, 3);
+    finalize();
+    puts("A policy module's host priority lasts for its own runs PASS");
     free(vm_base);
     return 0;
 }

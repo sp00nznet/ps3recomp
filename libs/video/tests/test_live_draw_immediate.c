@@ -70,5 +70,16 @@ int main(void) {
     ldh_check("incomplete primitive emits no partial triangle",center(2)>200 && center(0)<10);
     color(1,0,0,1);quad(0);
     ldh_check("positions outside BEGIN do not draw",center(2)>200 && center(0)<10);
+    /* libgcm cuts a draw into packets. 300 of one quad each, where only the
+     * last quad is not zeros: the renderer keeps 256 ranges a group. */
+    ldh_setup_quad(0x40000+299*4*48,1,1,0,0);
+    for(u32 a=0;a<3;a++){
+        static const u32 attr[3]={0,3,8};   /* position, colour, texcoord, as ldh_setup_quad lays them out */
+        ldh_m(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET+attr[a]*4,0x80040000u+a*16);
+    }
+    clear_blue();ldh_m(NV4097_SET_BEGIN_END,RSX_PRIMITIVE_QUADS);
+    for(u32 i=0;i<300;i++)ldh_m(NV4097_DRAW_ARRAYS,i*4|3u<<24);
+    ldh_m(NV4097_SET_BEGIN_END,0);
+    ldh_check("the last of 300 packets of one draw is drawn",center(0)>200);
     rsx_live_draw_shutdown();return ldh_done(T);
 }

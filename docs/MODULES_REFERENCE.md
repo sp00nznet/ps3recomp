@@ -89,6 +89,7 @@ DECLARE_PS3_MODULE(cellFoo, "cellFoo")
 3. **Real backends preferred** — use actual OS services (threads, sockets, timers) rather than stubs where possible
 4. **Error codes match PS3** — every function returns the same error codes the real PS3 would
 5. **Init/End pattern** — most modules follow `Init()` / `End()` lifecycle with guard checks
+6. **Pointers are guest addresses** — `&fd`, `&offset` and the like below are written the way the title writes them; code of your own passes a guest address there, never a host pointer
 
 ---
 

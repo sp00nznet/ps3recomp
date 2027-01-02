@@ -83,7 +83,7 @@ s32 UTF32toUTF8(u32 utf32, u8* utf8);
 
 /* UTF-16 <-> UTF-32 */
 s32 UTF16toUTF32(const u16* utf16, u32* utf32);
-s32 UTF32toUTF16(u32 utf32, u16* utf16, u32* len);
+s32 UTF32toUTF16(u32 utf32, u16* utf16);
 
 /* UCS-2 (BMP only) */
 s32 UTF8toUCS2(const u8* utf8, u16* ucs2);

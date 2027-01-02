@@ -479,11 +479,26 @@ RSX graphics is the hardest part of any PS3 port. The game writes NV47xx GPU com
 - FPS counter and debug overlay
 - Proves command flow works before implementing a real backend
 
-**What's NOT done yet:**
-- D3D12/Vulkan backend (actual triangle rendering)
-- Vertex/fragment program translation (RSX shaders → HLSL/SPIR-V)
-- Texture upload and sampling
-- Framebuffer management and resolve
+**Renderers**: D3D12 and Vulkan on Windows, Vulkan on Linux, Metal on macOS. See
+[Graphics Backends](BUILDING.md#graphics-backends).
+
+### Semaphore waits
+
+A game can make the RSX wait for a label that its CPU or SPU code writes. By
+default the FIFO walker passes these waits and logs each label once:
+
+```
+[SEMA] acquire off=0x450 == 0x00000000 passed without waiting (label 0x00000001); GCM_SEMA_ACQUIRE makes it wait
+```
+
+Most titles run well that way. Two signs that one does not: pictures shown
+before the SPUs are done with them, and a screen or movie that hangs when it
+closes, because the game waits for a draw the RSX has already passed. Then try
+`GCM_SEMA_ACQUIRE=2`, where the walker waits in place, for at most
+`GCM_SEMA_ACQUIRE_MS` each time. `GCM_SEMA_ACQUIRE_OFFS=420,450` limits it to
+the labels at those offsets. Leave out a label that nobody writes here, and one
+that the game's vblank handler writes, such as a frame limiter's: a port that
+delivers the vblank from the thread that walks the FIFO waits there for itself.
 
 ---
 
@@ -604,25 +619,48 @@ bytes, which are matched when the module is streamed into the job code buffer.
 run of chunks between call targets as one C function, for speed; every chunk
 stays registered for indirect entry.
 
-**Speed.** A title often spends most of its time in a few dozen SPU loops. Three
-choices make lifted SPU code faster and change no result (clang on x86-64):
+**Speed.** A title often spends most of its time in a few dozen SPU loops. These
+choices make lifted code faster and change no result (clang on x86-64):
 
 - `--local-regs` (`spu_lifter.py`, `build_spu_workloads.py`, `lift_jobmods.py`)
   keeps the registers of a loop in C locals instead of `ctx->gpr[]`, between the
   places that need them in the context (calls, channel operations).
+- `--merge-chunks` with it, where a loop runs over several chunks. That includes
+  fragments that jump to one another through a register, as the decoders of
+  compressed sound do: a target whose address the image holds as a constant is
+  reached inside the merged function.
 - `SPU_FLOAT_RZ=1` at run time makes a single-precision operation one host
   instruction and a check. If the port always runs with it, also compile the
   lifted SPU sources with `-DPS3RECOMP_SPU_RZ_FIRST=1`, which inlines only that
   form.
 - `-DSPU_LS_PROBES=0` for the lifted SPU sources drops the local-store
-  diagnostics.
+  diagnostics, and `/GS-` (`-fno-stack-protector`) the stack check, which an SPU
+  program confined to its local store does not need.
+- AVX2 and FMA for all lifted code (`/arch:AVX2`, `-mavx2 -mfma`), if the port may
+  ask for such a CPU, with `-DPS3RECOMP_VMX_FMA=1` for the PPU sources. Add
+  `-ffp-contract=off`, which clang-cl only reads as `/clang:-ffp-contract=off`:
+  otherwise it may fuse a multiply and an add that the game rounds separately.
+- AVX-512 with VBMI where the CPU has it (`/arch:AVX512 /clang:-mavx512vbmi`,
+  `-DPS3RECOMP_SPU_VECTOR_LOOKUP=1`): 32 vector registers instead of 16, and a
+  byte permute for `shufb`. A port is built on the PC it runs on, so CMake can
+  choose; [Twisted Metal's](https://github.com/sp00nznet/twistedmetal/blob/main/CMakeLists.txt)
+  does.
 
-In a level of Twisted Metal, switching between lifts in one running game:
-`--local-regs` with `PS3RECOMP_SPU_RZ_FIRST` gave 16.0 fps instead of 13.7;
-leaving out the diagnostics gave 2 to 3 percent more, `--merge-chunks` nothing.
+Measured in Twisted Metal on a Zen 4 with six cores, switching between builds in
+one running game: `--local-regs` with `PS3RECOMP_SPU_RZ_FIRST` gave 16.0 fps
+instead of 13.7, and AVX-512 18.6 instead of 16.6 in another match.
+`--merge-chunks` does little for its physics jobs, but its MP3 decoder got a
+quarter more done with it, and 8 percent more without diagnostics and stack
+check. Comparing two matches, `PS3RECOMP_VMX_FMA` took about a quarter off the
+time in PPU code.
 
-Compile them for AVX2 and FMA (`-mavx2 -mfma`, `/arch:AVX2`) if the port may ask
-for such a CPU.
+**Sound that breaks up under load.** `AUDIO_RATE=1` prints how much of the sound
+was silence. If the mixer is a SPURS policy module, the job threads on every core
+keep it from getting through its work in time. Give it a host priority above
+theirs: `cellSpurs_set_module_priority(0x<fingerprint>, THREAD_PRIORITY_TIME_CRITICAL)`
+before the game starts, with the fingerprint from the lifted image's name. In a
+Twisted Metal match, with Blender busy on the same PC, half a percent of the sound
+was silence with it and five percent without.
 
 **Lifted sources are generated output.** Lift again after updating ps3recomp or
 changing the lifter: sources from an older lifter still compile and link, but
@@ -658,9 +696,8 @@ then prints, once per that many seconds, its step rate and the six busiest
 2. **Run with `SPU_FLOAT_RZ=1`** — in a SPURS title the lifted single precision is often most
    of the host's work, because the SPU truncates where the host rounds to nearest and every op
    has to emulate that. With this switch the runtime sets the host to round toward zero around
-   SPU code and an op is one host instruction, with the same result bit for bit (a
-   Twisted Metal level: 6.7 → 9.7 fps). Building the lifted SPU sources for AVX2 with FMA helps
-   further, if the players' CPUs have it
+   SPU code and an op is one host instruction, with the same result bit for bit (about
+   0.6 ns instead of 3.9 on a Zen 4 with AVX2 and FMA). "Speed" above has the other settings
 3. **Profile** — use perf/VTune/Instruments to find hotspots
 4. **Batch DMA** — if SPU DMA is a bottleneck, consider batching transfers
 5. **Reduce logging** — disable `log_hle_calls` for release builds
@@ -728,22 +765,19 @@ static void nid_dispatch(ppu_context* ctx, uint32_t nid, const char* name) {
 
 **2. HLE Bridge Pattern**
 
-ps3recomp's HLE functions take explicit C parameters, but recompiled code passes everything through `ppu_context` GPRs. Bridge functions extract parameters per the PPC64 ABI (r3-r10 = args, r3 = return), translate guest pointers (`vm_base + addr`), and byte-swap struct output for big-endian guest memory:
+ps3recomp's HLE functions take explicit C parameters, but recompiled code passes everything through `ppu_context` GPRs. Bridge functions extract parameters per the PPC64 ABI (r3-r10 = args, r3 = return). Pointer parameters are **guest addresses**, even though C spells them `CellVideoOutResolution*`: the HLE function adds `vm_base` itself and writes the guest's struct big-endian. Pass the register on as it is:
 
 ```c
 static int64_t bridge_cellVideoOutGetResolution(ppu_context* ctx) {
     uint32_t resId    = (uint32_t)ctx->gpr[3];
     uint32_t res_addr = (uint32_t)ctx->gpr[4];
-    CellVideoOutResolution host_res;
-    s32 rc = cellVideoOutGetResolution(resId, &host_res);
-    if (rc == CELL_OK && res_addr) {
-        vm_write16(res_addr,     host_res.width);   /* big-endian write */
-        vm_write16(res_addr + 2, host_res.height);
-    }
+    s32 rc = cellVideoOutGetResolution(resId, (CellVideoOutResolution*)(uintptr_t)res_addr);
     ctx->gpr[3] = (uint64_t)(int64_t)rc;
     return rc;
 }
 ```
+
+Never pass the address of a host variable (`&host_res`), as this page used to show. The function takes its low 32 bits for a guest address: the result never reaches the variable, and every call overwrites a few bytes of the title's memory, at a place that changes from run to run. *Twisted Metal*'s port did this with `cellGcmAddressToOffset`, and in one run the word landed in a draw list: the picture stood still for a minute. Host code that needs a result gives the function a guest address to write to (`(uint32_t)ctx->gpr[1] - 512`, below the guest stack's red zone, will do) and reads it back with `vm_read32`.
 
 **3. 32-bit vs 64-bit Address Space**
 
