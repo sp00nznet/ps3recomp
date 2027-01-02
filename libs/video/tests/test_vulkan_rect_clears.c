@@ -1,6 +1,6 @@
 /* The Vulkan backend's rectangle clears (rsx_draw_backend.clear_color_rect,
  * clear_depth_stencil_rect): a clear limited to part of a target leaves the
- * rest as it was, on its own and inside an open draw batch.
+ * rest as it was, on its own and inside an open draw batch. So does color_copy.
  * Twisted Metal's split screen blanks the two corners its two views leave
  * free, each under a scissor; cleared whole, both views were black.
  * No device is a failure: CI supplies lavapipe. */
@@ -84,6 +84,17 @@ static void run(const char* batch)
     be->clear_color_rect(NULL, c, red, 0, 0, 1, 1);
     be->clear_color(NULL, c, green);
     CHECK(color_halves(c, W, g8, g8), "a whole clear after a rectangle covers the target");
+
+    /* A rectangle of another target, and not of one in another format. */
+    const u32 part = vk_eng_color_target_create(NULL, RSX_BE_FMT_R8G8B8A8, W / 2, H, NULL, 0);
+    be->clear_color(NULL, part, red);
+    be->clear_color(NULL, c, green);
+    be->color_copy(NULL, c, 0, 0, part, 0, 0, W / 2, H);
+    be->clear_color(NULL, part, green);
+    be->color_copy(NULL, c, W / 2, 0, f, 0, 0, W / 2, H);
+    be->color_copy(NULL, c, W / 2 + 1, 0, part, 0, 0, W / 2, H);     /* past the edge */
+    CHECK(color_halves(c, W / 2, r8, g8), "a copy between targets, in order with the clears around it");
+    vk_eng_release(NULL, part);
 
     /* A half-float target: 1.0 is 0x3C00. */
     u16 px[W * H * 4];

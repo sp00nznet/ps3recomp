@@ -2,8 +2,9 @@
 """Synthetic real-GPU checks of the live renderer on Windows (VS environment).
 
 Supply --runtime-library <build>/ps3recomp_runtime.lib built with /MT.
-Immediate vertices through the legacy, hoisted and compact vertex paths, and
-clears under a scissor. No game files are used.
+Immediate vertices through the legacy, hoisted and compact vertex paths,
+clears under a scissor, and surfaces over the same guest rows. No game files
+are used.
 """
 import argparse,os,shutil,subprocess,tempfile
 from pathlib import Path
@@ -15,7 +16,7 @@ def main():
     library=args.runtime_library.resolve();root=Path(__file__).resolve().parents[1]
     compiler=shutil.which(os.environ.get('CC','clang-cl'))
     if not compiler or not library.is_file():parser.error('C compiler and runtime library required')
-    for test,modes in (('immediate',('L','H','M','C')),('scissored_clear',('M',))):
+    for test,modes in (('immediate',('L','H','M','C')),('scissored_clear',('M',)),('nested_surfaces',('M',))):
       with tempfile.TemporaryDirectory(prefix='live-draw-') as temp:
         work=Path(temp);objects=[]
         for index,source in enumerate((root/('libs/video/tests/test_live_draw_%s.c'%test),root/'runtime/host/host_stubs.c')):

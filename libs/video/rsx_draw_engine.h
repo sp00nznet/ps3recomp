@@ -325,6 +325,12 @@ typedef struct rsx_draw_backend {
                                      float depth_value, u8 stencil,
                                      u32 x, u32 y, u32 w, u32 h);
 
+    /* Optional. Copy a rectangle from one colour target to another of the same
+     * format, in command order and without a wait, for surfaces that share
+     * guest memory (eng_surface_gather). NULL: each keeps its own pixels. */
+    void (*color_copy)(void* user, u32 dst, u32 dx, u32 dy,
+                       u32 src, u32 sx, u32 sy, u32 w, u32 h);
+
     /* Optional. depth_snapshot into `dst`, a texture an earlier depth_snapshot
      * of the same size returned, instead of a new one: the engine re-takes a
      * depth-bounds copy with it rather than allocating one per snapshot.

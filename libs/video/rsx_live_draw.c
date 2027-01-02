@@ -229,6 +229,9 @@ typedef struct {
     struct { ID3D12Resource* tex; ID3D12Resource* src; u32 w, h, wgen, used; } swin[LD_SWIN_PER];
     u32 swin_wgen;            /* bumped by every write into the surface; a window older than it is recopied */
     u64 last_write_serial;    /* production ordering across same-address views */
+    u32 row_bpp;              /* guest bytes per pixel of its rows, 0 = none or unknown (ld_surface_inside) */
+    u64 own_serial;           /* last_write_serial of its last write but for ld_surface_gather's */
+    u64 gathered, gather_pass;   /* surface_write_serial up to which that looked, and in which g.gather_pass */
     u8  ct0_ghost;            /* only ever the nominal target of colourless (RT_ENABLE 0) draws, see ld_ct_no_colour */
 #if !defined(YZ_PERF_CLEAN)
     u32 resource_serial;
@@ -333,6 +336,8 @@ typedef struct {
     surface_t                  surfaces[MAX_SURFACES];
     u32                        n_surfaces;
     u64                        surface_write_serial;
+    u64                        gather_pass;      /* bumped when the targets change or a transfer writes */
+    u32                        gather_set[4], gather_n;
     display_buffer_t           display_buffers[8];
 
     ID3D12DescriptorHeap*      dsv_heap;
@@ -519,7 +524,8 @@ static void ld_surface_note_write(u32 target, u32 kind)
     if (target >= MAX_SURFACES)
         return;
     surface_t* surface = &g.surfaces[target];
-    surface->last_write_serial = ++g.surface_write_serial;
+    surface->own_serial = surface->last_write_serial = ++g.surface_write_serial;
+    if (kind != LD_SURFACE_WRITE_DRAW && kind != LD_SURFACE_WRITE_CLEAR) g.gather_pass++;
     const u32 generation = ++g_ld_surface_generation;
     surface->swin_wgen++;
     surface->last_write_generation = generation;
@@ -549,9 +555,12 @@ static void ld_surface_note_write(u32 target, u32 kind)
     }
 }
 #else
+enum { LD_SURFACE_WRITE_CREATE = 1, LD_SURFACE_WRITE_DRAW, LD_SURFACE_WRITE_CLEAR, LD_SURFACE_WRITE_COPY,
+       LD_SURFACE_WRITE_BLIT, LD_SURFACE_WRITE_RESOLVE, LD_SURFACE_WRITE_OTHER };
 #define ld_surface_note_write(target, kind) \
     do { if ((target) < MAX_SURFACES) { \
-        g.surfaces[(target)].last_write_serial = ++g.surface_write_serial; \
+        g.surfaces[(target)].own_serial = g.surfaces[(target)].last_write_serial = ++g.surface_write_serial; \
+        if ((kind) != LD_SURFACE_WRITE_DRAW && (kind) != LD_SURFACE_WRITE_CLEAR) g.gather_pass++; \
         g.surfaces[(target)].swin_wgen++; \
     } } while (0)
 #endif
@@ -3232,12 +3241,8 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
      * Every frame of both passes was being destroyed by the other. Giving each
      * (offset, size) its own surface lets both keep their contents.
      *
-     * ponytail: two surfaces over the same guest memory do not alias, so a pass
-     * that renders at one size and samples at the other will not see the
-     * other's pixels. That is strictly better than the old behaviour, which saw
-     * NOBODY's pixels, and it is the smaller change. If a title ever needs true
-     * aliasing, the fix is one surface plus a copy on redeclare -- not going
-     * back to destroying content. */
+     * ld_surface_gather brings one up to date with what was drawn through the
+     * others before it is used. */
     u32 slot = MAX_SURFACES;
     for (u32 i = 0; i < g.n_surfaces; i++)
         if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
@@ -3321,7 +3326,7 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->resource_serial = ++g_ld_surface_resource_serial;
 #endif
     ld_surface_note_write(slot, LD_SURFACE_WRITE_CREATE);
-    s->last_write_serial = 0;  /* allocation is not a write of usable content */
+    s->last_write_serial = s->own_serial = s->gathered = 0;   /* allocation is not a write of usable content */
     /* RTVs for surfaces live above the swap-chain backbuffer RTVs */
     g.dev->lpVtbl->CreateRenderTargetView(g.dev, s->tex,
         NULL, rtv_handle(LD_SWAP_BUFFERS + slot));
@@ -3464,6 +3469,90 @@ static u32 ld_surface_texel_bytes(DXGI_FORMAT format)
     if (format == DXGI_FORMAT_R32G32B32A32_FLOAT) return 16u;
     if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) return 8u;
     return 4u;
+}
+
+/* Copy a rectangle from one surface to another of the same format. */
+static void ld_surface_copy(u32 di, u32 dx, u32 dy, u32 si, u32 sx, u32 sy, u32 w, u32 h)
+{
+    D3D12_RESOURCE_BARRIER b[2] = {0};
+    for (int k = 0; k < 2; k++) {
+        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b[k].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+    D3D12_TEXTURE_COPY_LOCATION s = {0}, d = {0};
+    b[0].Transition.pResource = s.pResource = g.surfaces[si].tex;
+    b[1].Transition.pResource = d.pResource = g.surfaces[di].tex;
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
+    s.Type = d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_BOX box = { sx, sy, 0, sx + w, sy + h, 1 };
+    g.list->lpVtbl->CopyTextureRegion(g.list, &d, dx, dy, 0, &s, &box);
+    for (int k = 0; k < 2; k++) {
+        b[k].Transition.StateBefore = b[k].Transition.StateAfter;
+        b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
+    ld_surface_note_write(di, LD_SURFACE_WRITE_COPY);
+}
+
+/* Whether every pixel of `in` is one of `out` too, and where `in` starts. */
+static int ld_surface_inside(const surface_t* in, const surface_t* out, u32* x, u32* y)
+{
+    const u32 bpp = in->row_bpp, pitch = in->pitch, d = in->offset - out->offset;
+    if (!in->tex || !out->tex || !pitch || in->offset < out->offset || in->location != out->location ||
+        out->pitch != pitch || out->fmt != in->fmt || out->row_bpp != bpp ||
+        bpp != ld_surface_texel_bytes(in->fmt) || d % pitch % bpp) return 0;
+    *x = d % pitch / bpp;
+    *y = d / pitch;
+    return *x + in->w <= out->w && *y + in->h <= out->h;
+}
+
+/* A title may draw into part of a surface by naming an address inside it or
+ * a smaller clip: Twisted Metal's two-player menu does both for its two
+ * views, and then draws the menu over the whole. To RSX that is one piece of
+ * memory; here each is a resource of its own. So before a surface is drawn on,
+ * sampled, copied or shown it takes over what was written since through those
+ * that lie inside it or around it, oldest first. Looked up once a pass
+ * (eng_surface_gather in rsx_draw_engine.c is the same). */
+static void ld_surface_gather(u32 slot)
+{
+    surface_t* s = &g.surfaces[slot];
+    if (s->gather_pass == g.gather_pass) return;
+    u64 from = s->gathered > s->own_serial ? s->gathered : s->own_serial;
+    const u64 own = s->own_serial;
+    for (;;) {
+        u32 n = MAX_SURFACES, x, y, nx = 0, ny = 0;
+        int around = 0;
+        for (u32 i = 0; i < g.n_surfaces; i++) {
+            const surface_t* o = &g.surfaces[i];
+            if (o->own_serial <= from || i == slot ||
+                (n < MAX_SURFACES && o->own_serial >= g.surfaces[n].own_serial)) continue;
+            if (ld_surface_inside(o, s, &x, &y)) around = 0;
+            else if (ld_surface_inside(s, o, &x, &y)) around = 1;
+            else continue;
+            n = i; nx = x; ny = y;
+        }
+        if (n == MAX_SURFACES) break;
+        from = g.surfaces[n].own_serial;
+        if (around) ld_surface_copy(slot, 0, 0, n, nx, ny, s->w, s->h);
+        else        ld_surface_copy(slot, nx, ny, n, 0, 0, g.surfaces[n].w, g.surfaces[n].h);
+        s->own_serial = own;
+    }
+    s->gathered = g.surface_write_serial;
+    s->gather_pass = g.gather_pass;
+}
+
+/* The same for the targets of a draw or a clear; a change of them starts a pass. */
+static void ld_targets_gather(const u32* slots, u32 n)
+{
+    if (n != g.gather_n || memcmp(g.gather_set, slots, n * sizeof *slots)) {
+        memcpy(g.gather_set, slots, n * sizeof *slots);
+        g.gather_n = n;
+        g.gather_pass++;
+    }
+    for (u32 k = 0; k < n; k++) ld_surface_gather(slots[k]);
 }
 
 /* Exact physical-layout reads of the current target need its ordered
@@ -3994,6 +4083,7 @@ void rsx_live_draw_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h,
         e->kind = kind; e->index = index;
     }
     ID3D12Resource* res = NULL; u64 stamp = 0; u32 rw = 0, rh = 0;
+    if (kind == 1) ld_surface_gather(index);
     if (!ld_guest_src_now(kind, index, &res, &stamp, &rw, &rh)) return;
     e->frame = g_ld_frames;
     if (e->res == res && e->stamp == stamp && e->pitch == pitch &&
@@ -4261,6 +4351,7 @@ void rsx_live_draw_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h
         return;
     }
     surface_t* s = &g.surfaces[di];
+    ld_surface_gather((u32)di);
     const u64 wrote_t0 = ld_guest_qpc();
     const int kind = s->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? LD_GUEST_ROW_FP16
                                                               : LD_GUEST_ROW_RGBA8;
@@ -4709,6 +4800,9 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, 
         const u32 d = src_abs - s->offset;
         if (d / src_pitch >= 2u * s->h) continue;
         if (si >= 0 && g.surfaces[si].offset > s->offset) continue;
+        /* Of two at one base the larger has both, once gathered. */
+        u32 x, y;
+        if (si >= 0 && g.surfaces[si].offset == s->offset && ld_surface_inside(s, &g.surfaces[si], &x, &y)) continue;
         si = (int)i; gx = (d % src_pitch) / 4u; gy = d / src_pitch;
     }
     if (si < 0) return 0;
@@ -4726,6 +4820,8 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, 
     const u32 slot = surface_get(db->location, db->offset, db->width, db->height, g.surfaces[si].fmt);
     if (slot == LD_INVALID_SURFACE || (int)slot == si) return 0;
     surface_t* dst = &g.surfaces[slot];
+    ld_surface_gather((u32)si);
+    ld_surface_gather(slot);
     if (scaled) {
         /* Source extent in the blit's source units, which match host pixels
          * for a surface the host renders at its guest size. */
@@ -4752,27 +4848,7 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, 
         ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
         return 1;
     }
-    ID3D12Resource* s = g.surfaces[si].tex;
-    D3D12_RESOURCE_BARRIER b[2] = {0};
-    for (int q = 0; q < 2; q++) {
-        b[q].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b[q].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b[q].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    }
-    b[0].Transition.pResource = s;        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b[1].Transition.pResource = dst->tex; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
-    D3D12_TEXTURE_COPY_LOCATION sl = {0}, dl = {0};
-    sl.pResource = s;        sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dl.pResource = dst->tex; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_BOX box = { sx, sy, 0, sx + w, sy + h, 1 };
-    g.list->lpVtbl->CopyTextureRegion(g.list, &dl, dx, dy, 0, &sl, &box);
-    for (int q = 0; q < 2; q++) {
-        b[q].Transition.StateBefore = b[q].Transition.StateAfter;
-        b[q].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    }
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
-    ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
+    ld_surface_copy(slot, dx, dy, (u32)si, sx, sy, w, h);
     if (s_csv_file && s_csv_gate_open) {
         fprintf(s_csv_file, "#resolve,%u,%u:0x%X,%u:0x%X,%u,%u,%ux%u\n", g_ld_frames,
                 src_loc, src_abs, dst_loc, dst_abs, sx, sy, w, h);
@@ -4823,29 +4899,17 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
     }
     if (di == si) return -4;
     if (g.surfaces[di].fmt != g.surfaces[si].fmt) return -5;
-    ID3D12Resource* src = g.surfaces[si].tex;
-    ID3D12Resource* dst = g.surfaces[di].tex;
-    D3D12_RESOURCE_BARRIER b[2] = {0};
-    for (int k = 0; k < 2; k++) {
-        b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b[k].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b[k].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    }
-    b[0].Transition.pResource = src; b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    b[1].Transition.pResource = dst; b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
-    D3D12_TEXTURE_COPY_LOCATION s = {0}, d = {0};
-    s.pResource = src; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    d.pResource = dst; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_BOX box = { sx, sy, 0, sx + w, sy + h, 1 };
-    g.list->lpVtbl->CopyTextureRegion(g.list, &d, dx, dy, 0, &s, &box);
-    for (int k = 0; k < 2; k++) {
-        b[k].Transition.StateBefore = b[k].Transition.StateAfter;
-        b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    }
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, b);
-    ld_surface_note_write((u32)di, LD_SURFACE_WRITE_COPY);
+    ld_surface_gather((u32)si);
+    ld_surface_gather((u32)di);
+    ld_surface_copy((u32)di, dx, dy, (u32)si, sx, sy, w, h);
     return 1;
+}
+
+/* How the guest lays out the rows of colour target `ct`, now surface `slot`. */
+static void ld_surface_rows(u32 slot, const rsx_dsp_surface* sf, u32 ct)
+{
+    g.surfaces[slot].pitch = sf->color_pitch[ct];
+    g.surfaces[slot].row_bpp = sf->raster_type == 1u ? rsx_dsp_color_bytes(sf->color_format) : 0u;
 }
 
 static u32 current_surface(void)
@@ -4859,7 +4923,7 @@ static u32 current_surface(void)
                                  sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
                                      ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                      : DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf.color_pitch[ct];
+    if (slot != LD_INVALID_SURFACE) ld_surface_rows(slot, &sf, ct);
     return slot;
 }
 
@@ -9141,9 +9205,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                                           ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                           : DXGI_FORMAT_R8G8B8A8_UNORM);
             if (s == LD_INVALID_SURFACE || s == target) break;
+            ld_surface_rows(s, &msf, r);
             mrt[n_mrt++] = s;
         }
     }
+    ld_targets_gather(mrt, n_mrt);
     live_draw_csv_emit(prim, n_tri, "execute");
     if (rsx_live_draw_a010_probe_active() && target < 64)
         g_ld_a010_probe_touched |= 1ull << target;
@@ -9251,6 +9317,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                 smp_slots[u] = sampler_slot(&pt, sampler_key(&pt));
                 g_ld_bind_surf++;
                 if ((u32)xs == target) { slots[u] = surface_feedback_srv(target); continue; }
+                ld_surface_gather((u32)xs);
                 slots[u] = SRV_SURFACE_BASE + (u32)xs;
                 int seen = 0;
                 for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)xs) seen = 1;
@@ -9434,6 +9501,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                             g.surfaces[sampled].offset,
                             g.surfaces[sampled].w, g.surfaces[sampled].h);
             }
+            ld_surface_gather((u32)sampled);
             {   /* a smaller texture reads the surface's top-left samples, texel for sample */
                 const int sw = surface_window((u32)sampled, &t, alias_dbg);
                 if (sw >= 0) { slots[u] = (u32)sw; g_ld_bind_surf++; continue; }
@@ -9889,6 +9957,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
         const int part = ld_clear_rect(&sf, g.surfaces[target].w ? g.surfaces[target].w : g.width,
                                        g.surfaces[target].h ? g.surfaces[target].h : g.height, &rc);
         if (part) {
+            ld_targets_gather(&target, 1);
             g.list->lpVtbl->ClearRenderTargetView(g.list, rtv, col, part == 2 ? 1u : 0u,
                                                   part == 2 ? &rc : NULL);
             ld_surface_note_write(target, LD_SURFACE_WRITE_CLEAR);
@@ -11144,6 +11213,7 @@ void rsx_live_draw_flip_snapshot(u32 buffer_id)
         (u32)display->resolve_src <= g.n_surfaces)
         src = (u32)display->resolve_src - 1u;
     if (src == LD_INVALID_SURFACE || !g.surfaces[src].tex) return;
+    ld_surface_gather(src);
     const u32 k = (u32)(s_snap_seq % LD_SNAP_RING);
     const u32 w = g.surfaces[src].w, h = g.surfaces[src].h;
     const DXGI_FORMAT fmt = g.surfaces[src].fmt;
@@ -11298,6 +11368,7 @@ void rsx_live_draw_present(u32 buffer_id)
         return;
     }
     g_ld_last_present_target = target;
+    ld_surface_gather(target);
     if (dump_now) {
         char path[MAX_PATH * 2];
         snprintf(path, sizeof(path), "%s\\frame_%06u.ppm", dump_dir, dump_n - 1u);

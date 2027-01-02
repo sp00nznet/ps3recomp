@@ -3792,6 +3792,28 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
     return hd;
 }
 
+static void vk_eng_color_copy(void* user, u32 dst, u32 dx, u32 dy,
+                              u32 src, u32 sx, u32 sy, u32 w, u32 h)
+{
+    (void)user;
+    const vk_eng_obj* d = vk_eng_get(dst, VK_ENG_COLOR);
+    const vk_eng_obj* s = vk_eng_get(src, VK_ENG_COLOR);
+    if (!d || !s || d == s || d->fmt != s->fmt || dx + w > d->w || dy + h > d->h ||
+        sx + w > s->w || sy + h > s->h) return;
+    const int batched = vk_eb_active();
+    if (batched ? (!s_eb_pending && vk_begin()) : vk_begin()) return;
+    vk_cmd_after_everything(s_vk.cmd);
+    const VkImageCopy c = {
+        .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffset = { (int32_t)sx, (int32_t)sy, 0 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstOffset = { (int32_t)dx, (int32_t)dy, 0 },
+        .extent = { w, h, 1 },
+    };
+    pvkCmdCopyImage(s_vk.cmd, s->im.img, VK_IMAGE_LAYOUT_GENERAL, d->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vk_barrier_image(d->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+    if (batched) vk_eb_recorded();
+    else vk_submit_and_wait();
+}
+
 /* ---- E4: depth snapshots --------------------------------------------------
  * A depth target read as a texture, which the engine asks for only after a
  * depth-writing draw. Metal resolves it with a fullscreen pass into R32Float;
@@ -5422,6 +5444,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .clear_color          = vk_eng_clear_color,
     .clear_depth_stencil  = vk_eng_clear_depth_stencil,
     .clear_color_rect     = vk_eng_clear_color_rect,
+    .color_copy           = vk_eng_color_copy,
     .clear_depth_stencil_rect = vk_eng_clear_depth_stencil_rect,
     .present              = vk_eng_present,
     .readback             = vk_eng_readback,
