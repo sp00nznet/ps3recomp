@@ -1898,9 +1898,12 @@ typedef struct {
      * repeat: residency fixes the placement, so the delta is part of the answer. */
     int reloc;
     int32_t reloc_delta;
+    uint32_t plain;   /* spu_indirect_branch may go straight to fn (s_plain_ok) */
 } spu_dcache_ent;
 #define SPU_DCACHE_ENTRIES 512u
 static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
+#define SPU_DCACHE_SLOT(id, lsa) \
+    (&t_dcache[(((lsa) >> 2) ^ ((id) * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)])
 static uint32_t s_dcache_next_id;
 static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
 static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
@@ -1938,7 +1941,7 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
     /* Read before the resolver walks the registry: an entry is never keyed by
      * a count newer than the registry it saw. */
     const uint32_t rgen = __atomic_load_n(&s_registry_count, __ATOMIC_ACQUIRE);
-    spu_dcache_ent* e = &t_dcache[((lsa >> 2) ^ (id * 0x9E3779B1u)) & (SPU_DCACHE_ENTRIES - 1)];
+    spu_dcache_ent* e = SPU_DCACHE_SLOT(id, lsa);
     if (e->fn && e->id == id && e->lsa == lsa && e->rgen == rgen &&
         e->residency == c->dcache_residency && e->image == c->image_id &&
         e->ovl == c->resident_ovl && e->task == c->resident_task) {
@@ -1970,9 +1973,33 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
         e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
         e->residency = c->dcache_residency; e->image = c->image_id;
         e->ovl = c->resident_ovl; e->task = c->resident_task;
-        e->reloc = reloc; e->reloc_delta = c->reloc_delta;
+        e->reloc = reloc; e->reloc_delta = c->reloc_delta; e->plain = 0;
     }
     return fn;
+}
+
+/* A computed jump does nothing in spu_indirect_branch but resolve its target,
+ * unless the target is a kernel service, an interrupt returns there, a taskset
+ * may own it, or a diagnostic watches. The full route marks an entry `plain`
+ * when none of that applied. No mark counts once a title registers a taskset
+ * task. */
+static uint32_t s_plain_ok = 1;
+static void spu_dcache_plain_off(void) { __atomic_store_n(&s_plain_ok, 0, __ATOMIC_RELEASE); }
+static void spu_dcache_mark_plain(const spu_context* ctx, spu_lifted_fn fn)
+{
+    static int s_ok = -1;
+    if (s_ok < 0) {
+        static const char* const watch[] = { "SPU_IBCOV", "SPU_POLLTRACE", "YDKJ_POLTRACE",
+                                             "SPU_JOBTRACE", "SPU_JOBEXEC", "LBP_HLE_JOBDONE" };
+        int ok = spu_dcache_mode() == 1;
+        for (unsigned i = 0; i < sizeof watch / sizeof watch[0]; i++) if (getenv(watch[i])) ok = 0;
+        s_ok = ok;
+    }
+    spu_dcache_ent* e = SPU_DCACHE_SLOT(ctx->dcache_id, ctx->pc);
+    if (s_ok && e->fn == fn && e->id == ctx->dcache_id && e->lsa == ctx->pc && !e->reloc &&
+        !ctx->resident_task && ctx->pc != SPURS_TASKSET_PM_SYSCALL_LS &&
+        ctx->image_id != SPU_RESOLVER_ONLY_IMAGE_ID)
+        e->plain = 1;
 }
 
 /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
@@ -2186,6 +2213,7 @@ void spu_taskset_register_task_entry(uint32_t entry, int image_id)
         s_task_entry[s_task_entry_count].entry = entry & SPU_LS_MASK;
         s_task_entry[s_task_entry_count].image_id = image_id;
         s_task_entry_count++;
+        spu_dcache_plain_off();
     }
 }
 static int spu_taskset_task_image(uint32_t entry)
@@ -2205,6 +2233,7 @@ void spu_taskset_register_task_elf(uint32_t elf_ea, int image_id, int policy_ima
         s_task_elf[s_task_elf_count].elf_ea = elf_ea & ~7u;
         s_task_elf[s_task_elf_count].image_id = image_id;
         s_task_elf[s_task_elf_count++].policy_image_id = policy_image_id;
+        spu_dcache_plain_off();
     }
 }
 static int spu_taskset_resident_image(const spu_context* ctx)
@@ -2772,7 +2801,37 @@ static int spu_smc_microstep(spu_context* ctx)
     return 0;
 }
 
+#if defined(__clang__)
+#  define SPU_TAIL(call) __attribute__((musttail)) return call
+#else
+#  define SPU_TAIL(call) do { call; return; } while (0)
+#endif
+#if defined(_MSC_VER)
+static __declspec(noinline) void spu_indirect_branch_full(spu_context* ctx);
+#else
+static __attribute__((noinline)) void spu_indirect_branch_full(spu_context* ctx);
+#endif
+
+/* A decoder that jumps from one table-driven fragment to the next comes here
+ * for every symbol: a target this context resolved before, by the plain route
+ * and with nothing in its dispatch state changed since, costs a few compares. */
 void spu_indirect_branch(spu_context* ctx)
+{
+    const uint32_t pc = ctx->pc & SPU_LS_MASK, id = ctx->dcache_id;
+    const spu_dcache_ent* e = SPU_DCACHE_SLOT(id, pc);
+    if (e->plain && e->lsa == pc && e->id == id && e->image == ctx->image_id &&
+        e->residency == ctx->dcache_residency && e->ovl == ctx->resident_ovl &&
+        !(ctx->resident_task | ctx->irq_saved) &&
+        __atomic_load_n(&s_plain_ok, __ATOMIC_ACQUIRE) &&
+        e->rgen == __atomic_load_n(&s_registry_count, __ATOMIC_ACQUIRE) &&
+        !spu_stack_reset_needed(ctx)) {
+        ctx->pc = pc;
+        SPU_TAIL(e->fn(ctx));
+    }
+    SPU_TAIL(spu_indirect_branch_full(ctx));
+}
+
+static void spu_indirect_branch_full(spu_context* ctx)
 {
     /* Real SPU bi/bisl mask the target to the 256 KB local store; the high bits
      * of a computed pointer (e.g. a packed handle like 0x7a028803) are ignored.
@@ -3228,6 +3287,7 @@ void spu_indirect_branch(spu_context* ctx)
                   s_dumped = 1; } } }
     }
     if (fn) {
+        spu_dcache_mark_plain(ctx, fn);
         spu_check_stack_reset(ctx, fn);
         /* MUSTTAIL: a guest loop that iterates through an indirect branch (the
          * Bink decoder's per-command dispatch does) must not grow the host

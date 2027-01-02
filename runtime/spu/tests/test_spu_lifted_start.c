@@ -662,6 +662,55 @@ static void test_dispatch_cache(void)
     free(c); free(d);
 }
 
+/* spu_indirect_branch goes straight to a target it has dispatched before. Every
+ * state its full route looks at has to take it back there. Runs before any
+ * other test registers a taskset task, which ends the short route for good. */
+static int ib_to(spu_context* c, uint32_t a)
+{
+    c->gpr[9]._u32[0] = 0; c->pc = a; spu_indirect_branch(c);
+    return (int)c->gpr[9]._u32[0];
+}
+extern void spu_taskset_register_task_entry(uint32_t entry, int image_id);
+static void test_indirect_branch_repeat(void)
+{
+    const uint32_t a = 0x1D000, low = 0x1400;
+    spu_context* c = calloc(1, sizeof *c);
+    if (!c) { check(0, "allocate indirect branch context"); return; }
+    spu_context_init(c, 0);
+    spu_begin_image(141); spu_register_function(a, dc_primary); spu_register_function(low, dc_primary);
+    spu_begin_image(142); spu_register_function(a, dc_overlay);
+    spu_begin_image(143); spu_register_function(a, dc_task);
+    spu_begin_image(124); spu_register_function(a, dc_region);   /* the image of region 0x830000 above */
+    spu_begin_image(0);
+    c->image_id = 141;
+    check(ib_to(c, a) == 1 && ib_to(c, a) == 1, "indirect branch: the same target twice");
+    check(ib_to(c, a | 0x7A040000u) == 1 && c->pc == a, "indirect branch: a repeated target is masked to local store");
+    c->resident_ovl = 142;
+    check(ib_to(c, a) == 2 && ib_to(c, a) == 2, "indirect branch: a resident overlay takes over");
+    c->resident_ovl = 0; c->image_id = 124;
+    check(ib_to(c, a) == 4, "indirect branch: so does another image");
+    c->image_id = 141;
+    check(ib_to(c, a) == 1, "indirect branch: and back");
+    spu_overlay_note_get(c, 0x830000, c->ls + a, 16);
+    check(ib_to(c, a) == 4 && ib_to(c, a) == 4, "indirect branch: a resident region takes over");
+    spu_overlay_note_get(c, 0x840000, c->ls + a, 16);
+    check(ib_to(c, a) == 1, "indirect branch: a foreign GET drops the region");
+
+    c->irq_saved = 1; c->irq_resume_pc = a; c->int_enable = 1; c->irq_gpr[10]._u32[0] = 77;
+    check(ib_to(c, a) == 1 && c->gpr[10]._u32[0] == 77 && !c->irq_saved,
+          "indirect branch: an interrupt's return restores the registers");
+    c->int_enable = 0;
+    check(ib_to(c, low) == 1 && ib_to(c, low) == 1, "indirect branch: a target below the task region");
+    c->resident_task = 143;
+    check(ib_to(c, a) == 3, "indirect branch: a resident task takes over");
+    check(ib_to(c, low) == 1 && !c->resident_task, "indirect branch: a target below the task region clears the task");
+    check(ib_to(c, a) == 1, "indirect branch: no task, the primary again");
+    spu_taskset_register_task_entry(a, 143);
+    check(ib_to(c, a) == 3 && c->resident_task == 143, "indirect branch: a registered task entry is adopted");
+    g_spu_trampoline_fn = 0;
+    free(c);
+}
+
 /* A real taskset also stores 0xA70 in its API table. That address alone
  * cannot distinguish Sony's resident scheduler from a synthetic HLE task. */
 static void test_lle_taskset_syscall(void)
@@ -1107,6 +1156,7 @@ int main(void)
     test_registry_lookup_memo();
     test_resident_interpreter_rejoin();
     test_dispatch_cache();
+    test_indirect_branch_repeat();
     test_lle_taskset_syscall();
     test_taskset_resume_identity();
     test_guest_stack_reset();
