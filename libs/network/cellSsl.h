@@ -20,7 +20,7 @@ extern "C" {
  * -----------------------------------------------------------------------*/
 #define CELL_SSL_ERROR_NOT_INITIALIZED       (CELL_ERROR_BASE_SSL | 0x01) /* 0x80740001 */
 #define CELL_SSL_ERROR_ALREADY_INITIALIZED   (CELL_ERROR_BASE_SSL | 0x02) /* 0x80740002 */
-#define CELL_SSL_ERROR_NO_MEMORY             (CELL_ERROR_BASE_SSL | 0x03) /* 0x80740003 */
+#define CELL_SSL_ERROR_NO_MEMORY             0x80740035
 #define CELL_SSL_ERROR_INVALID_ARG           (CELL_ERROR_BASE_SSL | 0x04) /* 0x80740004 */
 #define CELL_SSL_ERROR_HANDSHAKE_FAILED      (CELL_ERROR_BASE_SSL | 0x05)
 #define CELL_SSL_ERROR_NOT_CONNECTED         (CELL_ERROR_BASE_SSL | 0x06)

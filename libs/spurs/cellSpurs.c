@@ -1482,7 +1482,7 @@ s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
         }
         if ((state==2 || state==3) && !spu_taskset2_busy(ea, taskId)) {
             code=((u32)record[8]<<24)|((u32)record[9]<<16)|((u32)record[10]<<8)|record[11];
-            rc = state==3 ? CELL_SPURS_TASK_ERROR_ABORT : CELL_OK;
+            rc = state==3 ? CELL_SPURS_TASK_ERROR_SHUTDOWN : CELL_OK;
             memset(record,0,16);
             for (unsigned off=0; off<=0x50; off+=0x10)
                 vm_base[ea+off+taskId/8] &= (uint8_t)~(0x80u>>(taskId&7));
@@ -1508,7 +1508,7 @@ s32 cellSpursJoinTask2(u64 taskset_ea, u32 taskId, u64 exitCode_ea)
     spu_lockline_unlock();
     /* Publish while lifetime is still held: Destroy cannot complete before
      * this caller's last access, even if output aliases the taskset. */
-    if (claimed && event_flag && (rc==CELL_OK || (u32)rc==CELL_SPURS_TASK_ERROR_ABORT)) {
+    if (claimed && event_flag && (rc==CELL_OK || (u32)rc==CELL_SPURS_TASK_ERROR_SHUTDOWN)) {
         extern int64_t sys_event_flag_clear_host(uint32_t, uint64_t);
         sys_event_flag_clear_host(event_flag, ~(1ull << (taskId&63)));
     }

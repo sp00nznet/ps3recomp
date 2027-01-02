@@ -36,7 +36,7 @@ extern "C" {
 #define CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES  8
 
 /* Audio port status */
-#define CELL_AUDIO_STATUS_CLOSE             0
+#define CELL_AUDIO_STATUS_CLOSE             0x1010
 #define CELL_AUDIO_STATUS_READY             1
 #define CELL_AUDIO_STATUS_RUN               2
 

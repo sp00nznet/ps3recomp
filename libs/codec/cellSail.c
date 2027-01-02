@@ -134,8 +134,7 @@ static void sail_notify(int slot, u32 major, u32 minor, u64 arg0, u64 arg1)
 
 /* The player also reports every state it passes through: major=3
  * (PLAYER_STATE_CHANGED), minor 0, arg0 = the new state in the SDK's
- * numbering -- not the CELL_SAIL_PLAYER_STATE_* values in cellSail.h, which
- * are this file's own bookkeeping. Midway Arcade Origins maps arg0 through a
+ * numbering (PAUSE and FINISHED in cellSail.h are this file's own). Midway Arcade Origins maps arg0 through a
  * nine-entry table (CLOSED=2, OPENED=4, RUNNING=6, ...) and opens nothing until
  * boot has reported CLOSED; without these events it boots the player and then
  * waits on a black screen for good. */

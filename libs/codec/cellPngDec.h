@@ -26,7 +26,7 @@ extern "C" {
 #define CELL_PNGDEC_ERROR_FATAL         (CELL_ERROR_BASE_PNG | 0x06)
 #define CELL_PNGDEC_ERROR_OPEN_FILE     (CELL_ERROR_BASE_PNG | 0x07)
 #define CELL_PNGDEC_ERROR_SPU_UNSUPPORT (CELL_ERROR_BASE_PNG | 0x08)
-#define CELL_PNGDEC_ERROR_CB_PARAM      (CELL_ERROR_BASE_PNG | 0x09)
+#define CELL_PNGDEC_ERROR_CB_PARAM      0x8061120A
 
 /* ---------------------------------------------------------------------------
  * Constants

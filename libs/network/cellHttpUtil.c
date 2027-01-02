@@ -46,7 +46,7 @@ s32 cellHttpUtilParseUri(CellHttpUtilUri* uri, const char* url,
     (void)required;
 
     if (!uri || !url)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(uri ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     /* CellHttpUtilUri is seven char arrays and a trailing u32: the guest
      * layout is identical to ours, so the strings can be written straight
@@ -167,7 +167,7 @@ s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
                           const CellHttpUtilUri* uri, u32* written)
 {
     if (!urlBuf || !uri)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(urlBuf ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     u32 port = vm_read32((u32)(uintptr_t)uri + (u32)offsetof(CellHttpUtilUri, port));
     urlBuf = GUEST_PTR(urlBuf, char*);
@@ -176,7 +176,7 @@ s32 cellHttpUtilBuildUri(char* urlBuf, u32 urlBufSize,
     int n = snprintf(urlBuf, urlBufSize, "%s://%s",
                      uri->scheme[0] ? uri->scheme : "http",
                      uri->hostname);
-    if (n < 0) return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+    if (n < 0) return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
 
     /* Append port if non-default */
     int default_port = (strcmp(uri->scheme, "https") == 0) ? 443 : 80;
@@ -219,17 +219,17 @@ static s32 http_escape_uri_host(char* out, u32 outSize,
                                 const u8* src, u32 srcSize, u32* written)
 {
     if (!out || !src)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(out ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     u32 pos = 0;
     for (u32 i = 0; i < srcSize; i++) {
         if (is_unreserved(src[i])) {
             if (pos >= outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+                return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
             out[pos++] = (char)src[i];
         } else {
             if (pos + 3 > outSize)
-                return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+                return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
             out[pos++] = '%';
             out[pos++] = s_hex[(src[i] >> 4) & 0xF];
             out[pos++] = s_hex[src[i] & 0xF];
@@ -262,15 +262,15 @@ s32 cellHttpUtilUnescapeUri(u8* out, u32 outSize,
     src = GUEST_PTR(src, const char*);
     out = GUEST_PTR(out, u8*);
     if (!src)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_STRING;
     if (!out && !required)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
 
     u32 srcSize = (u32)strlen(src);
     u32 pos = 0;
     for (u32 i = 0; i < srcSize; i++) {
         if (out && pos >= outSize)
-            return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+            return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
 
         u8 decoded;
         if (src[i] == '%' && i + 2 < srcSize) {
@@ -305,7 +305,7 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
                                const char* key, const char* value, u32* written)
 {
     if (!out || !key || !value)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(out ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     out   = GUEST_PTR(out, char*);
     key   = GUEST_PTR(key, const char*);
@@ -322,7 +322,7 @@ s32 cellHttpUtilFormUrlEncode(char* out, u32 outSize,
 
     /* = */
     if (pos >= outSize)
-        return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+        return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
     out[pos++] = '=';
 
     /* Encode value */
@@ -352,11 +352,11 @@ s32 cellHttpUtilBase64Encode(char* out, u32 outSize,
                               const u8* data, u32 dataSize, u32* written)
 {
     if (!out || !data)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(out ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     u32 needed = ((dataSize + 2) / 3) * 4;
     if (needed >= outSize)
-        return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+        return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
 
     u32 pos = 0;
     for (u32 i = 0; i < dataSize; i += 3) {
@@ -391,7 +391,7 @@ s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
                               const char* encoded, u32 encodedLen, u32* written)
 {
     if (!out || !encoded)
-        return (s32)CELL_HTTP_UTIL_ERROR_INVALID_PARAM;
+        return (s32)(out ? CELL_HTTP_UTIL_ERROR_NO_STRING : CELL_HTTP_UTIL_ERROR_NO_BUFFER);
 
     u32 pos = 0;
     for (u32 i = 0; i < encodedLen; i += 4) {
@@ -401,13 +401,13 @@ s32 cellHttpUtilBase64Decode(u8* out, u32 outSize,
         int d = (i + 3 < encodedLen) ? b64_decode_char(encoded[i + 3]) : -1;
 
         if (a < 0 || b < 0)
-            return (s32)CELL_HTTP_UTIL_ERROR_PARSE_FAILED;
+            return (s32)CELL_HTTP_UTIL_ERROR_INVALID_CHARACTER;
 
         u32 triple = ((u32)a << 18) | ((u32)b << 12);
         if (c >= 0) triple |= ((u32)c << 6);
         if (d >= 0) triple |= (u32)d;
 
-        if (pos >= outSize) return (s32)CELL_HTTP_UTIL_ERROR_NO_BUFFER;
+        if (pos >= outSize) return (s32)CELL_HTTP_UTIL_ERROR_INSUFFICIENT;
         out[pos++] = (u8)((triple >> 16) & 0xFF);
 
         if (c >= 0 && pos < outSize)

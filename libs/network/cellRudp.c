@@ -63,14 +63,14 @@ s32 cellRudpCreateContext(const CellRudpOption* option,
             return CELL_OK;
         }
     }
-    return (s32)CELL_RUDP_ERROR_OUT_OF_MEMORY;
+    return (s32)CELL_RUDP_ERROR_TOO_MANY_CONTEXTS;
 }
 
 s32 cellRudpDestroyContext(CellRudpCtxId ctxId)
 {
     printf("[cellRudp] DestroyContext(%u)\n", ctxId);
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     s_ctx[ctxId].in_use = 0;
     return CELL_OK;
 }
@@ -79,7 +79,7 @@ s32 cellRudpBind(CellRudpCtxId ctxId, u16 port)
 {
     (void)port;
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     return CELL_OK;
 }
 
@@ -88,14 +88,14 @@ s32 cellRudpConnect(CellRudpCtxId ctxId, u32 addr, u16 port)
     (void)addr; (void)port;
     printf("[cellRudp] Connect() - offline\n");
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
-    return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
+    return (s32)CELL_RUDP_ERROR_NOT_ACCEPTABLE;
 }
 
 s32 cellRudpClose(CellRudpCtxId ctxId)
 {
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     s_ctx[ctxId].state = CELL_RUDP_STATE_IDLE;
     return CELL_OK;
 }
@@ -104,23 +104,23 @@ s32 cellRudpSend(CellRudpCtxId ctxId, const void* data, u32 size)
 {
     (void)data; (void)size;
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
-    return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
+    return (s32)CELL_RUDP_ERROR_NOT_ACCEPTABLE;
 }
 
 s32 cellRudpRecv(CellRudpCtxId ctxId, void* data, u32 size, u32* received)
 {
     (void)data; (void)size;
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-    return (s32)CELL_RUDP_ERROR_NOT_CONNECTED;
+    return (s32)CELL_RUDP_ERROR_NOT_ACCEPTABLE;
 }
 
 s32 cellRudpGetState(CellRudpCtxId ctxId, s32* state)
 {
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     if (!state) return (s32)CELL_RUDP_ERROR_INVALID_ARGUMENT;
     vm_write32((u32)(uintptr_t)state, (u32)s_ctx[ctxId].state);
     return CELL_OK;
@@ -129,7 +129,7 @@ s32 cellRudpGetState(CellRudpCtxId ctxId, s32* state)
 s32 cellRudpFlush(CellRudpCtxId ctxId)
 {
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     return CELL_OK;
 }
 
@@ -137,7 +137,7 @@ s32 cellRudpPoll(CellRudpCtxId ctxId, s32 events, s32* revents, u32 timeoutMs)
 {
     (void)events; (void)timeoutMs;
     if (ctxId >= CELL_RUDP_CTX_MAX || !s_ctx[ctxId].in_use)
-        return (s32)CELL_RUDP_ERROR_CTX_NOT_FOUND;
+        return (s32)CELL_RUDP_ERROR_INVALID_CONTEXT_ID;
     if (revents) vm_write32((u32)(uintptr_t)revents, (u32)0);
     return CELL_OK;
 }

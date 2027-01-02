@@ -830,7 +830,7 @@ not changed while a title runs.
 - **`PS3_DEV_FLASH`** — PS3_DEV_FLASH=<dir>: the dev_flash folder of an installed firmware, for titles that load files from it (FMOD's MP3 decoder, fonts). Several folders may be given. Default: <vfs root>/dev_flash. */
   `runtime/platform/ps3_dev_flash.c:39`  _(+1 more sites)_
 - **`PS3_DISCGAME_BOOT`** — _(no description in source)_
-  `libs/system/cellSysutil.c:657`
+  `libs/system/cellSysutil.c:662`
 - **`PS3_DISPLAY_GAMMA`** — _(no description in source)_
   `libs/misc/cellAvconfExt.c:234`
 - **`PS3_EDAT`** — _(no description in source)_
@@ -898,9 +898,9 @@ not changed while a title runs.
 - **`PS3_ICALL_TRACE`** — PS3_ICALL_TRACE=<tid>: also log every call on that guest thread, in order. */
   `runtime/ppu/ppu_loader.cpp:2775`
 - **`PS3_LANG`** — _(no description in source)_
-  `libs/system/cellSysutil.c:400`
+  `libs/system/cellSysutil.c:399`
 - **`PS3_LICENSE_AREA`** — The console's licence area (a game picks region variants of its assets by it). $PS3_LICENSE_AREA (a number, the CELL_SYSUTIL_LICENSE_AREA_* values) wins; ASSUMPTION: without it, North America. */
-  `libs/system/cellSysutil.c:445`
+  `libs/system/cellSysutil.c:444`
 - **`PS3_LWCOND_FALLBACK_MS`** — _(no description in source)_
   `runtime/ppu/ppu_sysprx.cpp:507`
 - **`PS3_LWCOND_REAL`** — _(no description in source)_
@@ -932,7 +932,7 @@ not changed while a title runs.
 - **`PS3_NO_JOBCHAIN`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:4114`
 - **`PS3_NO_SAIL`** — PS3_NO_SAIL=1: report that the player cannot be created. On hardware this call spawns the SAIL player's own worker threads, and a title that then waits for one of them to signal readiness will wait forever against a stub that spawns nothing. Failing cleanly lets a title take its "no video" path instead of deadlocking during setup. */
-  `libs/codec/cellSail.c:508`
+  `libs/codec/cellSail.c:507`
 - **`PS3_NO_SPURS_PM`** — _(no description in source)_
   `libs/spurs/cellSpurs.c:2585`
 - **`PS3_NO_THREAD_EXIT_UNWIND`** — _(no description in source)_
@@ -960,7 +960,7 @@ not changed while a title runs.
 - **`PS3_PRX_CALLTRACE`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:3064`
 - **`PS3_QUIT_GRACE_MS`** — _(no description in source)_
-  `libs/system/cellSysutil.c:752`
+  `libs/system/cellSysutil.c:757`
 - **`PS3_RIF_KEY`** — _(no description in source)_
   `libs/filesystem/edat.c:422`
 - **`PS3_SAMPLE`** — _(no description in source)_
