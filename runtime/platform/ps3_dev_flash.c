@@ -4,6 +4,7 @@
 #include "ps3_dev_flash.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -28,4 +29,23 @@ void ps3_dev_flash_path(char* out, size_t cap, const char* roots, const char* re
         if (stat(out, &st) == 0) return;
     }
     snprintf(out, cap, "%.*s/%s", (int)first_n, first, rel);
+}
+
+void ps3_dev_flash_host_path(char* out, size_t cap, const char* vfs_root, const char* rel)
+{
+    /* PS3_DEV_FLASH=<dir>: the dev_flash folder of an installed firmware, for
+     * titles that load files from it (FMOD's MP3 decoder, fonts). Several
+     * folders may be given. Default: <vfs root>/dev_flash. */
+    const char* roots = getenv("PS3_DEV_FLASH");
+    if (roots && *roots) ps3_dev_flash_path(out, cap, roots, rel);
+    else snprintf(out, cap, "%s/dev_flash/%s", vfs_root, rel);
+
+    static int told = 0;
+    struct stat st;
+    if (told < 4 && stat(out, &st) != 0) {
+        told++;
+        fprintf(stderr, "[fs] firmware file '/dev_flash/%s' is not at '%s'. Copy it there from a console's "
+                        "dev_flash, or set PS3_DEV_FLASH to an installed firmware's dev_flash folder.\n",
+                rel, out);
+    }
 }

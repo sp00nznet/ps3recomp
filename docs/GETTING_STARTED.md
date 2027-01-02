@@ -321,6 +321,15 @@ that from the ELF path and accept `PS3_VFS_ROOT` as an override:
 PS3_VFS_ROOT=/path/to/game-files ./build/my_game path/to/EBOOT.elf
 ```
 
+Some titles also load files of the console's own firmware -- FMOD's MP3 decoder
+(`/dev_flash/sys/external/flashMP3.pic`) is one -- and go silent or hang without
+them. Put them into `dev_flash/` next to the title's files, or name the
+`dev_flash` folder of an installed firmware:
+
+```bash
+PS3_DEV_FLASH=/path/to/dev_flash PS3_VFS_ROOT=/path/to/game-files ./build/my_game path/to/EBOOT.elf
+```
+
 `PS3_MODS_ROOT` names a folder of replacement game files, one folder per mod,
 laid out like the title's `USRDIR`. The title reads a mod's file in place of its
 own, which is never changed (Linux and macOS; see `runtime/syscalls/vfs_mods.h`).

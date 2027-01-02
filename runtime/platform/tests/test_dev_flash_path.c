@@ -116,6 +116,22 @@ int main(void)
     ps3_dev_flash_path(small, sizeof small, a, "a/very/long/relative/path.bin");
     CHECK(strlen(small) == sizeof small - 1, "a small buffer is cut, not overrun");
 
+    printf("-- the roots in use\n");
+#ifdef _WIN32
+#  define SETENV(v) _putenv_s("PS3_DEV_FLASH", v)
+#else
+#  define SETENV(v) setenv("PS3_DEV_FLASH", v, 1)
+#endif
+    SETENV("");
+    ps3_dev_flash_host_path(out, sizeof out, c, "sys/external/x.pic");
+    snprintf(want, sizeof want, "%s/dev_flash/sys/external/x.pic", c);
+    CHECK(!strcmp(out, want), "without PS3_DEV_FLASH: dev_flash next to the title's files (%s)", out);
+    snprintf(roots, sizeof roots, "%s" SEP "%s", a, b);
+    SETENV(roots);
+    ps3_dev_flash_host_path(out, sizeof out, c, "only_in_b.bin");
+    snprintf(want, sizeof want, "%s/only_in_b.bin", b);
+    CHECK(!strcmp(out, want), "with it: its roots, and not the title's folder");
+
     /* clean up */
     const char* dirs[3] = { a, b, c };
     const char* files[4] = { "only_in_b.bin", "in_a_and_c.bin", "only_in_c.bin", NULL };

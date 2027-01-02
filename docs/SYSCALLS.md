@@ -460,7 +460,7 @@ PS3 paths start with device prefixes that are mapped to host directories:
 | PS3 Path | Default Host Path | Description |
 |---|---|---|
 | `/dev_hdd0/` | `./hdd0/` | Internal hard drive |
-| `/dev_flash/` | `./flash/` | System firmware files |
+| `/dev_flash/` | `PS3_DEV_FLASH`, else `dev_flash/` next to the title's files | System firmware files |
 | `/dev_bdvd/` | `./disc/` | Blu-ray disc content |
 | `/app_home/` | `./` | Application directory |
 | `/dev_usb000/` | `./usb0/` | USB storage |

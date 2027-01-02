@@ -262,7 +262,7 @@ not changed while a title runs.
 - **`FLOW_FORCE_RTCFG`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:2919`
 - **`FLOW_FSDBG`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:642`
+  `runtime/syscalls/sys_fs.c:639`
 - **`FLOW_LOCKOK`** — _(no description in source)_
   `libs/system/sysPrxForUser.c:550`
 - **`FLOW_NOSPILL`** — import call leaves the caller with a garbage r2 -> all later TOC-relative loads (the C++ ctor list, globals, ...) read garbage -> boot corruption. */ FLOW_NOSPILL: with the lifted code using a constant main TOC (--main-toc/TOCFIX), the caller no longer reads [r1+0x28] to restore r2, so this ABI TOC-spill is unnecessary — and in the frameless-cascade it can clobber a caller frame slot (e.g. the deserializer's this-pointer). Skip it to test that theory. */
@@ -272,9 +272,9 @@ not changed while a title runs.
 - **`FLOW_SPURSKERNEL`** — _(no description in source)_
   `runtime/ppu/ppu_hle.cpp:1101`
 - **`FLOW_TITLEFIX`** — DIAGNOSTIC (FLOW_TITLEFIX): the game builds the title path with an EMPTY filename (a stale-lift string-construction bug) -> opens the dir. Redirect a bare ".../Data/Titles/" open to the language file so we can confirm the render path. */
-  `runtime/syscalls/sys_fs.c:414`
+  `runtime/syscalls/sys_fs.c:411`
 - **`FLOW_TITLEOPEN`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:400`
+  `runtime/syscalls/sys_fs.c:397`
 
 ## `FP`
 
@@ -320,17 +320,17 @@ not changed while a title runs.
 ## `FS`
 
 - **`FS_CALLER`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:385`  _(+3 more sites)_
+  `runtime/ppu/ppu_fs.cpp:384`  _(+3 more sites)_
 - **`FS_FSTAT_CAP`** — FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file has. You Don't Know Jack reads a 100 KB archive whole but only probes (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven by the size it just asked for, capping it makes the title take the read path. Answers whether the split is size-based -- nothing more. */
-  `runtime/ppu/ppu_fs.cpp:782`
+  `runtime/ppu/ppu_fs.cpp:781`
 - **`FS_FSTAT_CAP_PATH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:783`
+  `runtime/ppu/ppu_fs.cpp:782`
 - **`FS_READ_ALL`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:586`
+  `runtime/ppu/ppu_fs.cpp:585`
 - **`FS_READ_PATH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:590`
+  `runtime/ppu/ppu_fs.cpp:589`
 - **`FS_STACK`** — FS_STACK=<substr>: every open funnels through one guest wrapper, so one caller level says nothing about WHICH subsystem wanted the file. Dump the guest call chain for the opens that matter. */
-  `runtime/ppu/ppu_fs.cpp:390`
+  `runtime/ppu/ppu_fs.cpp:389`
 
 ## `GCM`
 
@@ -827,8 +827,8 @@ not changed while a title runs.
   `libs/video/rsx_metal_backend.m:2863`
 - **`PS3_DEBUG`** — _(no description in source)_
   `runtime/ppu/tests/boot_main.cpp:1235`
-- **`PS3_DEV_FLASH`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:197`  _(+1 more sites)_
+- **`PS3_DEV_FLASH`** — PS3_DEV_FLASH=<dir>: the dev_flash folder of an installed firmware, for titles that load files from it (FMOD's MP3 decoder, fonts). Several folders may be given. Default: <vfs root>/dev_flash. */
+  `runtime/platform/ps3_dev_flash.c:39`  _(+1 more sites)_
 - **`PS3_DISCGAME_BOOT`** — _(no description in source)_
   `libs/system/cellSysutil.c:657`
 - **`PS3_DISPLAY_GAMMA`** — _(no description in source)_
@@ -860,19 +860,19 @@ not changed while a title runs.
 - **`PS3_FRONTIER_RING_TSV`** — _(no description in source)_
   `runtime/diag/yz_frontier_trace.c:223`
 - **`PS3_FSLOG`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:572`  _(+12 more sites)_
+  `runtime/ppu/ppu_fs.cpp:571`  _(+12 more sites)_
 - **`PS3_FSLOG_BT`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:394`  _(+2 more sites)_
+  `runtime/ppu/ppu_fs.cpp:393`  _(+2 more sites)_
 - **`PS3_FSLOG_EOF`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:555`
+  `runtime/ppu/ppu_fs.cpp:554`
 - **`PS3_FSLOG_READS`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:502`  _(+2 more sites)_
+  `runtime/ppu/ppu_fs.cpp:501`  _(+2 more sites)_
 - **`PS3_FSLOG_TOC`** — data.toc read -> who parses it?
-  `runtime/ppu/ppu_fs.cpp:595`
+  `runtime/ppu/ppu_fs.cpp:594`
 - **`PS3_FSTRACE`** — _(no description in source)_
-  `runtime/syscalls/sys_fs.c:627`
+  `runtime/syscalls/sys_fs.c:624`
 - **`PS3_FS_BLOCK_SIZE`** — _(no description in source)_
-  `runtime/ppu/ppu_fs.cpp:667`
+  `runtime/ppu/ppu_fs.cpp:666`
 - **`PS3_GAMEDATA_ROOT`** — _(no description in source)_
   `libs/network/sceNpTrophy.c:55`  _(+1 more sites)_
 - **`PS3_GAME_FREE_SPACE_RAW`** — _(no description in source)_
@@ -1010,7 +1010,7 @@ not changed while a title runs.
 - **`PS3_USLEEP_WAIT_US`** — _(no description in source)_
   `runtime/syscalls/sys_timer.c:471`
 - **`PS3_USRDIR_BASE`** — PS3_USRDIR_BASE: a title installed as a full /dev_hdd0/game/<ID> tree keeps its USRDIR there, not at the vfs root, so the flattening above sends it to a directory that does not exist. ps1_netemu writes its settings with a bare "/USRDIR/CONFIG" and read them back the same way; both missed, and it printed "save config file: /USRDIR/CONFIG" / "failed" on every boot. Opt-in so flattened trees keep the old path. */
-  `runtime/syscalls/sys_fs.c:302`
+  `runtime/syscalls/sys_fs.c:299`
 - **`PS3_VERBOSE`** — _(no description in source)_
   `runtime/ps3_log.h:41`
 - **`PS3_VFS_ROOT`** — _(no description in source)_
