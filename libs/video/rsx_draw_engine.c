@@ -132,6 +132,10 @@ typedef struct {
     u64 gathered;           /* g.write_serial up to which it holds what was drawn
                              * into surfaces nested with it (eng_surface_gather) */
     u64 gather_pass;        /* and the pass that was looked up in             */
+    /* Copies of its top-left w x h (eng_surface_window), each with the
+     * color_serial it was taken at plus one, 0 when it is out of date. */
+    struct { u32 handle, w, h; u64 serial; } win[2];
+    u32 win_next;
 } eng_surface;
 
 typedef struct {
@@ -909,6 +913,17 @@ static int eng_depth_only_target(u32 pitch, u32 w, rsx_be_format fmt)
     return on && pitch && (u64)pitch < (u64)w * bpp;
 }
 
+/* Give back a surface's images: its own, its feedback copy and its windows. */
+static void eng_surface_release(eng_surface* s)
+{
+    if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
+    for (u32 k = 0; k < 2; k++)
+        if (s->win[k].handle) g.be->color_target_release(g.be->user, s->win[k].handle);
+    if (s->handle) g.be->color_target_release(g.be->user, s->handle);
+    s->feedback = s->handle = 0;
+    memset(s->win, 0, sizeof s->win);
+}
+
 static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                           rsx_be_format want_fmt, u32 pitch, u32 aa_grid)
 {
@@ -970,9 +985,8 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
                        same ? s->w : 0, same ? s->h : 0, (u32)want_fmt, want_w, want_h,
                        slot < g.n_surfaces && s->handle != 0);
     }
-    if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
+    eng_surface_release(s);
     s->feedback_pass = 0;
-    if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset; s->depth_only = depth_only;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
@@ -1962,10 +1976,43 @@ static void eng_surface_gather(u32 slot)
         const u32 w = around ? s->w : n->w, h = around ? s->h : n->h, sx = around ? nx : 0, sy = around ? ny : 0;
         if (around) nx = ny = 0;
         g.be->color_copy(g.be->user, s->handle, nx, ny, n->handle, sx, sy, w, h);
-        s->feedback_pass = 0;
+        s->feedback_pass = s->win[0].serial = s->win[1].serial = 0;
         if (n->guest_dirty) eng_surface_dirty(s, nx, ny, w, h);
     }
     s->gathered = g.write_serial;
+}
+
+/* What to bind for a texture over a colour surface: the surface, or, for a
+ * smaller texture addressed 0..1 that walks the surface's own rows, a copy of
+ * the surface's top left at the texture's size. Bound whole, the surface would
+ * be squeezed into the texture: Twisted Metal draws a remote bomb's camera
+ * into 256x144 of its 1280x704 picture and shows that part in a small box.
+ * (rsx_live_draw.c: surface_window. Texel coordinates need no copy, see
+ * eng_unnorm_units.) */
+static u32 eng_surface_window(u32 slot, const rsx_dsp_texture* t)
+{
+    eng_surface* s = &g.surfaces[slot];
+    rsx_tex_layout tl;
+    rsx_texture_layout(t->format, t->width, t->height, &tl);
+    if (!g.be->color_copy || (t->format & (RSX_TEX_FMT_LINEAR | RSX_TEX_FMT_UNNORM)) != RSX_TEX_FMT_LINEAR ||
+        t->dimension != 2u || t->cubemap || !t->width || !t->height || t->width > s->w || t->height > s->h ||
+        (t->width == s->w && t->height == s->h) || !s->row_bpp || tl.bytes_per_texel != s->row_bpp ||
+        t->pitch != s->pitch)
+        return s->handle;
+    u32 k = 0;
+    while (k < 2 && (s->win[k].w != t->width || s->win[k].h != t->height)) k++;
+    if (k == 2) {
+        const u32 handle = g.be->color_target_create(g.be->user, s->fmt, t->width, t->height, NULL, 0);
+        if (!handle) return s->handle;
+        k = s->win_next++ % 2u;
+        if (s->win[k].handle) g.be->color_target_release(g.be->user, s->win[k].handle);
+        s->win[k].handle = handle; s->win[k].w = t->width; s->win[k].h = t->height; s->win[k].serial = 0;
+    }
+    if (s->win[k].serial != s->color_serial + 1u) {
+        g.be->color_copy(g.be->user, s->win[k].handle, 0, 0, s->handle, 0, 0, t->width, t->height);
+        s->win[k].serial = s->color_serial + 1u;
+    }
+    return s->win[k].handle;
 }
 
 /* Store what was drawn into a colour surface into guest memory, at its own
@@ -2267,8 +2314,8 @@ static u32 eng_texture_source(const rsx_dsp_texture* t, int* surface, int* zeta)
  * Texels count in the image that is bound. A colour surface is bound whole, so
  * a smaller texture over it reads its top-left part: divided by the texture's
  * own size, it got the whole surface squeezed into it (Twisted Metal's
- * two-player menu, 1024x351 of a 1280x704 surface).
- * ponytail: a texture addressed 0..1 over a larger surface still does. */
+ * two-player menu, 1024x351 of a 1280x704 surface). A texture addressed 0..1
+ * gets a copy of that part instead (eng_surface_window). */
 static u32 eng_unnorm_units(u32 units, u32 dim[RSX_DSP_NUM_TEXTURES][3])
 {
     u32 mask = 0;
@@ -3431,11 +3478,11 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             continue;
         }
         if (sampled >= 0) {
+            const u32 handle = eng_surface_window((u32)sampled, &t);
             const u32 view = g.be->surface_view
-                ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
-                                     t.remap & 0xFFFFu, t.format)
+                ? g.be->surface_view(g.be->user, handle, t.remap & 0xFFFFu, t.format)
                 : 0;
-            textures[u] = view ? view : g.surfaces[sampled].handle;
+            textures[u] = view ? view : handle;
             continue;
         }
         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
@@ -4769,10 +4816,7 @@ void rsx_draw_engine_shutdown(void)
         if (g.textures[i].handle) g.be->texture_release(g.be->user, g.textures[i].handle);
     for (u32 i = 0; i < g.n_pipelines; i++)
         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
-    for (u32 i = 0; i < g.n_surfaces; i++) {
-        if (g.surfaces[i].feedback) g.be->texture_release(g.be->user, g.surfaces[i].feedback);
-        if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
-    }
+    for (u32 i = 0; i < g.n_surfaces; i++) eng_surface_release(&g.surfaces[i]);
     for (u32 i = 0; i < g.n_zdepths; i++) {
         if (g.zdepths[i].conv) g.be->texture_release(g.be->user, g.zdepths[i].conv);
         if (g.zdepths[i].dbz_copy) g.be->texture_release(g.be->user, g.zdepths[i].dbz_copy);

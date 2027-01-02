@@ -466,21 +466,21 @@ not changed while a title runs.
 ## `LD`
 
 - **`LD_ALIAS_DBG`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9493`
+  `libs/video/rsx_live_draw.c:9485`
 - **`LD_BLIT_DUMP`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:4435`
 - **`LD_CLEAR_TEST`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9953`
+  `libs/video/rsx_live_draw.c:9945`
 - **`LD_COLOR_CONVERT`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:5573`
+  `libs/video/rsx_live_draw.c:5593`
 - **`LD_CT_SELECT`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:1420`
 - **`LD_DEPTH_BOUNDS`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:5692`
+  `libs/video/rsx_live_draw.c:5712`
 - **`LD_DRAW_DUMP`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8304`
+  `libs/video/rsx_live_draw.c:8317`
 - **`LD_DRAW_DUMP_EVERY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8305`
+  `libs/video/rsx_live_draw.c:8318`
 - **`LD_FBDBG`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:2897`
 - **`LD_FEEDBACK_GEN`** — _(no description in source)_
@@ -488,19 +488,19 @@ not changed while a title runs.
 - **`LD_FORCE_A1_OPAQUE`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:2133`
 - **`LD_FORCE_COL0`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:6742`
+  `libs/video/rsx_live_draw.c:6755`
 - **`LD_FORCE_GREEN`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:6716`
+  `libs/video/rsx_live_draw.c:6729`
 - **`LD_FORCE_VA`** — LD_FORCE_VA=1: debug -- inline draws whose UB4 vertex colour (attr 3) has alpha 0 everywhere get alpha 255, to see what a faded-out element is. */
-  `libs/video/rsx_live_draw.c:9178`
+  `libs/video/rsx_live_draw.c:9191`
 - **`LD_FRAME_DUMP`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11324`
+  `libs/video/rsx_live_draw.c:11316`
 - **`LD_FRAME_DUMP_EVERY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11325`
+  `libs/video/rsx_live_draw.c:11317`
 - **`LD_FRAME_DUMP_FROM`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11331`
+  `libs/video/rsx_live_draw.c:11323`
 - **`LD_HLSL_DUMP`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:6749`
+  `libs/video/rsx_live_draw.c:6762`
 - **`LD_NO_DEPTH`** — LD_NO_DEPTH=1: disable the depth test on every draw. A probe for draws that vanish -- Tornado Outbreak's UI text fails its depth test here (not yet understood), and this is how its menus are readable meanwhile. */
   `libs/video/rsx_live_draw.c:1500`
 - **`LD_NV3089_GUEST`** — _(no description in source)_
@@ -510,33 +510,33 @@ not changed while a title runs.
 - **`LD_PLANE_DUMP`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:2674`
 - **`LD_PRESENT_DBG`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11415`
+  `libs/video/rsx_live_draw.c:11407`
 - **`LD_PRESENT_INTERVAL`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:3739`
 - **`LD_PRESENT_STRETCH`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11483`
+  `libs/video/rsx_live_draw.c:11475`
 - **`LD_PS1_BUF0`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9299`
+  `libs/video/rsx_live_draw.c:9312`
 - **`LD_PSO_DBG`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:6345`  _(+1 more sites)_
+  `libs/video/rsx_live_draw.c:6365`  _(+1 more sites)_
 - **`LD_RECORD`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11390`
+  `libs/video/rsx_live_draw.c:11382`
 - **`LD_SHADOW_DEPTH16`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:5494`
 - **`LD_SKIP_PSO`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9191`
+  `libs/video/rsx_live_draw.c:9204`
 - **`LD_SKIP_SAMPLING`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9104`
+  `libs/video/rsx_live_draw.c:9117`
 - **`LD_SUBMIT_DRAWS`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:2014`
 - **`LD_SURF_DUMP`** — LD_FRAME_DUMP only reads back the presented surface, which answers "is the screen black" (it is: nonblack=0 on every frame) but not WHERE the pixels stop. ps1_netemu composites PS1 VRAM into a 720x512 surface and then upscales into the presented 1280x720 one, so the interesting question is which of those is already empty. */
-  `libs/video/rsx_live_draw.c:11281`
+  `libs/video/rsx_live_draw.c:11273`
 - **`LD_SURF_DUMP_FRAME`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11282`
+  `libs/video/rsx_live_draw.c:11274`
 - **`LD_SURF_DUMP_GATE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11292`
+  `libs/video/rsx_live_draw.c:11284`
 - **`LD_SURF_DUMP_ON_VRAM`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11288`
+  `libs/video/rsx_live_draw.c:11280`
 - **`LD_SWIN`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:3358`
 - **`LD_TEXRGBA_DUMP`** — LD_TEXRGBA_DUMP=<hex fmt>: only that base format -- the 12-dump cap otherwise fills with whatever decodes first. */
@@ -546,17 +546,17 @@ not changed while a title runs.
 - **`LD_TEX_RACE`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:2872`
 - **`LD_TRACE_PSO`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9113`
+  `libs/video/rsx_live_draw.c:9126`
 - **`LD_TRACE_PSO_FROM`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9123`
+  `libs/video/rsx_live_draw.c:9136`
 - **`LD_UNITS`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9259`
+  `libs/video/rsx_live_draw.c:9272`
 - **`LD_UVDBG`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9402`
+  `libs/video/rsx_live_draw.c:9394`
 - **`LD_X32_SURFACE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:5739`
+  `libs/video/rsx_live_draw.c:5759`
 - **`LD_ZETA_AS_ARGB`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:9355`
+  `libs/video/rsx_live_draw.c:5522`
 
 ## `LOAD`
 
@@ -761,27 +761,27 @@ not changed while a title runs.
 ## `PS1`
 
 - **`PS1_EVENTS`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12057`
+  `libs/video/rsx_live_draw.c:12049`
 - **`PS1_FBDUMP`** — It used to write a 1.5 MB PPM on every heartbeat, and that instrumentation was itself most of the "nondeterminism" this port was chasing: runs carrying the periodic dump reached 0-7,127 non-zero words, while clean runs reach 75,527 every time. Measuring the thing was changing it. One dump, gated on content. */
-  `libs/video/rsx_live_draw.c:12214`
+  `libs/video/rsx_live_draw.c:12206`
 - **`PS1_FBDUMP_MIN`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12217`
+  `libs/video/rsx_live_draw.c:12209`
 - **`PS1_GP0HIST`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12128`
+  `libs/video/rsx_live_draw.c:12120`
 - **`PS1_LOOPWATCH`** — _(no description in source)_
   `runtime/syscalls/sys_ppu_thread.c:1072`
 - **`PS1_PC`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11945`
+  `libs/video/rsx_live_draw.c:11937`
 - **`PS1_PC_CENSUS`** — _(no description in source)_
   `runtime/syscalls/sys_ppu_thread.c:1111`
 - **`PS1_R3000_PC`** — _(no description in source)_
   `runtime/syscalls/sys_ppu_thread.c:931`
 - **`PS1_RINGDUMP`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12179`
+  `libs/video/rsx_live_draw.c:12171`
 - **`PS1_SPINWAIT`** — _(no description in source)_
   `runtime/syscalls/sys_ppu_thread.c:901`
 - **`PS1_VRAM_READY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12192`
+  `libs/video/rsx_live_draw.c:12184`
 
 ## `PS3`
 
@@ -1051,31 +1051,31 @@ not changed while a title runs.
 - **`PS3RECOMP_D3D12_VERTEX_LAYOUT`** — _(no description in source)_
   `libs/video/rsx_d3d12_backend.c:7082`
 - **`PS3RECOMP_ENG_BORDER`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2132`
+  `libs/video/rsx_draw_engine.c:2179`
 - **`PS3RECOMP_ENG_CLIP_ORIGIN`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:1005`
+  `libs/video/rsx_draw_engine.c:1019`
 - **`PS3RECOMP_ENG_DEPTH_BOUNDS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2622`  _(+1 more sites)_
+  `libs/video/rsx_draw_engine.c:2669`  _(+1 more sites)_
 - **`PS3RECOMP_ENG_DEPTH_CLAMP`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:459`  _(+2 more sites)_
+  `libs/video/rsx_draw_engine.c:463`  _(+2 more sites)_
 - **`PS3RECOMP_ENG_DEPTH_ONLY`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:906`
+  `libs/video/rsx_draw_engine.c:910`
 - **`PS3RECOMP_ENG_DEPTH_VIA_GUEST`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4717`
+  `libs/video/rsx_draw_engine.c:4764`
 - **`PS3RECOMP_ENG_FEEDBACK_PER_PASS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3302`  _(+1 more sites)_
+  `libs/video/rsx_draw_engine.c:3349`  _(+1 more sites)_
 - **`PS3RECOMP_ENG_POLY_OFFSET`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3713`  _(+2 more sites)_
+  `libs/video/rsx_draw_engine.c:3760`  _(+2 more sites)_
 - **`PS3RECOMP_ENG_RECT_CLEAR`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3918`
+  `libs/video/rsx_draw_engine.c:3965`
 - **`PS3RECOMP_ENG_TEXHASH_FULL`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4715`
+  `libs/video/rsx_draw_engine.c:4762`
 - **`PS3RECOMP_ENG_USER_CLIP`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2565`
+  `libs/video/rsx_draw_engine.c:2612`
 - **`PS3RECOMP_ENG_VCACHE`** — PS3RECOMP_ENG_VCACHE=0 converts every draw as before; ..._STATS=1 prints the hit rate every ENG_VC_STATS_FRAMES frames. */
-  `libs/video/rsx_draw_engine.c:4730`
+  `libs/video/rsx_draw_engine.c:4777`
 - **`PS3RECOMP_ENG_VCACHE_STATS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4732`
+  `libs/video/rsx_draw_engine.c:4779`
 - **`PS3RECOMP_FFMPEG`** — _(no description in source)_
   `libs/codec/ffmpeg_runtime.c:54`
 - **`PS3RECOMP_FULLSCREEN`** — _(no description in source)_
@@ -1097,7 +1097,7 @@ not changed while a title runs.
 - **`PS3RECOMP_METAL_FPS`** — _(no description in source)_
   `libs/video/rsx_metal_backend.m:257`  _(+1 more sites)_
 - **`PS3RECOMP_METAL_FRAME_DUMP`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4628`  _(+1 more sites)_
+  `libs/video/rsx_draw_engine.c:4675`  _(+1 more sites)_
 - **`PS3RECOMP_METAL_HEADLESS`** — _(no description in source)_
   `libs/video/rsx_metal_backend.m:5433`
 - **`PS3RECOMP_METAL_MRT_MASK`** — _(no description in source)_
@@ -1123,7 +1123,7 @@ not changed while a title runs.
 - **`PS3RECOMP_PPU_RESV_OPEN_COUNT`** — _(no description in source)_
   `runtime/ppu/ppu_loader.cpp:1065`  _(+1 more sites)_
 - **`PS3RECOMP_RSX_ENGINE`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4697`
+  `libs/video/rsx_draw_engine.c:4744`
 - **`PS3RECOMP_RSX_PRESENT_THREAD`** — _(no description in source)_
   `libs/video/rsx_present_thread.h:76`
 - **`PS3RECOMP_RSX_PRESENT_THREAD_DEPTH`** — _(no description in source)_
@@ -1133,9 +1133,9 @@ not changed while a title runs.
 - **`PS3RECOMP_RSX_RELEASE_LINE_WAKE`** — _(no description in source)_
   `libs/video/rsx_commands.c:38`
 - **`PS3RECOMP_RSX_SINGLE_PRESENT`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4663`
+  `libs/video/rsx_draw_engine.c:4710`
 - **`PS3RECOMP_RSX_TARGET_CHURN`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:4719`
+  `libs/video/rsx_draw_engine.c:4766`
 - **`PS3RECOMP_SPIRV_CACHE`** — _(no description in source)_
   `libs/video/rsx_shader_spirv.cpp:194`
 - **`PS3RECOMP_SPURS_STORE_WAKE`** — _(no description in source)_
@@ -1241,15 +1241,15 @@ not changed while a title runs.
 ## `RSX`
 
 - **`RSX_A010_CAPTURE_ONCE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12283`
+  `libs/video/rsx_live_draw.c:12275`
 - **`RSX_A010_GEOM`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8429`
+  `libs/video/rsx_live_draw.c:8442`
 - **`RSX_A010_PROBE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:7327`  _(+2 more sites)_
+  `libs/video/rsx_live_draw.c:7340`  _(+2 more sites)_
 - **`RSX_A010_SURFACE_DUMP`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:7328`  _(+1 more sites)_
+  `libs/video/rsx_live_draw.c:7341`  _(+1 more sites)_
 - **`RSX_A010_SURFACE_EVERY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12267`
+  `libs/video/rsx_live_draw.c:12259`
 - **`RSX_ACCUM_FRAME`** — _(no description in source)_
   `libs/video/rsx_d3d12_backend.c:6820`
 - **`RSX_CAP_DIR`** — _(no description in source)_
@@ -1279,35 +1279,35 @@ not changed while a title runs.
 - **`RSX_DBG_VTX`** — _(no description in source)_
   `libs/video/rsx_d3d12_backend.c:7353`  _(+3 more sites)_
 - **`RSX_DRAW_CSV`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8270`
+  `libs/video/rsx_live_draw.c:8283`
 - **`RSX_DRAW_CSV_A010_ONLY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8262`
+  `libs/video/rsx_live_draw.c:8275`
 - **`RSX_DRAW_CSV_FROM`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8249`
+  `libs/video/rsx_live_draw.c:8262`
 - **`RSX_DRAW_CSV_GATE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:8255`
+  `libs/video/rsx_live_draw.c:8268`
 - **`RSX_DUMP_EVERY`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:12251`
+  `libs/video/rsx_live_draw.c:12243`
 - **`RSX_ENGINE_COHERENCE_LOG`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:1148`
+  `libs/video/rsx_draw_engine.c:1162`
 - **`RSX_ENGINE_MAIN_TARGETS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2110`
+  `libs/video/rsx_draw_engine.c:2157`
 - **`RSX_ENGINE_PASS_DUMP`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3542`
+  `libs/video/rsx_draw_engine.c:3589`
 - **`RSX_ENGINE_PASS_DUMP_AFTER`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3545`
+  `libs/video/rsx_draw_engine.c:3592`
 - **`RSX_ENGINE_PASS_DUMP_DRAWS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3530`
+  `libs/video/rsx_draw_engine.c:3577`
 - **`RSX_ENGINE_PASS_DUMP_MAX`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3547`
+  `libs/video/rsx_draw_engine.c:3594`
 - **`RSX_ENGINE_PASS_DUMP_MINDRAWS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:3543`
+  `libs/video/rsx_draw_engine.c:3590`
 - **`RSX_ENGINE_SHADER_DUMP`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2915`
+  `libs/video/rsx_draw_engine.c:2962`
 - **`RSX_ENG_DBZ_STATS`** — _(no description in source)_
-  `libs/video/rsx_draw_engine.c:2662`
+  `libs/video/rsx_draw_engine.c:2709`
 - **`RSX_FP_CONSTANT_MODE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10207`
+  `libs/video/rsx_live_draw.c:10199`
 - **`RSX_FP_CTRL_AUTO`** — _(no description in source)_
   `libs/video/rsx_d3d12_backend.c:2635`  _(+1 more sites)_
 - **`RSX_FP_DEBUG`** — _(no description in source)_
@@ -1321,17 +1321,17 @@ not changed while a title runs.
 - **`RSX_LIVE_FEED_DBG`** — _(no description in source)_
   `libs/video/cellGcmSys.c:2716`  _(+3 more sites)_
 - **`RSX_MOVEMENT_PROBE_INTERVAL_MS`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11729`
+  `libs/video/rsx_live_draw.c:11721`
 - **`RSX_MOVEMENT_PROOF`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11709`
+  `libs/video/rsx_live_draw.c:11701`
 - **`RSX_MOVEMENT_PROOF_DELAY_MS`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11728`
+  `libs/video/rsx_live_draw.c:11720`
 - **`RSX_MOVIE_COMPOSITE_UI`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:7831`
+  `libs/video/rsx_live_draw.c:7844`
 - **`RSX_MOVIE_TRACK`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10565`  _(+1 more sites)_
+  `libs/video/rsx_live_draw.c:10557`  _(+1 more sites)_
 - **`RSX_NO_RESTART`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:7081`  _(+1 more sites)_
+  `libs/video/rsx_live_draw.c:7094`  _(+1 more sites)_
 - **`RSX_NO_SHADER_DISK_CACHE`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:5325`
 - **`RSX_NO_TEX_REFRESH`** — _(no description in source)_
@@ -1339,29 +1339,29 @@ not changed while a title runs.
 - **`RSX_NO_ZETA_TRACK`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:4940`
 - **`RSX_PARITY_DIAG`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11589`
+  `libs/video/rsx_live_draw.c:11581`
 - **`RSX_SCHEDULE_DIAG`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:656`
 - **`RSX_SHADER_CACHE_DIR`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:5330`
 - **`RSX_TARGET_TRACE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:7694`
+  `libs/video/rsx_live_draw.c:7707`
 - **`RSX_TRACE`** — _(no description in source)_
   `libs/video/cellGcmSys.c:2848`  _(+2 more sites)_
 - **`RSX_VALIDATION_CAPTURE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11823`
+  `libs/video/rsx_live_draw.c:11815`
 - **`RSX_VALIDATION_DIR`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:11590`  _(+2 more sites)_
+  `libs/video/rsx_live_draw.c:11582`  _(+2 more sites)_
 - **`RSX_VERTEX_CAPACITY`** — Also bounds both parity uploads (2 * 256 bytes per vertex). */
   `libs/video/rsx_d3d12_backend.c:1328`
 - **`RSX_VERTEX_DIAG_DIR`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10270`
+  `libs/video/rsx_live_draw.c:10262`
 - **`RSX_VERTEX_MODE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10233`
+  `libs/video/rsx_live_draw.c:10225`
 - **`RSX_VERTEX_PATH`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10234`
+  `libs/video/rsx_live_draw.c:10226`
 - **`RSX_VERTEX_STATE_TRACE`** — _(no description in source)_
-  `libs/video/rsx_live_draw.c:10531`
+  `libs/video/rsx_live_draw.c:10523`
 - **`RSX_VTEX_TRACE`** — _(no description in source)_
   `libs/video/rsx_live_draw.c:3051`
 - **`RSX_VTXDBG`** — _(no description in source)_

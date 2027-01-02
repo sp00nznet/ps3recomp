@@ -5511,6 +5511,26 @@ static int ld_tex_reads_zeta_depth(u32 format)
     return base >= 0x91 && base <= 0x93 && ld_shadow_depth16();
 }
 
+/* The written zeta whose depth a texture reads, or -1: through a depth format,
+ * or (*argb) through A8R8G8B8, as the bytes of the Z24S8 word. */
+static int ld_zeta_source(const rsx_dsp_texture* t, int* argb)
+{
+    /* LD_ZETA_AS_ARGB (default on): Twisted Metal's deferred lights read
+     * the scene Z24S8 through an A8R8G8B8 texture and rebuild depth from
+     * the bytes; the colour surface at that address is an empty ghost. */
+    static int zeta_argb = -1;
+    if (zeta_argb < 0) { const char* e = getenv("LD_ZETA_AS_ARGB"); zeta_argb = e ? atoi(e) : 1; }
+    *argb = zeta_argb && (t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) == TEX_FMT_A8R8G8B8;
+    if (!*argb && !ld_tex_reads_zeta_depth(t->format)) return -1;
+    for (u32 i = 0; i < g.n_zdepths; i++) {
+        const zdepth_t* z = &g.zdepths[i];
+        if (z->location == t->location && z->offset == t->offset && (!*argb || z->pack) &&
+            (z->had_write || z->snapshot_valid))
+            return (int)i;
+    }
+    return -1;
+}
+
 /* Depth-comparison descriptors of the current fragment program's texture
  * units, for rsx_fp_decompile_buffered_shadow_ex. Returns the mask of units
  * that compare (0 = translate as before; `out` is then all zero). A unit whose
@@ -6496,28 +6516,21 @@ static ID3D12PipelineState* get_pso(
         unnorm_dim[uu][0] = ut.width;
         unnorm_dim[uu][1] = ut.height;
         if ((vol_mask >> uu) & 1u) unnorm_dim[uu][2] = ut.depth;
-        /* A depth texture bound to a zeta's snapshot reads that host
-         * resource, which is as large as the largest pass that used the zeta
-         * (bounded by the zeta), not as large as the texture. Texel
+        /* A texture that reads a zeta reads its snapshot (or the pack made
+         * from it), a host resource as large as the largest pass that used
+         * the zeta (bounded by the zeta), not as large as the texture. Texel
          * coordinates address the resource, so divide by its size: a texture
          * smaller than the zeta then reads its top-left corner, as it does in
-         * VRAM, instead of a stretched copy of the whole depth buffer. */
-        if (ld_tex_reads_zeta_depth(ut.format)) {
-            for (u32 zi = 0; zi < g.n_zdepths; zi++) {
-                const zdepth_t* z = &g.zdepths[zi];
-                if (z->location != ut.location || z->offset != ut.offset)
-                    continue;
-                /* Only when the bind will take the snapshot (it has, or
-                 * will copy, a depth-writing pass); a zeta that was only
-                 * cleared is read from guest memory at texture size. */
-                if (z->snapshot && (z->had_write || z->snapshot_valid) &&
-                    z->snapshot_w >= ut.width &&
-                    z->snapshot_h >= ut.height) {
-                    unnorm_dim[uu][0] = z->snapshot_w;
-                    unnorm_dim[uu][1] = z->snapshot_h;
-                }
-                break;
-            }
+         * VRAM, instead of a stretched copy of the whole depth buffer. Only
+         * when the bind will take the snapshot (ld_zeta_source: it has, or
+         * will copy, a depth-writing pass); a zeta that was only cleared is
+         * read from guest memory at texture size. */
+        int argb;
+        const int zi = ld_zeta_source(&ut, &argb);
+        if (zi >= 0 && g.zdepths[zi].snapshot &&
+            g.zdepths[zi].snapshot_w >= ut.width && g.zdepths[zi].snapshot_h >= ut.height) {
+            unnorm_dim[uu][0] = g.zdepths[zi].snapshot_w;
+            unnorm_dim[uu][1] = g.zdepths[zi].snapshot_h;
         }
     }
     key = fnv1a(&unnorm_mask, sizeof(unnorm_mask), key);
@@ -9346,31 +9359,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          * pass that binds the same memory as both, colour writes masked).
          * A depth-format read of an address with a written host zeta is a
          * depth read: try the zeta first. Before, the colour surface at the
-         * same address was taken (zeros). */
-        int zeta_pref = 0;
-        /* LD_ZETA_AS_ARGB (default on): Twisted Metal's deferred lights read
-         * the scene Z24S8 through an A8R8G8B8 texture and rebuild depth from
-         * the bytes; the colour surface at that address is an empty ghost. */
-        static int zeta_argb = -1;
-        if (zeta_argb < 0) { const char* e = getenv("LD_ZETA_AS_ARGB"); zeta_argb = e ? atoi(e) : 1; }
-        if (zeta_argb &&
-            (t.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) == TEX_FMT_A8R8G8B8)
-            for (u32 i = 0; i < g.n_zdepths; i++)
-                if (g.zdepths[i].location == t.location &&
-                    g.zdepths[i].offset == t.offset && g.zdepths[i].pack &&
-                    (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
-                    zeta_pref = 2;
-                    break;
-                }
-        /* DEPTH16 too (ld_shadow_depth16): a shadow map read through 0x92. */
-        if (!zeta_pref && ld_tex_reads_zeta_depth(t.format))
-            for (u32 i = 0; i < g.n_zdepths; i++)
-                if (g.zdepths[i].location == t.location &&
-                    g.zdepths[i].offset == t.offset &&
-                    (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
-                    zeta_pref = 1;
-                    break;
-                }
+         * same address was taken (zeros). 2: as A8R8G8B8 bytes, 1: as depth,
+         * DEPTH16 too (ld_shadow_depth16: a shadow map read through 0x92). */
+        int zeta_argb;
+        const int zeta_pref = ld_zeta_source(&t, &zeta_argb) < 0 ? 0 : zeta_argb ? 2 : 1;
         const int current_feedback = !zeta_pref &&
             surface_feedback_matches(&g.surfaces[target], &t, &sf);
         if (!zeta_pref && !current_feedback) { u32 best_gen = 0;

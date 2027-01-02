@@ -3531,6 +3531,44 @@ static void test_nested_surfaces(void)
     surface_at(whole_at + 0x10000u, 64, 64);
     draw_triangle();
     CHECK(g_copied.n == before, "another pitch takes nothing over (%d)", g_copied.n - before);
+
+    /* A texture addressed 0..1 over part of a surface gets a copy of that part. */
+    m(M_COLOR_A_PITCH, 2048u);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    draw_triangle();
+    bind_texture_unit(RSX_LOCATION_LOCAL, whole_at);
+    m(M_TEX_UNIT + 0x18, (128u << 16) | 64u);
+    m(0x1840, 2048u);
+    g_copied.n = 0;
+    draw_triangle();
+    const u32 win = stub.bound_tex[0];
+    CHECK(g_copied.n == 1 && g_copied.src == whole && g_copied.dst == win && win != whole &&
+          !(g_copied.dx | g_copied.dy | g_copied.sx | g_copied.sy) &&
+          g_copied.w == 128 && g_copied.h == 64 && stub.color_w == 128 && stub.color_h == 64,
+          "a 128x64 texture over a 256x256 surface is a copy of its top left (%d)", g_copied.n);
+    draw_triangle();
+    CHECK(g_copied.n == 1 && stub.bound_tex[0] == win, "taken once (%d)", g_copied.n);
+    m(M_TEX_UNIT + 0x0C, 0);
+    surface_at(whole_at, 256, 256);
+    draw_triangle();
+    surface_at(0x100000u, 256, 256);
+    m(M_TEX_UNIT + 0x0C, 0x80000000u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && stub.bound_tex[0] == win, "again after a draw on the surface (%d)", g_copied.n);
+    m(M_TEX_UNIT + 0x0C, 0);
+    surface_at(part_at, 128, 64);
+    draw_triangle();
+    g_copied.n = 0;
+    surface_at(0x100000u, 256, 256);
+    m(M_TEX_UNIT + 0x0C, 0x80000000u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && g_copied.dst == win && g_copied.src == whole,
+          "and after one on a view inside it (%d)", g_copied.n);
+    m(0x1840, 1024u);
+    draw_triangle();
+    CHECK(g_copied.n == 2 && stub.bound_tex[0] == whole, "rows of another pitch bind the surface (%d)", g_copied.n);
     engine_down();
 
     /* A texture smaller than the surface it names reads the top left of it:

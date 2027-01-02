@@ -12,6 +12,8 @@
  * depth read preferring the zeta over the colour surface at the same
  * address, and a draw that reads its own zeta without writing it reading
  * the snapshot instead of guest memory.
+ *   D. an 8x8 pass into F reads ZA as an 8x8 A8R8G8B8 texture addressed in
+ *      texels: the first 8 columns of the zeta, not all 16 squeezed into 8.
  * Build and run: see live_draw_test_harness.h.
  */
 #include "live_draw_test_harness.h"
@@ -22,6 +24,7 @@
 /* Local memory. */
 #define SURF_A  0x00000000u   /* 4x4 A8R8G8B8 */
 #define SURF_E  0x00004000u   /* 16x16, the read result */
+#define SURF_F  0x00008000u   /* 8x8, the read through a smaller texture */
 #define ZA      0x00100000u   /* Z24S8 zeta, and in B also the colour target */
 /* Main memory. */
 #define VTX     0x00000000u
@@ -74,5 +77,21 @@ int main(void)
         snprintf(name, sizeof name, "E holds ZA's depth (%d of 256 texels)", good);
         ldh_check(name, good == 256);
     }
+
+    ldh_setup_quad(VTX + 0x200u, 8, 8, 0, 0);
+    ldh_surface(FMT_ARGB_Z24, SURF_F, 64, ZA, 64, 8, 8);
+    ldh_texture0(ZA, 0xE5u, 8, 8, 64);                          /* A8R8G8B8, linear, texels */
+    ldh_m(NV4097_SET_TEXTURE_CONTROL1, 0xAAE0u);                /* red = A, depth bits 23..16 */
+    ldh_draw(FP_TX, X32, 0, 0, ALWAYS);                         /* D */
+    int good = 0;
+    if (ldh_read_rgb(SURF_F, "depth_textures_f.ppm", rgb, 16, 16, &w, &h) == 0 && w == 8 && h == 8)
+        for (u32 i = 0; i < 64; i++)
+            good += fabsf(rgb[i * 3] / 255.0f - (0.1f + 0.8f * (i % 8 + 0.5f) / 16.0f)) <= 3.0f / 255.0f;
+    printf("[" T "] F row 0:");
+    for (u32 x = 0; x < 8; x++) printf(" %.3f", rgb[x * 3] / 255.0f);
+    printf("\n");
+    char name[96];
+    snprintf(name, sizeof name, "F holds the top left 8x8 of it (%d of 64 texels)", good);
+    ldh_check(name, good == 64);
     return ldh_done(T);
 }
