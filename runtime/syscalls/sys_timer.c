@@ -988,12 +988,31 @@ int64_t sys_timer_stop(ppu_context* ctx)
  * or fixed syscall numbers should be assigned.
  * For now, we register the timer-specific syscalls that don't collide.
  * -----------------------------------------------------------------------*/
+#ifdef _WIN32
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4   /* SDK 10.0.22000 */
+#endif
+/* Windows 11 slows a program down while another window is in front: EcoQoS, and
+ * waits of up to 15.6 ms whatever timeBeginPeriod asked for. Twisted Metal's
+ * movies then showed 12 pictures a second instead of 24 and lost a tenth of
+ * their sound. Windows 10 refuses the second flag. */
+static void host_keep_speed_in_background(void)
+{
+    PROCESS_POWER_THROTTLING_STATE st = { PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0 };
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st)) return;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st);
+}
+#endif
+
 void sys_timer_init(lv2_syscall_table* tbl)
 {
     memset(g_sys_timers, 0, sizeof(g_sys_timers));
 
 #ifdef _WIN32
     ensure_qpc_init();
+    host_keep_speed_in_background();
 #endif
 
     lv2_syscall_register(tbl, SYS_TIMER_CREATE,                   sys_timer_create);

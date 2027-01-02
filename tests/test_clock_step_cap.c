@@ -379,6 +379,15 @@ int main(void)
 {
     rule_test();
     cap_lock_test();
+#ifdef _WIN32
+    /* The same module keeps Windows from throttling a title in the background. */
+    static lv2_syscall_table tbl;
+    sys_timer_init(&tbl);
+    PROCESS_POWER_THROTTLING_STATE th = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0 };
+    CHECK(GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &th, sizeof th) &&
+          (th.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) && !th.StateMask,
+          "power throttling is opted out of (control %lu, state %lu)", th.ControlMask, th.StateMask);
+#endif
     if (g_fail) { fprintf(stderr, "%d FAILED\n", g_fail); return 1; }
     puts("PASS: the step cap bounds a frame's guest step, creeps at 2%, stops at 250 ms, is host time when off, derives clock and lag from one reading, and takes that reading under its lock");
     return 0;
