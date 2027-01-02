@@ -13,6 +13,9 @@
  *              never finds the queue short, and catch-ups make up the deficit.
  *  stall       50 ms host stall: one restart, no burst.
  *  nodevice    pure cadence.
+ *  hold        WASAPI, 480 frames every 10 ms out of a 2880-frame buffer, steered to
+ *              7..8 queued blocks: an even cadence, and the queue
+ *              full again after a 30 ms stall, without a burst.
  *
  * `test_audio_pace smoke` (not in ctest) runs the real sleep path for 2000
  * periods on this host and prints the wake-late percentiles and the rate.
@@ -227,6 +230,58 @@ static bool test_nodevice(void)
     return true;
 }
 
+/* `permille` is the device's speed, 1000 = the host's. Two simulated minutes with one 30 ms stall at 60 s; `dry` is
+ * when the device found less than it takes, 0 = never. */
+static bool hold(uint32_t permille, uint32_t hold_blocks, uint64_t* dry)
+{
+    audio_pace_state p;
+    audio_pace_init(&p, 0);
+    p.hi_blocks = 10;
+    p.hold_blocks = hold_blocks;
+    uint64_t now = 0, last = 0, mixes = 0, pulls = 0, stalled_at = 0;
+    uint32_t queue = 0, after = 0;   /* frames; the highest level in the second after the stall */
+    *dry = 0;
+    while (now < 120000000000ull) {
+        const audio_pace_decision dec = audio_pace_decide(&p, now, queue / 256, true);
+        if (dec.action == AUDIO_PACE_ACTION_SLEEP) {
+            uint64_t to = dec.deadline_ns;
+            if (!stalled_at && now > 60000000000ull) { to += 30000000; stalled_at = to; }
+            for (; (pulls + 1) * 10000000000ull / permille <= to; pulls++) {
+                if (queue < 480) { *dry = to; return true; }
+                queue -= 480;
+            }
+            now = to;
+            continue;
+        }
+        CHECK(dec.action == AUDIO_PACE_ACTION_MIX, "a block skipped at %" PRIu64 " ns (device %u/1000)", now, permille);
+        /* The first two blocks fill an empty device at once; from then on a period is never off by more than the
+         * steering, the stall itself apart. */
+        if (mixes > 2 && now != stalled_at)
+            CHECK(now - last >= 5000000 && now - last <= 5666667, "interval %" PRIu64 " ns at mix %" PRIu64, now - last,
+                  mixes);
+        last = now;
+        mixes++;
+        queue += 256;
+        CHECK(queue <= 2880, "queue %u frames", queue);
+        if (stalled_at && now < stalled_at + 1000000000ull && queue > after) after = queue;
+    }
+    CHECK(after >= 8 * 256, "only %u frames queued a second after the stall (device %u/1000)", after, permille);
+    return true;
+}
+
+static bool test_hold(void)
+{
+    uint64_t dry;
+    for (uint32_t speed = 999; speed <= 1001; speed++) {
+        if (!hold(speed, 7, &dry)) return false;
+        CHECK(dry == 0, "ran dry at %" PRIu64 " ns (device %u/1000)", dry, speed);
+    }
+    /* Negative control: without the steering the stall finds too little queued. */
+    if (!hold(1000, 0, &dry)) return false;
+    CHECK(dry > 60000000000ull, "a shallow queue survived the stall");
+    return true;
+}
+
 static int cmp_u64(const void* a, const void* b)
 {
     const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
@@ -279,7 +334,7 @@ int main(int argc, char** argv)
     struct { const char* name; bool (*fn)(void); } cases[] = {
         { "steady", test_steady }, { "cold", test_cold }, { "slower", test_slower },
         { "faster", test_faster }, { "faster_pairs", test_faster_pairs }, { "stall", test_stall },
-        { "nodevice", test_nodevice }, { "bounds", test_bounds },
+        { "nodevice", test_nodevice }, { "bounds", test_bounds }, { "hold", test_hold },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {

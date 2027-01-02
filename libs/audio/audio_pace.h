@@ -7,7 +7,8 @@
  * device's queue only as a guard against the drift between the device's clock
  * and the host's. Pacing on the queue alone paces on the device's pulls, and a
  * device that pulls two blocks at once (macOS SDL) then turns the guest's
- * steady events into pairs 10.7 ms apart.
+ * steady events into pairs 10.7 ms apart. WASAPI takes 10 ms at a time and did
+ * the same.
  */
 
 #ifndef PS3RECOMP_AUDIO_PACE_H
@@ -34,6 +35,12 @@
  * cadence at now instead of mixing the backlog as a burst of guest events. */
 #define AUDIO_PACE_STALL_PERIODS    4U
 
+/* With hold_blocks set, a deadline that finds fewer blocks queued brings the
+ * next one forward by this much, and one that finds two or more blocks above it
+ * puts the next one off: 1/16 period. A deep queue that lost 30 ms to a host
+ * stall is full again after half a second, without a burst of guest events. */
+#define AUDIO_PACE_STEER_NS         (AUDIO_PACE_PERIOD_NUM_NS / AUDIO_PACE_PERIOD_DENOM / 16)
+
 typedef enum audio_pace_action {
     AUDIO_PACE_ACTION_MIX,   /* mix one block now */
     AUDIO_PACE_ACTION_SLEEP, /* sleep until deadline_ns, then decide again */
@@ -44,6 +51,8 @@ typedef struct audio_pace_state {
     uint64_t anchor_ns;
     uint64_t period_idx;
     uint64_t reanchor_count;
+    uint32_t hi_blocks;     /* AUDIO_PACE_QUEUE_HI_BLOCKS unless the caller knows its device's buffer */
+    uint32_t hold_blocks;   /* queue level to steer to; 0 = only the guards act */
 } audio_pace_state;
 
 typedef struct audio_pace_decision {
@@ -63,6 +72,8 @@ static inline void audio_pace_init(audio_pace_state* state, uint64_t now_ns)
     state->anchor_ns = now_ns;
     state->period_idx = 0;
     state->reanchor_count = 0;
+    state->hi_blocks = AUDIO_PACE_QUEUE_HI_BLOCKS;
+    state->hold_blocks = 0;
 }
 
 static inline audio_pace_decision audio_pace_decide(audio_pace_state* state, uint64_t now_ns,
@@ -103,8 +114,12 @@ static inline audio_pace_decision audio_pace_decide(audio_pace_state* state, uin
     }
 
     state->period_idx++;
-    if (has_device && queued_blocks >= AUDIO_PACE_QUEUE_HI_BLOCKS)
+    if (has_device && queued_blocks >= state->hi_blocks)
         dec.action = AUDIO_PACE_ACTION_SKIP;
+    else if (has_device && queued_blocks < state->hold_blocks)
+        state->anchor_ns -= AUDIO_PACE_STEER_NS;
+    else if (has_device && state->hold_blocks && queued_blocks >= state->hold_blocks + 2)
+        state->anchor_ns += AUDIO_PACE_STEER_NS;
     return dec;
 }
 

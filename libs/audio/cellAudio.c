@@ -223,8 +223,6 @@ static int audio_backend_room(void)
            CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
 }
 
-static void audio_backend_wait(void) { SDL_Delay(1); }
-
 static u32 audio_backend_queued_samples(void)
 {
     if (s_sdl_audio_dev) {
@@ -239,7 +237,6 @@ static u32 audio_backend_queued_samples(void)
 
 static IAudioClient*        s_wasapi_client = NULL;
 static IAudioRenderClient*  s_wasapi_render = NULL;
-static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
 
 static int audio_backend_init(void)
@@ -286,14 +283,13 @@ static int audio_backend_init(void)
     wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
     wfx.cbSize          = 0;
 
-    /* Event-driven, 60 ms by default (PS3_AUDIO_BUF_MS). The old 20 ms ran
-     * dry whenever the mixing thread lost the CPU for a moment -- with every
-     * core busy running SPU/PPU code that was often, and each time is an
-     * audible stutter (Bink cutscenes most of all). */
+    /* 60 ms by default (PS3_AUDIO_BUF_MS). The old 20 ms ran dry whenever the
+     * mixing thread lost the CPU for a moment -- with every core busy running
+     * SPU/PPU code that was often, and each time is an audible stutter (Bink
+     * cutscenes most of all). */
     REFERENCE_TIME buf_duration = 600000; /* 60 ms in 100 ns units */
     { const char* e = getenv("PS3_AUDIO_BUF_MS"); const int ms = e ? atoi(e) : 0;
-      if (ms >= 10 && ms <= 500) buf_duration = (REFERENCE_TIME)ms * 10000; }
-    s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+      if (ms >= 20 && ms <= 500) buf_duration = (REFERENCE_TIME)ms * 10000; }
 
     /* Shared mode only takes the device's own mix format unless the stream
      * asks the audio engine to convert: on a device not running 48 kHz stereo
@@ -307,29 +303,12 @@ static int audio_backend_init(void)
 #endif
     const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     hr = s_wasapi_client->lpVtbl->Initialize(
-        s_wasapi_client,
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert,
-        buf_duration, 0, &wfx, NULL);
-
+        s_wasapi_client, AUDCLNT_SHAREMODE_SHARED, convert, buf_duration, 0, &wfx, NULL);
     if (FAILED(hr)) {
-        /* Fallback: try without event callback */
-        hr = s_wasapi_client->lpVtbl->Initialize(
-            s_wasapi_client,
-            AUDCLNT_SHAREMODE_SHARED,
-            convert, buf_duration, 0, &wfx, NULL);
-        if (FAILED(hr)) {
-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-            s_wasapi_client = NULL;
-            CloseHandle(s_wasapi_event);
-            s_wasapi_event = NULL;
-            return -1;
-        }
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
-    } else {
-        s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
+        printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
+        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
+        s_wasapi_client = NULL;
+        return -1;
     }
 
     s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
@@ -359,10 +338,6 @@ static void audio_backend_shutdown(void)
     if (s_wasapi_client) {
         s_wasapi_client->lpVtbl->Release(s_wasapi_client);
         s_wasapi_client = NULL;
-    }
-    if (s_wasapi_event) {
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
     }
 }
 
@@ -411,11 +386,10 @@ static int audio_backend_room(void)
     return (int)(s_wasapi_buf_frames - padding);
 }
 
-/* Block until the device has consumed some of its buffer. */
-static void audio_backend_wait(void)
+static u32 audio_backend_queued_samples(void)
 {
-    if (s_wasapi_event) WaitForSingleObject(s_wasapi_event, 10);
-    else Sleep(1);
+    const int room = audio_backend_room();
+    return room >= 0 ? s_wasapi_buf_frames - (u32)room : 0;
 }
 
 
@@ -599,7 +573,17 @@ static void audio_dump_mix(void)
 }
 
 #ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 static unsigned long long g_audio_underruns;
+static uint64_t audio_now_ns(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (uint64_t)(c.QuadPart / f.QuadPart) * 1000000000ull +
+           (uint64_t)(c.QuadPart % f.QuadPart) * 1000000000ull / (uint64_t)f.QuadPart;
+}
 static unsigned __stdcall audio_mix_thread_func(void* arg)
 {
     (void)arg;
@@ -618,34 +602,41 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
       if (set_mm && !set_mm(L"Pro Audio", &task))
           fprintf(stderr, "[cellAudio] MMCSS Pro Audio unavailable (%lu)%c", (unsigned long)GetLastError(), 10); }
 
-    /* Pace to the device clock. The PS3 consumes one block every 5.33 ms;
-     * the old Sleep(2)/Sleep(5) loop keyed on a queue depth the 1056-frame
-     * WASAPI buffer can never reach, so it mixed ~225 blocks/s and the device
-     * dropped the surplus: 20% of the audio thrown away, and a guest mixer
-     * (GH3's FMOD) that could not keep ahead of the read index played gaps.
-     * With no device, pace on the performance counter instead. */
-    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    /* One block per guest period (5.33 ms) on the clock, as on the other hosts
+     * (audio_pace.h), steered so that most of the device's buffer stays queued.
+     * Mixing whenever the device had room paced the guest on the device's pulls,
+     * 10 ms at a time: its events came in pairs, and a mixer that fills the block
+     * under the read index at each event (Sony's libmixer) left every second
+     * block empty. */
+    audio_pace_state pacer;
+    audio_pace_init(&pacer, audio_now_ns());
+#if AUDIO_BACKEND_WASAPI
+    { const u32 cap = s_wasapi_buf_frames / CELL_AUDIO_BLOCK_SAMPLES;   /* 11 with the default 60 ms */
+      pacer.hi_blocks = cap - 1;
+      pacer.hold_blocks = cap > 5 ? cap - 4 : 0; }
+#endif
+    /* Sleep() rounds up to the timer tick, 1 to 15.6 ms; this one wakes within
+     * half a millisecond (Windows 10 1803 and later). */
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     unsigned long long blocks = 0;
     while (s_mix_thread_running) {
         const int room = audio_backend_room();
-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+        const audio_pace_decision dec = audio_pace_decide(&pacer, audio_now_ns(),
+            room >= 0 ? audio_backend_queued_samples() / CELL_AUDIO_BLOCK_SAMPLES : 0, room >= 0);
+        if (dec.action == AUDIO_PACE_ACTION_SLEEP) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)(dec.sleep_ns / 100);   /* relative, in 100 ns */
+            if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, INFINITE);
+            else Sleep(1);
+            continue;
+        }
+        if (dec.action == AUDIO_PACE_ACTION_SKIP) continue;   /* no room in the device */
 #if AUDIO_BACKEND_WASAPI
         /* Device queue under half a block: it is about to play silence (an
          * audible click/stutter). AUDIO_RATE reports how often. */
         if (room >= 0 && blocks > 64 &&
             (UINT32)room + CELL_AUDIO_BLOCK_SAMPLES / 2 >= s_wasapi_buf_frames) g_audio_underruns++;
 #endif
-        if (room < 0) {
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const long long due = q0.QuadPart +
-                (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-            if (now.QuadPart < due) { Sleep(1); continue; }
-            /* More than 50 ms behind (device just went away, a debugger
-             * stop): drop the backlog instead of mixing it in a burst. */
-            if (now.QuadPart - due > qf.QuadPart / 20)
-                q0.QuadPart = now.QuadPart -
-                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
-        }
         blocks++;
         /* Mix and submit one block */
         audio_mix_one_block();
@@ -679,6 +670,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         audio_notify_event_queues();
     }
 
+    if (timer) CloseHandle(timer);
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
 }
