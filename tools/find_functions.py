@@ -824,6 +824,31 @@ def load_external_seeds(paths, exec_ranges) -> set[int]:
     return out
 
 
+def fill_gaps(functions: list[Function], insns, exec_ranges, code_end=None) -> list[Function]:
+    """The ranges no function covers, as functions of their own.
+
+    What the passes miss is not only padding: a function reached through a
+    pointer that is not in .opd, and the tail of one whose end was put too
+    early, lie in these gaps. The lifter emits nothing for them, so the call
+    that lands there returns without having done anything. Gaps that hold only
+    zeros and nops are left out, and so is what precedes the first function:
+    the ELF's own headers are mapped there.
+    """
+    spans = sorted((f.start, f.end) for f in functions)
+    raw = {i.addr: i.raw for i in insns}
+    out = []
+    for lo, hi in exec_ranges:
+        if code_end is not None:
+            hi = min(hi, code_end)
+        inside = [x for x in spans if x[1] > lo and x[0] < hi]
+        cur = inside[0][0] if inside else hi
+        for s, e in inside + [(hi, hi)]:
+            if s > cur and any(raw.get(a, 0) not in (0, 0x60000000) for a in range(cur, s, 4)):
+                out.append(Function(start=cur, end=s))
+            cur = max(cur, e)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -851,6 +876,13 @@ def main() -> None:
                              "(Ghidra/IDA functions.json). Repeatable. Closes the "
                              "recall gap by trusting an independent disassembler's "
                              "call-graph-recovered starts that .opd/prologue miss.")
+    parser.add_argument("--fill-gaps", action="store_true",
+                        help="Also list the code between the functions found, one entry per gap, "
+                             "so that the lifter covers the whole code. Pass --code-end with it "
+                             "if data follows the code in the same segment.")
+    parser.add_argument("--code-end", type=lambda x: int(x, 0), default=None,
+                        help="End of the code, exclusive, for --fill-gaps (the value ppu_lifter "
+                             "--code-end gets)")
     parser.add_argument("--output", "-o", metavar="FILE",
                         help="Write function list to JSON file (for use with ppu_lifter)")
     args = parser.parse_args()
@@ -931,6 +963,11 @@ def main() -> None:
                   f"starts (first: 0x{min(unseated):08X})")
         else:
             _note("verified: every .opd descriptor address is a function start")
+
+    if args.fill_gaps:
+        gaps = fill_gaps(functions, all_insns, exec_ranges, args.code_end)
+        _note(f"gaps filled: {len(gaps)} ranges, {sum(g.end - g.start for g in gaps)} bytes")
+        functions = sorted(functions + gaps, key=lambda f: f.start)
 
     if args.output:
         # Write function list for ppu_lifter

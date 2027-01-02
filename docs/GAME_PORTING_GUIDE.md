@@ -197,6 +197,14 @@ python tools/find_functions.py game/EBOOT.ELF \
     --seed-json analysis/EBOOT.functions.json --output analysis/functions.json
 ```
 
+Both leave gaps: code that only a pointer outside the OPD reaches, and ends put
+too early. The lifter writes nothing for a gap, so a call that lands in one
+returns without having done anything, and the game waits for something that never
+happens. `--fill-gaps` lists the code in between as well; give it the end of the
+code with `--code-end` when `.rodata` follows in the same segment (the lifter's
+option of that name takes the same address). In You Don't Know Jack the gaps were
+a quarter of the code.
+
 Review the function list:
 - How many functions? (typical: 500–5000 for an indie game, 10000+ for AAA)
 - Are there symbols? (debug builds have names; retail usually stripped)
